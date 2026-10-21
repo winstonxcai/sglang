@@ -22,6 +22,7 @@ PREFILL_PROTOCOL = "remnant-prefill-read-v1"
 SEED = 20260919
 MODES = ("native", "triton", "kernel")
 DEFAULT_DECODE_BATCHES = (8, 16, 24, 28, 32)
+DEFAULT_PREFILL_QUERY_CHUNKS = (128, 512, 1536, 4096, 8192)
 KEEP_COUNTS = tuple(range(64, 512, 64))
 PREFILL_VARIANTS = ("native", "packed192", "packed256")
 PREFILL_STAGES = ("reconstruction", "attention", "complete")
@@ -105,7 +106,7 @@ class PrefillReadCase:
 def prefill_read_cases(
     heads: tuple[int, ...] = (64, 128),
     histories: tuple[int, ...] = (143360,),
-    queries: tuple[int, ...] = (512, 1536, 8192),
+    queries: tuple[int, ...] = DEFAULT_PREFILL_QUERY_CHUNKS,
 ) -> list[PrefillReadCase]:
     return [
         PrefillReadCase(h, s, q, stage, policy)
@@ -353,7 +354,11 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--batches", default=",".join(map(str, DEFAULT_DECODE_BATCHES)))
     p.add_argument("--topk-lengths", default="512")
     p.add_argument("--histories", default="143360")
-    p.add_argument("--query-chunks", default="512,1536,8192")
+    p.add_argument(
+        "--query-chunks",
+        default=",".join(map(str, DEFAULT_PREFILL_QUERY_CHUNKS)),
+        help="Per-request uncached query tokens, not the server's chunked-prefill ceiling",
+    )
     p.add_argument(
         "--prefill-reader",
         choices=("split", "fused"),

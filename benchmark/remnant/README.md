@@ -27,7 +27,7 @@ then writes the final row once. Selection, persistent format, Native, SWA and
 attention are unchanged. H100 numerical and sanitizer qualification passed; this
 remains an opt-in candidate rather than the serving default.
 
-Use this same 36-case matrix and seed for the candidate; record the reader in
+Use the current matrix and seed for a new candidate run; record the reader in
 JSON/CSV and retain the verified split study in
 `benchmarks/microbench/prefill-read-20261018/` as historical evidence. New timing
 includes a fresh Native control; comparisons against the saved split timing
@@ -89,8 +89,14 @@ SWA preparation), attention alone, and the complete preparation/attention path.
 Initialization, selection/store, metadata construction and validation are untimed.
 Native remains an unpruned baseline; each Packed budget has its own reference.
 
-Initial serving-informed synthetic shapes use history 143,360, query chunks
-512/1,536/8,192 and H64/H128. Recent replay records have approximately 142k-token
+Current serving-informed synthetic shapes use history 143,360, query chunks
+128/512/1,536/4,096/8,192 and H64/H128. `--chunked-prefill-size 8192` is a
+scheduler budget, not a requirement to fill each request's query chunk. The
+128-token case represents small continuations, 512/1,536 approximate typical
+uncached additions, 4,096 covers larger extensions, and 8,192 is a full-chunk
+ceiling case. This matrix is not a measured or workload-weighted distribution;
+actual scheduler per-request lengths and batch composition are not captured here.
+Recent replay records have approximately 142k-token
 median histories and 550/1,400 median/p90 uncached additions; they do not contain
 actual query/KV tensors or selected indices. These are not literal request replays.
 The SWA window is 128; C4/SWA storage pages are 64/128, following the current
@@ -115,9 +121,9 @@ modal run --detach scripts/modal/kernels.py::profile_kernels \
 Wait for timing/validity to finish successfully before launching profiling; the
 two functions must not allocate H100s concurrently for this experiment.
 
-Timing covers 36 cases (six shapes × two cache policies × three stages), with
+Timing covers 60 cases (ten shapes × two cache policies × three stages), with
 10 warmups, 30 paired rounds and 20 eager repetitions. Nsight Compute covers
-the same 36 cases in all three variants: 108 labeled operations in three reports
+the same 60 cases in all three variants: 180 labeled operations in three reports
 (one report per variant). Batching amortizes application-replay process startup;
 NVTX-filtered exports retain each operation's kernel names and counters separately.
 `--cases` can select a smaller set when explicitly requested. Capture initialization and
@@ -129,6 +135,15 @@ Complete-path latency is authoritative; isolated-stage timings need not add up
 because the cache state differs. Preserve per-launch hit rates rather than
 averaging percentages across unequal traffic volumes. Application replay follows
 [NVIDIA's cache-state guidance](https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html#application-replay).
+
+The 2026-10-18 records above retain their original 36 cases / 108 operations.
+The new 128/4,096 shapes have CPU contract coverage only; no new GPU validation,
+timing or profiling is implied. Resource caps are unchanged, and a larger matrix
+requires a fresh execution budget review rather than automatic retries or a
+timeout increase. To select the historical direct-run matrix explicitly, use
+`--query-chunks 512,1536,8192`; the current full-default coverage judge still
+requires all 60 cases. Use the archived source/controller for exact historical
+qualification. Existing case names, input seeds and measurements are unchanged.
 
 Direct execution uses the same CPU-built Native library as the other suites:
 

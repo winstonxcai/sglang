@@ -171,9 +171,9 @@ def test_paired_ratios_and_round_percentile():
 def test_prefill_read_matrix_shared_seeds_and_explicit_selection():
     args = cases.parser().parse_args(["--suite", "prefill-read"])
     matrix = cases.selected_cases(args)
-    assert len(matrix) == 36
+    assert len(matrix) == 60
     assert {c.history_length for c in matrix} == {143360}
-    assert {c.query_length for c in matrix} == {512, 1536, 8192}
+    assert {c.query_length for c in matrix} == {128, 512, 1536, 4096, 8192}
     assert {c.heads for c in matrix} == {64, 128}
     assert {c.stage for c in matrix} == set(cases.PREFILL_STAGES)
     assert {c.cache_policy for c in matrix} == {"warm", "rotating"}
@@ -182,8 +182,19 @@ def test_prefill_read_matrix_shared_seeds_and_explicit_selection():
         seed = cases.case_seed(case, cases.SEED)
         assert fixtures.setdefault(case.fixture_name, seed) == seed
         assert cases.case_suite(case) == "prefill-read"
-    assert len(fixtures) == 6
-    assert len(cases.selected_profile_matrix(suite="prefill-read")) == 108
+    assert len(fixtures) == 10
+    assert len(cases.selected_profile_matrix(suite="prefill-read")) == 180
+    # Keep original cases/names/seeds and explicit historical reproduction.
+    legacy = cases.parser().parse_args(
+        ["--suite", "prefill-read", "--query-chunks", "512,1536,8192"]
+    )
+    original = cases.selected_cases(legacy)
+    assert len(original) == 36
+    assert original == [c for c in matrix if c.query_length in (512, 1536, 8192)]
+    selected = cases.parser().parse_args(
+        ["--suite", "prefill-read", "--case", "prefill_h64_s143360_q128_warm_attention"]
+    )
+    assert [c.name for c in cases.selected_cases(selected)] == [selected.case]
     assert args.prefill_reader == "split"
     fused_args = cases.parser().parse_args(
         ["--suite", "prefill-read", "--prefill-reader", "fused"]
@@ -242,6 +253,12 @@ def test_prefill_three_way_ratios_and_timing_coverage():
         cases.validate_timing(candidate, suite="prefill-read", prefill_reader="fused")
     for change in (
         lambda p: p["cases"].pop(),
+        lambda p: p.update(
+            cases=[
+                c for c in p["cases"]
+                if c["case"]["query_length"] in (512, 1536, 8192)
+            ]
+        ),
         lambda p: p["cases"][0]["paths"].pop("packed256"),
         lambda p: p["cases"][0]["path_layouts"]["packed192"].update(record_bytes=328),
         lambda p: p.update(protocol=cases.PROTOCOL),
