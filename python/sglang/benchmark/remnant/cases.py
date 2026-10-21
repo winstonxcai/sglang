@@ -246,9 +246,7 @@ def paired_ratios(samples: dict[str, list[float]]) -> dict:
 
 
 def profile_matrix() -> list[tuple[str, str]]:
-    decode = [
-        DecodeCase(h, b, k).name for h in (64, 128) for b in (8, 16) for k in (512, 317)
-    ]
+    decode = [DecodeCase(h, b, 512).name for h in (64, 128) for b in (8, 16)]
     return [
         (suite, name)
         for suite, names in (
@@ -350,7 +348,7 @@ def parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--heads", default="64,128")
     p.add_argument("--batches", default="8,16")
-    p.add_argument("--topk-lengths", default="512,317")
+    p.add_argument("--topk-lengths", default="512")
     p.add_argument("--histories", default="143360")
     p.add_argument("--query-chunks", default="512,1536,8192")
     p.add_argument(
