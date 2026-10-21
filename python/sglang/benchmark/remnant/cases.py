@@ -21,6 +21,7 @@ PROTOCOL = "remnant-three-modes-v1"
 PREFILL_PROTOCOL = "remnant-prefill-read-v1"
 SEED = 20260919
 MODES = ("native", "triton", "kernel")
+DEFAULT_DECODE_BATCHES = (8, 16, 24, 28, 32)
 KEEP_COUNTS = tuple(range(64, 512, 64))
 PREFILL_VARIANTS = ("native", "packed192", "packed256")
 PREFILL_STAGES = ("reconstruction", "attention", "complete")
@@ -246,7 +247,9 @@ def paired_ratios(samples: dict[str, list[float]]) -> dict:
 
 
 def profile_matrix() -> list[tuple[str, str]]:
-    decode = [DecodeCase(h, b, 512).name for h in (64, 128) for b in (8, 16)]
+    decode = [
+        DecodeCase(h, b, 512).name for h in (64, 128) for b in DEFAULT_DECODE_BATCHES
+    ]
     return [
         (suite, name)
         for suite, names in (
@@ -347,7 +350,7 @@ def parser() -> argparse.ArgumentParser:
         help="Retained coordinates per C4 record; independent of --topk-lengths",
     )
     p.add_argument("--heads", default="64,128")
-    p.add_argument("--batches", default="8,16")
+    p.add_argument("--batches", default=",".join(map(str, DEFAULT_DECODE_BATCHES)))
     p.add_argument("--topk-lengths", default="512")
     p.add_argument("--histories", default="143360")
     p.add_argument("--query-chunks", default="512,1536,8192")

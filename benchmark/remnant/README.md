@@ -185,9 +185,11 @@ Stores exclude compressor projection and common compressor computation. Native
 invalid destinations are encoded as skipped plan entries before timing; its
 production writer does not accept negative destination pointers.
 
-Decode defaults: four cases, H64/H128 × B8/B16 × K512, Q1, SWA64, D512,
+Decode defaults: ten cases, H64/H128 × B8/B16/B24/B28/B32 × K512, Q1, SWA64, D512,
 seed 20260919, 10 warmups, 30 rounds, 100 CUDA graph replays per round sample.
-B32 is supplemental via `--batches 8,16,32`. K317 is removed from default
+B24/B28 cover the serving concurrency targets; B32 also covers the padded graph
+used for 29 or 30 decoding sequences with the local extended graph configuration.
+Larger batches are supplemental via `--batches 64`. K317 is removed from default
 timing/profiling; partial lengths remain covered by correctness tests. Historical
 results are unchanged, and explicit `--topk-lengths` remains available for timing
 reproduction. Modes share raw inputs, queries,
@@ -245,14 +247,14 @@ At 256, Packed Triton/Kernel producer bytes must match exactly. Every selected
 budget checks independent selection bitmaps and FP8 quantization intervals;
 attention output/LSE are compared
 with a matched Packed Torch reference at established atol/rtol 2e-2. Tests cover
-all four decode and 25 store cases, partial lengths, invalid/padded entries,
+all ten decode and 25 store cases, partial lengths, invalid/padded entries,
 duplicate selections, mappings and changing graph inputs. GPU skips are missing
 coverage, never passing validity.
 
 Nsight Compute captures warmed eager operations after initialization and
 compilation, using `--profile-mode` and one `--case`. The Modal profile action
-collects four decode cases and decode-r25-all_valid/prefill-r8192-all_valid in
-the selected supported modes: 18 captures at default 256, or 12 at other counts.
+collects ten decode cases and decode-r25-all_valid/prefill-r8192-all_valid in
+the selected supported modes: 36 captures at default 256, or 24 at other counts.
 It records every selected operation kernel including
 selection, reconstruction and combine; duration, DRAM traffic/bandwidth, L2,
 occupancy, registers, local spill traffic and warp stalls are required. Reports,

@@ -29,11 +29,11 @@ cases = load_module(
 
 def test_established_matrix_and_profile_coverage():
     matrix = cases.profile_matrix()
-    assert len(matrix) == 6
-    assert len(set(matrix)) == 6
-    assert len([x for x in matrix if x[0] == "decode"]) == 4
+    assert len(matrix) == 12
+    assert len(set(matrix)) == 12
+    assert len([x for x in matrix if x[0] == "decode"]) == 10
     assert {x[1] for x in matrix if x[0] == "decode"} == {
-        f"h{h}_b{b}_k512" for h in (64, 128) for b in (8, 16)
+        f"h{h}_b{b}_k512" for h in (64, 128) for b in (8, 16, 24, 28, 32)
     }
     defaults = cases.parser().parse_args(["--suite", "decode"])
     assert [("decode", c.name) for c in cases.selected_cases(defaults)] == [
@@ -78,11 +78,11 @@ def test_invalid_modes(value):
 @pytest.mark.parametrize("keep_count", range(64, 512, 64))
 def test_survivor_counts_select_only_supported_paths(keep_count):
     args = cases.parser().parse_args(["--keep-count", str(keep_count)])
-    assert len(cases.selected_cases(args)) == 29
+    assert len(cases.selected_cases(args)) == 35
     expected = cases.MODES if keep_count == 256 else ("native", "triton")
     assert cases.benchmark_modes(args.keep_count, args.modes) == expected
     matrix = cases.selected_profile_matrix(keep_count=keep_count)
-    assert len(matrix) == 6 * len(expected)
+    assert len(matrix) == 12 * len(expected)
     assert {mode for _, _, mode in matrix} == set(expected)
     assert cases.benchmark_modes(keep_count, "native") == ("native",)
     # Survivor count never changes the raw-fixture seed or geometric matrix.
@@ -749,7 +749,12 @@ def benchmark():
 @pytest.mark.parametrize("keep_count", [192, 256])
 @pytest.mark.parametrize(
     "heads,batch,length",
-    [(h, b, 512) for h in (64, 128) for b in (8, 16)],
+    [
+        (case.heads, case.batch, case.topk_length)
+        for case in cases.selected_cases(
+            cases.parser().parse_args(["--suite", "decode"])
+        )
+    ],
 )
 def test_gpu_decode_outputs(heads, batch, length, keep_count, benchmark):
     import torch
@@ -850,11 +855,12 @@ def test_cli_defaults_and_supplemental_matrix():
         args.repeats,
         args.prefill_repeats,
     ) == (20260919, 10, 30, 100, 20)
+    assert args.batches == "8,16,24,28,32"
     assert args.topk_lengths == "512"
-    assert len(cases.selected_cases(args)) == 29
-    args = cases.parser().parse_args(["--suite", "decode", "--batches", "32"])
+    assert len(cases.selected_cases(args)) == 35
+    args = cases.parser().parse_args(["--suite", "decode", "--batches", "64"])
     assert len(cases.selected_cases(args)) == 2
-    assert all(c.batch == 32 for c in cases.selected_cases(args))
+    assert all(c.batch == 64 for c in cases.selected_cases(args))
     for argv in (
         ["--case", "missing"],
         ["--profile-mode", "triton"],
