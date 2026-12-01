@@ -1,21 +1,48 @@
-"""Native and Packed cache configuration for DeepSeek V4.
+"""Startup cache profiles and storage geometry for Remnant.
 
 Author: Winston Cai.
 """
 
 import json
+import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
+
+CACHE_FORMATS = ("baseline", "remnant")
+
+
+def model_family_of(args: Any) -> str:
+    """Read the resolved family carried with ServerArgs into child workers."""
+    return getattr(args, "_kv_cache_model_family", "unknown")
+
+
+def resolve_model_family(config: Any) -> str:
+    text = getattr(config, "text_config", config)
+    model_type = getattr(text, "model_type", None)
+    if model_type == "glm5_next_text":
+        return "glm53"
+    if model_type == "deepseek_v41":
+        return "dsv41"
+    if model_type == "deepseek_v4" or "DeepseekV4ForCausalLM" in (
+        getattr(text, "architectures", None) or ()
+    ):
+        return "dsv4"
+    return "unknown"
+
+
+def validate_cache_format(value: str) -> None:
+    if value not in CACHE_FORMATS:
+        raise ValueError(f"kv_cache_format must be baseline or remnant, got {value!r}")
+
 
 # --- compressed-latent geometry (fixed by DeepSeek-V4) ----------------------
 HEAD_DIM = 512  # full compressed-latent dimension
 ROPE_DIM = 64  # rotary tail dims
 NOPE_DIM = HEAD_DIM - ROPE_DIM  # 448
-TILE_SIZE = 64  # native store's fp8 scale tile
+TILE_SIZE = 64  # stock FP8 store scale tile
 BITMAP_WORDS = HEAD_DIM // 64  # 8  (uint64 words per packed row)
-# Default geometry and the unchanged optimized CUDA/Direct ABI. Triton derives
-# each layer's geometry from its resolved layout and actual tensor metadata.
+# Default C4 geometry. Each layer can select its own value-plane width.
 PACKED_KEPT_VALUES = HEAD_DIM // 2
 PACKED_VALUE_BYTES = PACKED_KEPT_VALUES  # raw FP8 E4M3 codes
 PACKED_BITMAP_BYTES = BITMAP_WORDS * 8
@@ -23,14 +50,9 @@ PACKED_SCALE_BYTES = HEAD_DIM // TILE_SIZE
 PACKED_RECORD_BYTES = (
     PACKED_VALUE_BYTES + PACKED_BITMAP_BYTES + PACKED_SCALE_BYTES
 )  # 328 B
-NATIVE_RECORD_BYTES = 584
+BASELINE_RECORD_BYTES = 584
 FP8_E4M3_MAX = 448.0
 
-# ServerArgs configures this once during startup, before any cache pool or
-# CUDA graph workspace is allocated. Native remains the safe default.
-_CACHE_FORMAT = "native"
-_CACHE_IMPLEMENTATION = "kernel"
-_STORE_IMPLEMENTATION = "kernel"
 VALID_KEEP_COUNTS = (64, 128, 192, 256, 320, 384, 448)
 
 
@@ -81,6 +103,125 @@ def parse_layer_keep_counts(
 
 
 @dataclass(frozen=True)
+class CacheProfile:
+    """Absolute layer index to its storage owner (-1 for an unaffected layer)."""
+
+    family: str
+    owners: tuple[int, ...]
+    counts: tuple[int, ...]
+
+    def count_for(self, layer_id: int) -> int:
+        if not 0 <= layer_id < len(self.owners) or self.owners[layer_id] < 0:
+            raise ValueError(f"Layer {layer_id} has no Remnant cache in {self.family}")
+        return self.counts[self.owners[layer_id]]
+
+    def row_bytes(self, layer_id: int) -> int:
+        count = self.count_for(layer_id)
+        if self.family == "dsv41":
+            return count // 2 + 64 + 32
+        return count + 64 + (8 if self.family == "dsv4" else 0)
+
+    def page_bytes(self, layer_id: int, page_size: int) -> int:
+        if page_size <= 0:
+            raise ValueError(f"Invalid Remnant page size {page_size}")
+        size = self.row_bytes(layer_id) * page_size
+        return (size + 255) // 256 * 256 if self.family == "dsv41" else size
+
+
+def validate_requested_backends(args: Any, profile: CacheProfile) -> None:
+    expected = "dsa" if profile.family == "glm53" else "dsv4"
+    for name in (
+        "attention_backend",
+        "prefill_attention_backend",
+        "decode_attention_backend",
+    ):
+        selected = getattr(args, name, None)
+        if selected not in (None, expected):
+            flag = name.replace("_", "-")
+            raise ValueError(
+                f"Remnant on {profile.family} requires --{flag} {expected}, got {selected!r}"
+            )
+
+
+def validate_remnant_dispatch(
+    args: Any, profile: CacheProfile, *, is_sm90: bool
+) -> None:
+    """Validate the available kernel before allocating any cache pages."""
+    if not is_sm90:
+        raise ValueError("Remnant requires H100/SM90 kernels")
+    if profile.family in ("dsv4", "dsv41"):
+        if getattr(args, "dsv4_attn_backend", "auto") not in ("auto", "flashmla"):
+            raise ValueError("DeepSeek Remnant requires --dsv4-attn-backend flashmla")
+        if (
+            resolve_dsv4_prefill_backend(getattr(args, "dsv4_prefill_backend", "auto"))
+            != "flashmla_sparse"
+        ):
+            raise ValueError("DeepSeek Remnant requires FlashMLA BF16 sparse prefill")
+
+
+def profile_of(args: Any) -> CacheProfile | None:
+    return getattr(args, "_remnant_cache_profile", None)
+
+
+def validate_serving_options(args: Any) -> None:
+    mode = getattr(args, "kv_cache_format", "baseline")
+    validate_cache_format(mode)
+    count = getattr(args, "kv_cache_keep_count", None)
+    overrides = getattr(args, "kv_cache_layer_keep_counts", None)
+    if mode == "baseline" and (count is not None or overrides is not None):
+        raise ValueError("Keep-count options require --kv-cache-format remnant")
+    if count is not None:
+        validate_keep_count(count)
+    parse_layer_keep_counts(overrides)
+    if mode == "remnant" and getattr(args, "enable_hierarchical_cache", False):
+        raise ValueError(
+            "Remnant does not support HiCache (--enable-hierarchical-cache)"
+        )
+
+
+def resolve_cache_profile(args: Any, hf_config: Any) -> CacheProfile | None:
+    validate_serving_options(args)
+    if args.kv_cache_format == "baseline":
+        return None
+    config = getattr(hf_config, "text_config", hf_config)
+    family = resolve_model_family(hf_config)
+    count = getattr(args, "kv_cache_keep_count", None) or PACKED_KEPT_VALUES
+    overrides = dict(
+        parse_layer_keep_counts(getattr(args, "kv_cache_layer_keep_counts", None))
+    )
+    if family == "glm53":
+        owner_ids = set(config.full_attention_layer_ids)
+        owners = [i if i in owner_ids else -1 for i in range(config.num_hidden_layers)]
+    elif family in ("dsv4", "dsv41"):
+        owners = []
+        sources = set(getattr(config, "kv_source_layer_ids", ()))
+        latest = {}
+        for i, ratio in enumerate(config.compress_ratios):
+            if family == "dsv4":
+                owners.append(i if ratio == 4 else -1)
+            elif ratio in (1, 2):
+                if i in sources:
+                    latest[ratio] = i
+                if ratio not in latest:
+                    raise ValueError(
+                        f"V4.1 layer {i} has no preceding ratio-{ratio} cache owner"
+                    )
+                owners.append(latest[ratio])
+            else:
+                owners.append(-1)
+    else:
+        raise ValueError("--kv-cache-format remnant requires a supported model")
+    for layer in overrides:
+        if layer >= len(owners) or owners[layer] != layer:
+            raise ValueError(f"Layer {layer} does not own a Remnant cache in {family}")
+    return CacheProfile(
+        family,
+        tuple(owners),
+        tuple(overrides.get(i, count) for i in range(len(owners))),
+    )
+
+
+@dataclass(frozen=True)
 class PackedLayerLayout:
     """Immutable geometry for one absolute model layer (not its C4-pool index)."""
 
@@ -97,190 +238,108 @@ class PackedLayerLayout:
         return self.keep_count + PACKED_BITMAP_BYTES + PACKED_SCALE_BYTES
 
 
-@dataclass(frozen=True)
-class PackedProfile:
-    default_count: int = PACKED_KEPT_VALUES
-    overrides: tuple[tuple[int, int], ...] = ()
-    compression_ratios: tuple[int, ...] | None = None
-
-    def layouts(
-        self,
-        ratios: Sequence[int],
-        start: int = 0,
-        end: int | None = None,
-    ) -> tuple[PackedLayerLayout, ...]:
-        ratios = tuple(ratios)
-        if self.compression_ratios is not None and ratios != self.compression_ratios:
-            raise ValueError("Packed profile does not match model compression ratios")
-        overrides = dict(self.overrides)
-        for layer in overrides:
-            if layer >= len(ratios) or ratios[layer] != 4:
-                raise ValueError(
-                    f"Packed override layer {layer} is missing or is not a C4 layer"
-                )
-        stop = len(ratios) if end is None else end
-        if not 0 <= start <= stop <= len(ratios):
-            raise ValueError(f"invalid Packed model layer range [{start}, {stop})")
-        return tuple(
-            PackedLayerLayout(i, overrides.get(i, self.default_count))
-            for i in range(start, stop)
-            if ratios[i] == 4
-        )
-
-    @property
-    def nondefault(self) -> bool:
-        counts = (
-            [x.keep_count for x in self.layouts(self.compression_ratios)]
-            if self.compression_ratios is not None
-            else [self.default_count, *(count for _, count in self.overrides)]
-        )
-        return any(count != PACKED_KEPT_VALUES for count in counts)
-
-
-_PROFILE = PackedProfile()
-
-
-def packed_profile() -> PackedProfile:
-    return _PROFILE
-
-
-def packed_layouts(
-    ratios: Sequence[int],
-    start: int = 0,
-    end: int | None = None,
-) -> tuple[PackedLayerLayout, ...]:
-    return _PROFILE.layouts(ratios, start, end)
-
-
-def configure_cache_format(
-    cache_format: str,
-    implementation: str = "kernel",
-    store_implementation: str | None = None,
-    *,
-    keep_count: int = PACKED_KEPT_VALUES,
-    layer_keep_counts: str | Mapping[str | int, int] | None = None,
-    compression_ratios: Sequence[int] | None = None,
-    hierarchical_cache: bool = False,
-    publish: bool = True,
-) -> None:
-    """Set startup configuration; Native ignores the Packed implementation."""
-    if cache_format not in {"native", "remnant"}:
-        raise ValueError(
-            "dsv4_c4_cache_format must be 'native' or 'remnant', "
-            f"got {cache_format!r}"
-        )
-    if implementation not in {"triton", "kernel"}:
-        raise ValueError(
-            "dsv4_c4_cache_implementation must be 'triton' or 'kernel', "
-            f"got {implementation!r}"
-        )
-    if store_implementation not in {None, "triton", "kernel"}:
-        raise ValueError(
-            "dsv4_c4_cache_store_implementation must be None, 'triton' or 'kernel', "
-            f"got {store_implementation!r}"
-        )
-    profile = PackedProfile(
-        validate_keep_count(keep_count),
-        parse_layer_keep_counts(layer_keep_counts),
-        None if compression_ratios is None else tuple(compression_ratios),
-    )
-    if cache_format == "native" and (
-        keep_count != PACKED_KEPT_VALUES or layer_keep_counts is not None
-    ):
-        raise ValueError(
-            "Packed survivor options require --dsv4-c4-cache-format remnant"
-        )
-    if profile.compression_ratios is not None:
-        profile.layouts(profile.compression_ratios)
-    store = store_implementation or implementation
-    # Before model resolution, overrides may cover every nondefault count.
-    # Validate the effective dispatch only once the complete profile is known.
-    check_dispatch = publish or compression_ratios is not None or not profile.overrides
+def deepseek_profile_for_layer(
+    profile: CacheProfile | None, layer_id: int
+) -> CacheProfile | None:
+    """Return the DeepSeek profile when this layer reads a Remnant cache."""
     if (
-        check_dispatch
-        and profile.nondefault
-        and (implementation != "triton" or store != "triton")
+        profile is not None
+        and profile.family in ("dsv4", "dsv41")
+        and 0 <= layer_id < len(profile.owners)
+        and profile.owners[layer_id] >= 0
     ):
-        raise ValueError(
-            "non-256 Packed counts require Triton storage and reconstruction"
-        )
-    if check_dispatch and profile.nondefault and hierarchical_cache:
-        raise ValueError("non-256 Packed counts do not support HiCache")
-    if not publish:
-        return
-    global _CACHE_FORMAT, _CACHE_IMPLEMENTATION, _STORE_IMPLEMENTATION, _PROFILE
-    _CACHE_FORMAT = cache_format
-    _CACHE_IMPLEMENTATION = implementation
-    _STORE_IMPLEMENTATION = store
-    _PROFILE = profile
-
-
-def configure_from_args(
-    args: Any,
-    compression_ratios: Sequence[int] | None = None,
-    *,
-    publish: bool = True,
-) -> None:
-    """Publish startup geometry atomically, including in spawned workers."""
-    configure_cache_format(
-        getattr(args, "dsv4_c4_cache_format", "native"),
-        getattr(args, "dsv4_c4_cache_implementation", "kernel"),
-        getattr(args, "dsv4_c4_cache_store_implementation", None),
-        keep_count=getattr(args, "dsv4_c4_cache_keep_count", PACKED_KEPT_VALUES),
-        layer_keep_counts=getattr(args, "dsv4_c4_cache_layer_keep_counts", None),
-        compression_ratios=(
-            compression_ratios
-            if compression_ratios is not None
-            else getattr(args, "_dsv4_c4_cache_compression_ratios", None)
-        ),
-        hierarchical_cache=getattr(args, "enable_hierarchical_cache", False),
-        publish=publish,
-    )
-
-
-def _snapshot_dispatch() -> tuple[str, str, str, PackedProfile]:
-    return _CACHE_FORMAT, _CACHE_IMPLEMENTATION, _STORE_IMPLEMENTATION, _PROFILE
-
-
-def _restore_dispatch(state: tuple[str, str, str, PackedProfile] | None) -> None:
-    global _CACHE_FORMAT, _CACHE_IMPLEMENTATION, _STORE_IMPLEMENTATION, _PROFILE
-    _CACHE_FORMAT, _CACHE_IMPLEMENTATION, _STORE_IMPLEMENTATION, _PROFILE = (
-        state if state is not None else ("native", "kernel", "kernel", PackedProfile())
-    )
-
-
-def _dispatch_from_args(args: Any) -> tuple[str, str, str, PackedProfile]:
-    """Validate a context's startup dispatch without changing the active model."""
-    previous = _snapshot_dispatch()
-    try:
-        configure_from_args(args)
-        return _snapshot_dispatch()
-    finally:
-        _restore_dispatch(previous)
-
-
-def cache_format() -> str:
-    return _CACHE_FORMAT
-
-
-def cache_implementation() -> str:
-    return _CACHE_IMPLEMENTATION
-
-
-def cache_store_implementation() -> str:
-    """Resolved store mode; omitted overrides follow the decode implementation."""
-    return _STORE_IMPLEMENTATION
+        return profile
+    return None
 
 
 def packed_enabled() -> bool:
-    """Whether the startup flag selected the persistent packed layout."""
-    return _CACHE_FORMAT == "remnant"
+    """Whether the active model uses the three-plane V4 C4 cache."""
+    from sglang.srt.runtime_context import get_model
+
+    profile = get_model().remnant_profile
+    return profile is not None and profile.family == "dsv4"
 
 
-def validate_packed_static_config() -> None:
-    """Check dispatch compatibility without reading tensors during graph replay."""
-    if packed_enabled() and _PROFILE.nondefault:
-        if _CACHE_IMPLEMENTATION != "triton" or _STORE_IMPLEMENTATION != "triton":
-            raise RuntimeError(
-                "non-256 Packed counts require Triton storage and reconstruction"
-            )
+def packed_layouts(
+    ratios: Sequence[int], start: int = 0, end: int | None = None
+) -> tuple[PackedLayerLayout, ...]:
+    from sglang.srt.runtime_context import get_model
+
+    profile = get_model().remnant_profile
+    if (
+        profile is None
+        or profile.family != "dsv4"
+        or len(profile.owners) != len(ratios)
+    ):
+        raise ValueError("C4 pool requires the model's resolved Remnant profile")
+    stop = len(ratios) if end is None else end
+    return tuple(
+        PackedLayerLayout(layer_id, profile.count_for(layer_id))
+        for layer_id in range(start, stop)
+        if ratios[layer_id] == 4
+    )
+
+
+def resolve_dsv4_prefill_backend(backend: str = "auto") -> str:
+    """Resolve CLI/debug precedence once; callers retain the effective policy.
+
+    Author: Winston Cai. Kept free of CUDA/Triton imports for startup checks.
+    """
+    if backend not in ("auto", "flashmla_sparse", "flashmla_sparse_q8"):
+        raise ValueError(f"Unsupported DeepSeek V4 prefill backend: {backend!r}")
+    override = os.getenv("SGLANG_DSV4_Q8KV8_PREFILL")
+    q8 = (
+        override.lower() in {"1", "true", "yes", "on"}
+        if override is not None
+        else backend == "flashmla_sparse_q8"
+    )
+    return "flashmla_sparse_q8" if q8 else "flashmla_sparse"
+
+
+def validate_v41_cache_args(args: Any) -> None:
+    """Validate opt-in FP4 independently of V4 C4 dispatch publication."""
+    mode = getattr(args, "kv_cache_format", "baseline")
+    if mode != "remnant" or model_family_of(args) != "dsv41":
+        return
+    conflicts = []
+    for name in (
+        "enable_hierarchical_cache",
+        "enable_hisparse",
+        "enable_prefill_cp",
+        "enable_encoder_swa_bounded_replay",
+        "enable_decoder_swa_bounded_replay",
+        "disaggregation_decode_enable_offload_kvcache",
+    ):
+        if getattr(args, name, False):
+            conflicts.append(name)
+    if getattr(args, "disaggregation_mode", "null") not in (None, "null"):
+        conflicts.append("disaggregation_mode")
+    if getattr(args, "speculative_algorithm", None) is not None:
+        conflicts.append("speculative_algorithm")
+    if getattr(args, "cpu_offload_gb", 0) > 0:
+        conflicts.append("cpu_offload_gb")
+    from sglang.srt.environ import envs
+
+    # The upstream default is v4, even when unset. Only explicit legacy
+    # overrides can conflict with the new mode; auto is neutral.
+    if any(
+        field.is_set() and field.get().lower() != "auto"
+        for field in (
+            envs.SGLANG_DSV4_KV_LAYOUT,
+            envs.SGLANG_DSV4_COMPRESSED_KV_LAYOUT,
+        )
+    ):
+        conflicts.append("legacy SGLANG_DSV4_*KV_LAYOUT settings")
+    from sglang.kernels.ops.attention.dsv4.unified_kv_kernels.env_gate import (
+        is_unified_kv_triton,
+    )
+
+    if is_unified_kv_triton():
+        conflicts.append("unified KV storage")
+    if conflicts:
+        raise ValueError(
+            "V4.1 --kv-cache-format "
+            + mode
+            + " is incompatible with "
+            + ", ".join(conflicts)
+        )

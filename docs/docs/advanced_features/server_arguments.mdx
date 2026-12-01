@@ -208,6 +208,26 @@ Please consult the documentation below and [server_args.py](https://github.com/s
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`auto`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: str</td>
     </tr>
+
+    {/* Author: Winston Cai. Remnant fork cache controls. */}
+    <tr>
+      <td>`--kv-cache-format`</td>
+      <td>Shared cache format for DeepSeek V4, V4.1 and GLM-5.3-Flash. Baseline uses upstream dispatch. Remnant uses FlashMLA on DeepSeek and TileLang with FP8 E4M3 on GLM. Vision-capable GLM checkpoints require `--language-model-only`. HiCache requires baseline.</td>
+      <td>`baseline`</td>
+      <td>baseline, remnant</td>
+    </tr>
+    <tr>
+      <td>`--kv-cache-keep-count`</td>
+      <td>Coordinates retained per 512-dimensional Remnant row.</td>
+      <td>256 in Remnant</td>
+      <td>64, 128, 192, 256, 320, 384, 448</td>
+    </tr>
+    <tr>
+      <td>`--kv-cache-layer-keep-counts`</td>
+      <td>Remnant overrides as a JSON object keyed by zero-based cache-owning layer ID. V4.1 readers use their owner's count.</td>
+      <td>None</td>
+      <td>JSON object</td>
+    </tr>
 </tbody>
 </table>
 

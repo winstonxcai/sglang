@@ -5,8 +5,6 @@ Author: Winston Cai.
 
 from __future__ import annotations
 
-from sglang.srt import remnant as _sg_lr
-
 import logging
 from contextlib import nullcontext
 from typing import List, Literal, NamedTuple, Optional, Sequence, Tuple, Union
@@ -31,13 +29,14 @@ from sglang.kernels.ops.attention.dsv4.kv_norm_rope_store import (
     fused_k_norm_rope_uniform_fp8,
 )
 from sglang.kernels.ops.attention.dsv4.unified_kv_kernels import layout
+from sglang.srt import remnant as _sg_lr
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.hip_flash_mla import resolve_hip_flashmla_backend
 from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
 from sglang.srt.mem_cache.deepseek_v4_compress_state import CompressStatePool
 from sglang.srt.mem_cache.memory_pool import KVCache
-from sglang.srt.runtime_context import get_exec, get_platform, get_spec
+from sglang.srt.runtime_context import get_exec, get_model, get_platform, get_spec
 from sglang.srt.utils import ceil_div, is_gfx95_supported, is_hip
 
 logger = logging.getLogger(__name__)
@@ -149,6 +148,15 @@ def resolve_compressed_kv_layout(
     """Layout of one compress ratio's cache next to a ``kv_layout`` main cache.
     The ratio-1/2 latents are already e2m1 with per-16 e4m3 scales, so ``V41_FP4``
     is lossless for them; ratios 4 / 128 are not fp4-rounded and stay fp8."""
+    if option == "sm90_remnant":
+        if kv_layout is not KVLayout.V4:
+            raise ValueError("SM90 FP4 requires V4 SWA")
+        # Empty C4/C128 placeholder pools are still constructed by V4.1.
+        if compress_ratio in (4, 128):
+            return KVLayout.V4
+        if compress_ratio not in (1, 2):
+            raise ValueError("SM90 FP4 global caches require ratio 1 or 2")
+        return KVLayout.V41_FP4_REMNANT
     if option is not None:
         option = option.lower()
         assert option in (
@@ -173,6 +181,13 @@ def select_dsv4_kv_layout() -> Tuple[KVLayout, Optional[str]]:
     """The (main-cache layout, compressed-cache option) for a new DeepSeek-V4
     family pool; the V4.1 layouts exist only in SM100 / SM103 FlashMLA or gfx950
     AITER attention."""
+    if get_model().cache_model_family == "dsv41" and get_model().kv_cache_format == "remnant":
+        if not get_platform().is_sm90 or get_exec().kernel.dsv4_attn_backend not in (
+            "auto",
+            "flashmla",
+        ):
+            raise ValueError("Explicit V4.1 FP4 requires SM90 FlashMLA")
+        return KVLayout.V4, "sm90_remnant"
     mode = envs.SGLANG_DSV4_KV_LAYOUT.get().lower()
     option = envs.SGLANG_DSV4_COMPRESSED_KV_LAYOUT.get().lower()
     if get_exec().kernel.dsv4_attn_backend == "trtllm":
@@ -224,6 +239,7 @@ class DeepSeekV4SingleKVPool(KVCache):
         end_layer: Optional[int] = None,
         kv_layout: Union[str, KVLayout] = KVLayout.V4,
         global_page_size: Optional[int] = None,
+        remnant_owner_layers: Sequence[int] = (),
     ):
         super().__init__(
             size,
@@ -246,6 +262,7 @@ class DeepSeekV4SingleKVPool(KVCache):
         # V4 keeps its 64 RoPE dims in bf16; the V4.1 layouts quantize them too.
         self.rope_storage_dtype = torch.bfloat16
         self.k_with_scale_buffer_dtype = torch.int8
+        self.remnant_owner_layers = tuple(remnant_owner_layers)
         self._create_buffers()
 
     def _create_buffers(self):
@@ -255,6 +272,24 @@ class DeepSeekV4SingleKVPool(KVCache):
                 if self.custom_mem_pool
                 else nullcontext()
             ):
+                if self.kv_layout is KVLayout.V41_FP4_REMNANT:
+                    if len(self.remnant_owner_layers) != self.layer_num:
+                        raise ValueError(
+                            "V4.1 Remnant requires one profile per cache owner"
+                        )
+                    pages = _num_dsv4_physical_kv_pages(
+                        self.size, self.page_size, self.global_page_size
+                    )
+                    profile = get_model().remnant_profile
+                    self.kv_buffer = [
+                        torch.zeros(
+                            (pages, profile.page_bytes(owner, self.page_size)),
+                            dtype=torch.uint8,
+                            device=self.device,
+                        )
+                        for owner in self.remnant_owner_layers
+                    ]
+                    return
                 self.kv_buffer = [
                     self.create_buffer(
                         num_pages=_num_dsv4_physical_kv_pages(
@@ -326,6 +361,19 @@ class DeepSeekV4SingleKVPool(KVCache):
         """Quantize ``cache_k`` ``[n, 512]`` bf16 into this pool's layout at ``loc``.
         ``freqs_cis`` (V4.1 only) rotates the RoPE tail in-kernel, so the input is
         the un-rotated latent and the fp4 / fp8 rounding happens once."""
+        if self.kv_layout is KVLayout.V41_FP4_REMNANT:
+            from sgl_kernel.flash_mla import remnant_store_fp4
+
+            owner = self.remnant_owner_layers[layer_id]
+            remnant_store_fp4(
+                cache_k,
+                loc,
+                self.kv_buffer[layer_id],
+                self.page_size,
+                get_model().remnant_profile.count_for(owner),
+                freqs_cis,
+            )
+            return
         return fused_store_cache(
             input=cache_k,
             cache=self.kv_buffer[layer_id],
@@ -430,18 +478,8 @@ class RemnantPackedKVPool(DeepSeekV4SingleKVPool):
         return local
 
     def _create_buffers(self):
-        if self.layouts is None:
-            profile = _sg_lr.packed_profile()
-            if profile.overrides:
-                raise ValueError(
-                    "Packed layer overrides require explicit model-to-pool layouts"
-                )
-            self.layouts = tuple(
-                _sg_lr.PackedLayerLayout(i, profile.default_count)
-                for i in range(self.layer_num)
-            )
-        if len(self.layouts) != self.layer_num:
-            raise ValueError("Packed layout count must match local C4 layer count")
+        if self.layouts is None or len(self.layouts) != self.layer_num:
+            raise ValueError("C4 pool requires one resolved layout per local owner")
         counts = tuple(layout.keep_count for layout in self.layouts)
         # Scalar compatibility metadata exists only when every layer has one layout.
         self.record_bytes_by_layer = tuple(
@@ -600,9 +638,9 @@ class HiSparseC4DevicePool(DeepSeekV4SingleKVPool):
             kv_layout=kv_layout,
         )
         # The HiSparse transfer kernels hardcode the V4 token layout.
-        assert (
-            self.kv_layout is KVLayout.V4
-        ), f"HiSparse C4 pools support the V4 layout only, got {self.kv_layout}"
+        assert self.kv_layout is KVLayout.V4, (
+            f"HiSparse C4 pools support the V4 layout only, got {self.kv_layout}"
+        )
 
         self.data_ptrs = torch.tensor(
             [x.data_ptr() for x in self.kv_buffer],
@@ -1293,9 +1331,9 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                 ),
             )
         elif self._unified_kv:
-            assert (
-                self.kv_layout is KVLayout.V4
-            ), "unified_kv keeps bf16 rows, not a paged FlashMLA layout"
+            assert self.kv_layout is KVLayout.V4, (
+                "unified_kv keeps bf16 rows, not a paged FlashMLA layout"
+            )
             self.swa_kv_pool = None
             swa_ring_size = get_swa_ring_size(
                 self.sliding_window, get_spec().speculative_algorithm is not None
@@ -1625,9 +1663,9 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             if ratio in (1, 2)
         }
         if low_ratio_sources:
-            assert (
-                self.full_size is not None
-            ), "low compress ratios need the full pool size"
+            assert self.full_size is not None, (
+                "low compress ratios need the full pool size"
+            )
             assert not self._unified_kv, "unified_kv has no low compress ratio layout"
 
         if not self._unified_kv:
@@ -1644,9 +1682,9 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                         )
                     pool_cls = RemnantPackedKVPool
                 elif ratio == 4 and enable_hisparse:
-                    assert (
-                        not self.uniform_fp8
-                    ), "enable_hisparse is not supported with --dsv4-attn-backend trtllm."
+                    assert not self.uniform_fp8, (
+                        "enable_hisparse is not supported with --dsv4-attn-backend trtllm."
+                    )
                     pool_cls = HiSparseC4DevicePool
                 self.kv_pools[ratio] = self._make_kv_pool(
                     size=config.kv_size,
@@ -1728,6 +1766,8 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             extra["layouts"] = _sg_lr.packed_layouts(
                 self.compression_ratios, self._stage_start, self._stage_end
             )
+        if kv_layout is KVLayout.V41_FP4_REMNANT:
+            extra["remnant_owner_layers"] = self.sources_by_ratio[global_page_size // page_size]
         return cls(
             size,
             page_size,
@@ -1902,9 +1942,9 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
     def get_attention_compress_states(self, layer_id: int) -> CompressStatePool:
         self.wait_layer_transfer(layer_id)
         compress_state_pool = self.compress_state_pools[layer_id]
-        assert (
-            compress_state_pool is not None
-        ), "Only c4/c128 layers and ratio-2 kv_source layers have attention states."
+        assert compress_state_pool is not None, (
+            "Only c4/c128 layers and ratio-2 kv_source layers have attention states."
+        )
         return compress_state_pool
 
     def get_online_c128_mtp_state_slot_offset(self) -> int:
@@ -1961,9 +2001,9 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         # One index list addresses every request-state buffer (one per layer), so
         # the request-scoped pools must share a ring layout.
         layout = (pools[0].ratio, pools[0].online, pools[0].ring_size)
-        assert all(
-            (p.ratio, p.online, p.ring_size) == layout for p in pools
-        ), "request-scoped state pools must share one ring layout"
+        assert all((p.ratio, p.online, p.ring_size) == layout for p in pools), (
+            "request-scoped state pools must share one ring layout"
+        )
         return pools[0].transfer_indices(req_pool_idx, seq_len)
 
     def clear_request_scoped_state(self, req_pool_idx: int) -> None:
@@ -2011,9 +2051,9 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
     def get_indexer_compress_states(self, layer_id: int) -> CompressStatePool:
         self.wait_layer_transfer(layer_id)
         indexer_compress_state_pool = self.indexer_compress_state_pools[layer_id]
-        assert (
-            indexer_compress_state_pool is not None
-        ), "Only c4 layers have indexer states."
+        assert indexer_compress_state_pool is not None, (
+            "Only c4 layers have indexer states."
+        )
         return indexer_compress_state_pool
 
     def _swa_local_layer_id(self, layer_id: int) -> int:
@@ -2062,6 +2102,8 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         kernel detects the extra cache's format from."""
         _, _, compress_kv_pool = self.layer_mapping[layer_id]
         assert compress_kv_pool is not None
+        if compress_kv_pool.kv_layout is KVLayout.V41_FP4_REMNANT:
+            return get_model().remnant_profile.row_bytes(layer_id)
         return compress_kv_pool.kv_cache_total_dim
 
     def get_swa_key_layout(self) -> KVLayout:
@@ -2127,9 +2169,9 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
 
     def _indexer_pool(self, compress_ratio: int) -> DeepSeekV4IndexerPool:
         pool = self.index_pools.get(compress_ratio)
-        assert (
-            pool is not None
-        ), f"No indexer pool for compression ratio {compress_ratio}"
+        assert pool is not None, (
+            f"No indexer pool for compression ratio {compress_ratio}"
+        )
         return pool
 
     def get_low_ratio_index_k_dequant(
@@ -2328,9 +2370,9 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         _, compress_layer_id, compress_kv_pool = self.layer_mapping[layer_id]
         assert compress_kv_pool is not None
         if freqs_cis is not None:
-            assert (
-                compress_kv_pool.kv_layout is KVLayout.V41_FP4
-            ), "in-kernel RoPE is for the fp4 cache; fp8 caches take the finished value"
+            assert compress_kv_pool.kv_layout.is_fp4, (
+                "in-kernel RoPE is for the fp4 cache; fp8 caches take the finished value"
+            )
         return compress_kv_pool.set_key_buffer_fused(
             compress_layer_id, loc, cache_k, freqs_cis
         )

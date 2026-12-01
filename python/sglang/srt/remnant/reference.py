@@ -2,16 +2,9 @@
 
 Author: Winston Cai.
 
-No persistent state here. The keep-mask helper is a shared production primitive;
-the Torch pack/unpack functions are numerical references. Production storage and
-reconstruction wrappers live in packed.py; the runtime integration is in the
-normal SGLang cache, compressor, and backend modules.
-
-The exact-global keep-mask (`topmag_keep_mask`) is the single source of truth.
-It MUST be computed once from the unmodified latent and passed explicitly to
-the Triton packer and matched numerical references — re-running `topk` (e.g.
-after pruning, or on inputs with natural zeros / cutoff ties) does not reproduce
-the same index set.
+The producers run in FlashMLA and TileLang. These independent Torch references
+compute selection from the original unmodified latent so ties and zeros retain
+their original coordinate ordering.
 """
 
 import torch
@@ -25,9 +18,8 @@ def topmag_keep_mask(latent: torch.Tensor, keep: float) -> torch.Tensor:
 
     keep_k  = round(HEAD_DIM * keep)  retained coords per row
     prune_k = HEAD_DIM - keep_k       dropped coords per row
-    The mask is the complement of `mag.topk(prune_k, largest=False).indices`,
-    i.e. the largest-|·| keep_k coords. Computed from the UNMODIFIED latent;
-    never recompute it after pruning (see module docstring).
+    Discard in ascending magnitude order, then ascending coordinate order.
+    V4 C4 and GLM therefore retain the higher coordinates at the cutoff.
     """
     keep_k = int(round(config.HEAD_DIM * keep))
     prune_k = config.HEAD_DIM - keep_k
@@ -35,10 +27,10 @@ def topmag_keep_mask(latent: torch.Tensor, keep: float) -> torch.Tensor:
     if prune_k <= 0:
         return mask
     mag = latent.abs().float()
-    _, idx = mag.topk(prune_k, dim=-1, largest=False)  # [n, prune_k]
+    idx = mag.argsort(dim=-1, stable=True)[..., :prune_k]
     # Advanced-index assignment with the Python scalar ``False`` triggers a
     # CPU-to-CUDA scalar copy, which CUDA graph capture rejects. scatter_
-    # emits the same device-side mask update without changing TopK semantics.
+    # emits the same device-side mask update.
     mask.scatter_(dim=-1, index=idx, value=False)
     return mask
 
@@ -64,6 +56,23 @@ def _ue8m0_quantize(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return quantized.reshape(-1, config.HEAD_DIM), scale_codes
 
 
+def _c4_inverse_rms(masked: torch.Tensor, eps: float) -> torch.Tensor:
+    """FP32 producer rounding, including the reduction order at BF16 midpoints."""
+    even, odd = masked[:, 0::2], masked[:, 1::2]
+    # A separately rounded odd square and a fused multiply-add for the even
+    # coordinate match C4's specified pair rounding. Reduce the 32 pair sums
+    # in each 64-coordinate tile before adding the eight tile totals.
+    pairs = torch.addcmul(odd.square(), even, even).reshape(masked.size(0), 8, 32)
+    while pairs.size(-1) > 1:
+        lo, hi = pairs.chunk(2, dim=-1)
+        pairs = lo + hi
+    totals = pairs.squeeze(-1)
+    while totals.size(-1) > 1:
+        lo, hi = totals.chunk(2, dim=-1)
+        totals = lo + hi
+    return torch.rsqrt(totals / config.HEAD_DIM + eps)
+
+
 def pack_rows_ref(
     latent: torch.Tensor,
     keep_mask: torch.Tensor,
@@ -83,7 +92,7 @@ def pack_rows_ref(
             f"every packed row must retain exactly {keep_count} coordinates"
         )
     masked = latent.float().masked_fill(~keep_mask, 0.0)
-    inv_rms = torch.rsqrt(masked.square().mean(-1, keepdim=True) + norm_eps)
+    inv_rms = _c4_inverse_rms(masked, norm_eps)
     normalized = (masked * inv_rms * norm_weight.float()).to(torch.bfloat16)
     quantized, scales = _ue8m0_quantize(normalized)
     columns = torch.nonzero(keep_mask, as_tuple=False)[:, 1].reshape(

@@ -115,7 +115,18 @@ class ConfigArgumentMerger:
 
         try:
             with open(file_path, "r") as file:
-                config_data = yaml.safe_load(file)
+                # Author: Winston Cai. Validate owner IDs before PyYAML can
+                # silently overwrite a duplicate key in a block mapping.
+                loader = yaml.SafeLoader(file)
+                try:
+                    node = loader.get_single_node()
+                    if isinstance(node, yaml.MappingNode):
+                        self._validate_remnant_yaml_owners(loader, node)
+                    config_data = (
+                        loader.construct_document(node) if node is not None else None
+                    )
+                finally:
+                    loader.dispose()
         except Exception as e:
             logger.error(f"Failed to read config file {file_path}: {e}")
             raise
@@ -128,6 +139,30 @@ class ConfigArgumentMerger:
             raise ValueError("Config file must contain a dictionary at root level")
 
         return config_data
+
+    @staticmethod
+    def _validate_remnant_yaml_owners(
+        loader: yaml.SafeLoader, root: yaml.MappingNode
+    ) -> None:
+        # Flatten merges in PyYAML's precedence order. Only the final
+        # top-level setting is effective. Within it, every owner must be unique,
+        # even when YAML would ordinarily let an explicit key override a merge.
+        loader.flatten_mapping(root)
+        for key, value in reversed(root.value):
+            if key.value != "kv-cache-layer-keep-counts":
+                continue
+            if isinstance(value, yaml.MappingNode):
+                loader.flatten_mapping(value)
+                seen = set()
+                for owner, _ in value.value:
+                    raw_id = loader.construct_object(owner)
+                    layer_id = raw_id
+                    if isinstance(raw_id, str) and raw_id.isascii() and raw_id.isdigit():
+                        layer_id = int(raw_id)
+                    if layer_id in seen:
+                        raise ValueError(f"duplicate Remnant layer ID {raw_id!r}")
+                    seen.add(layer_id)
+            return
 
     def _validate_yaml_file(self, file_path: str) -> None:
         """Validate that the file is a YAML file."""

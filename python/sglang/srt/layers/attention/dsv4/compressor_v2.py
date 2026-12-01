@@ -5,9 +5,6 @@ Author: Winston Cai.
 
 from __future__ import annotations
 
-from sglang.srt import remnant as _sg_lr
-from sglang.srt.remnant import capture as _capture
-
 from typing import TYPE_CHECKING, List, Literal, Optional, TypeAlias, Union, cast
 
 import torch
@@ -20,7 +17,9 @@ from sglang.kernels.ops.attention.dsv4 import (
     compress_norm_rope_store,
 )
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
+from sglang.srt import remnant as _sg_lr
 from sglang.srt.environ import envs
+from sglang.srt.remnant import capture as _capture
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.deepseek_v4_backend import DSV4Metadata
@@ -149,29 +148,17 @@ class CompressorBackendMixin:
                 raise RuntimeError("Packed requires the V4 layout, not V4.1")
             assert packed_pool is not None and packed_layer_id is not None
             packed_pool.set_rope_freqs(packed_layer_id, freqs_cis_cache)
-            if _sg_lr.cache_store_implementation() == "triton":
-                count = packed_pool.get_packed_buffers(packed_layer_id)[0].shape[-1]
-                mask = _sg_lr.topmag_keep_mask(kv_compressed, count / _sg_lr.HEAD_DIM)
-                _sg_lr.pack_rows(
-                    kv_compressed,
-                    mask,
-                    norm.weight,
-                    norm.variance_epsilon,
-                    plan,
-                    out_loc,
-                    packed_pool,
-                    layer_id=packed_layer_id,
-                )
-            else:
-                _sg_lr.pack_rows_fused(
-                    kv_compressed,
-                    norm.weight,
-                    norm.variance_epsilon,
-                    plan,
-                    out_loc,
-                    packed_pool,
-                    layer_id=packed_layer_id,
-                )
+            from sgl_kernel.flash_mla import remnant_store_c4
+
+            remnant_store_c4(
+                kv_compressed,
+                norm.weight,
+                norm.variance_epsilon,
+                plan[1].view(torch.int32),
+                out_loc,
+                bool(plan.is_decode),
+                packed_pool.get_packed_buffers(packed_layer_id),
+            )
             return
 
         # The AITER FP4 writer takes BF16; the compressor mirrors its FP32 norm

@@ -5,8 +5,6 @@ Author: Winston Cai.
 
 from __future__ import annotations
 
-from sglang.srt import remnant as _sg_lr
-
 import enum
 import functools
 import logging
@@ -55,6 +53,7 @@ from sglang.kernels.ops.speculative.dspark.dspark_attn_metadata import (
     BuildDsparkSwaPageIndices,
     ComputeDsparkWindowGather,
 )
+from sglang.srt import remnant as _sg_lr
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
@@ -115,6 +114,7 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 from sglang.srt.runtime_context import (
     get_exec,
+    get_model,
     get_parallel,
     get_platform,
     get_spec,
@@ -721,9 +721,9 @@ class DSV4AttnMetadata:
         # logical token; num_tokens is that unpadded length.
         if num_tokens is None:
             num_tokens = self.seq_lens_casual.shape[0]
-        assert (
-            self.raw_out_loc.shape[0] == num_tokens
-        ), f"{self.raw_out_loc.shape=}, {num_tokens=}"
+        assert self.raw_out_loc.shape[0] == num_tokens, (
+            f"{self.raw_out_loc.shape=}, {num_tokens=}"
+        )
 
         if self.has_c4 or self.has_c128:
             # One kernel produces both ratios; compute_page_indices=False only
@@ -824,13 +824,13 @@ class DSV4AttnMetadata:
         for field_name in self._CP_REINDEX_FIELDS + self._CP_REINDEX_OPTIONAL_FIELDS:
             val = getattr(self, field_name, None)
             if val is None:
-                assert (
-                    field_name in self._CP_REINDEX_OPTIONAL_FIELDS
-                ), f"CP reindex: {field_name} is None"
+                assert field_name in self._CP_REINDEX_OPTIONAL_FIELDS, (
+                    f"CP reindex: {field_name} is None"
+                )
                 continue
-            assert isinstance(
-                val, torch.Tensor
-            ), f"CP reindex: {field_name} is {type(val)}, expected Tensor"
+            assert isinstance(val, torch.Tensor), (
+                f"CP reindex: {field_name} is {type(val)}, expected Tensor"
+            )
             val = val[idx].contiguous()
             setattr(self, field_name, val)
             assert val.shape[0] == expected_local_len, (
@@ -1146,9 +1146,9 @@ class DeepseekV4AttnBackend(
         self.device = torch.device(model_runner.device)
         self.max_context_len = model_runner.model_config.context_len
         head_dim = model_runner.model_config.head_dim
-        assert (
-            head_dim == 512
-        ), "DSV4 MQA head_dim = qk_nope_head_dim(448) + qk_rope_head_dim(64) = 512"
+        assert head_dim == 512, (
+            "DSV4 MQA head_dim = qk_nope_head_dim(448) + qk_rope_head_dim(64) = 512"
+        )
         self.softmax_scale: float = head_dim**-0.5
         self.head_dim_v: int = model_runner.model_config.v_head_dim
         self.cuda_int32_kwargs = {"device": self.device, "dtype": torch.int32}
@@ -1208,7 +1208,14 @@ class DeepseekV4AttnBackend(
         self._bcg_tail_metadata: Dict[int, DSV4Metadata] = {}
         self.dsa_topk_backend: DSATopKBackend = DSATopKBackend.resolve(model_runner)
         self.dsv4_prefill_backend = getattr(kernel, "dsv4_prefill_backend", "auto")
-        if use_dsv4_q8kv8_sparse_prefill(self.dsv4_prefill_backend):
+        # Author: Winston Cai. Freeze debug/CLI precedence before any cache reader
+        # is selected; later attention calls never reinterpret the environment.
+        self._q8kv8_sparse_prefill = use_dsv4_q8kv8_sparse_prefill(
+            self.dsv4_prefill_backend
+        )
+        if self._q8kv8_sparse_prefill and get_model().cache_model_family == "dsv41" and get_model().kv_cache_format == "remnant":
+            raise ValueError("Explicit V4.1 FP4 requires BF16 sparse prefill")
+        if self._q8kv8_sparse_prefill:
             if not get_platform().is_sm90:
                 raise ValueError(
                     "DeepSeek-V4 flashmla_sparse_q8 prefill requires SM90 CUDA GPUs."
@@ -1246,10 +1253,7 @@ class DeepseekV4AttnBackend(
         ] = None
         self.online_c128_mtp = OnlineC128MTPController(self)
         self.sparse_prefill_workspace = SparsePrefillWorkspace(self.device)
-        ## REMNANT (static native gather workspace)
-        self.remnant_workspace = None
         if _sg_lr.packed_enabled():
-            _sg_lr.validate_packed_static_config()
             args = model_runner.server_args
             if self.device.type != "cuda":
                 raise RuntimeError("packed requires CUDA")
@@ -1264,7 +1268,7 @@ class DeepseekV4AttnBackend(
                 )
             if self.token_to_kv_pool.request_window is not None:
                 raise RuntimeError("Packed does not support encoder SWA bounded replay")
-            if use_dsv4_q8kv8_sparse_prefill(self.dsv4_prefill_backend):
+            if self._q8kv8_sparse_prefill:
                 raise RuntimeError("Packed currently requires BF16 sparse prefill")
             if self.token_to_kv_pool._unified_kv:
                 raise RuntimeError("packed is incompatible with unified KV")
@@ -1281,17 +1285,8 @@ class DeepseekV4AttnBackend(
                 raise RuntimeError(
                     "packed is incompatible with CPU or decode KV offload"
                 )
-            if (
-                get_parallel().enable_prefill_cp
-                or get_parallel().attn_cp_size != 1
-            ):
+            if get_parallel().enable_prefill_cp or get_parallel().attn_cp_size != 1:
                 raise RuntimeError("packed is incompatible with context parallelism")
-            self.remnant_workspace = _sg_lr.NativeWorkspace.allocate(
-                self.token_to_kv_pool.max_num_reqs,
-                512,
-                self.page_size // 4,
-                self.device,
-            )
         spec_alg = model_runner.spec_algorithm
         self.needs_cpu_seq_lens = not spec_alg.is_dspark() and (
             not _is_cuda or self.online_c128_mtp.enabled()
@@ -3438,7 +3433,7 @@ class DeepseekV4AttnBackend(
                     loc=slots,
                     cache_k=layer.indexer.index_keys(latent, freqs),
                 )
-        if pool.get_extra_key_layout(layer.layer_id) is KVLayout.V41_FP4:
+        if pool.get_extra_key_layout(layer.layer_id).is_fp4:
             # The fp4 cache stores e2m1 codes: the kernel rotates the tail and
             # rounds once, with no fake quantization in between.
             pool.set_extra_key_buffer_fused(
@@ -3600,7 +3595,8 @@ class DeepseekV4AttnBackend(
         # raw_indices; num_qo_tokens=0 drops the query-count clause, so this errs
         # to True. Paged attention under active CP needs the page indices.
         return (
-            self.trtllm_attn
+            get_model().kv_cache_format == "remnant"
+            or self.trtllm_attn
             or self.tail_forward_metadata is not None
             or self.forward_metadata.late_layer_tail is not None
             or self.token_to_kv_pool.request_window is not None
@@ -3776,37 +3772,63 @@ class DeepseekV4AttnBackend(
                 and raw_indices is not None
                 and raw_indices.ndim == 2
             ):
-                # FlashMLA's direct Remnant entry point uses the same
+                # FlashMLA's Remnant entry point uses the same
                 # [batch, query, top-k] shape as extra_indices.
                 raw_indices = raw_indices.unsqueeze(1)
 
             assert attn_sink is not None
 
+            profile = _sg_lr.deepseek_profile_for_layer(
+                get_model().remnant_profile, layer_id
+            )
+            if profile is not None:
+                from sgl_kernel.flash_mla import remnant_attention
+
+                bitmap = scales = raw_ids = freqs = None
+                if compress_ratio == 4:
+                    extra_k_cache, bitmap, scales = token_to_kv_pool.get_packed_buffers(
+                        layer_id
+                    )
+                    raw_ids = raw_indices
+                    freqs = torch.view_as_real(
+                        token_to_kv_pool.get_packed_freqs(layer_id)
+                    )
+                out, _ = remnant_attention(
+                    q,
+                    swa_k_cache,
+                    swa_page_indices,
+                    swa_topk_lengths,
+                    extra_indices,
+                    extra_topk_lengths,
+                    extra_k_cache,
+                    bitmap,
+                    scales,
+                    raw_ids,
+                    freqs,
+                    attn_sink,
+                    self.softmax_scale,
+                    profile.count_for(layer_id),
+                )
+                return out.squeeze(1)
+
             flashmla_metadata = core_attn_metadata.get_flashmla_metadata(compress_ratio)
 
-            assert (
-                swa_page_indices.shape[-1] % 64 == 0
-            ), f"{swa_page_indices.shape=}'s last dimension is not aligned to 64"
+            assert swa_page_indices.shape[-1] % 64 == 0, (
+                f"{swa_page_indices.shape=}'s last dimension is not aligned to 64"
+            )
             if extra_indices is not None:
-                assert (
-                    extra_indices.shape[-1] % 64 == 0
-                ), f"{extra_indices.shape=}'s last dimension is not aligned to 64"
+                assert extra_indices.shape[-1] % 64 == 0, (
+                    f"{extra_indices.shape=}'s last dimension is not aligned to 64"
+                )
 
             # The tail stays dense: its window floor lives in swa_page_indices,
             # which the sparse chunk cache ignores.
             if (
-                (
-                    self._use_sparse_prefill(forward_batch, num_qo_tokens=q.shape[0])
-                    or (
-                        _sg_lr.packed_enabled()
-                        and self.remnant_workspace is not None
-                        and q.shape[0] > self.remnant_workspace.max_queries
-                    )
-                )
+                self._use_sparse_prefill(forward_batch, num_qo_tokens=q.shape[0])
                 and self.forward_metadata.late_layer_tail is None
                 and token_to_kv_pool.request_window is None
             ):
-                if use_dsv4_q8kv8_sparse_prefill(self.dsv4_prefill_backend):
+                if self._q8kv8_sparse_prefill:
                     return self._forward_prefill_sparse_q8kv8(
                         q=q,
                         layer_id=layer_id,
@@ -3857,50 +3879,6 @@ class DeepseekV4AttnBackend(
                     extra_indices,
                     extra_topk_lengths,
                 )
-
-            direct_remnant_buffers = None
-            direct_remnant_raw_indices = None
-            direct_remnant_freqs = None
-            if (
-                compress_ratio == 4
-                and _sg_lr.packed_enabled()
-                and _sg_lr.cache_implementation() == "kernel"
-                and get_platform().is_sm90
-            ):
-                direct_remnant_buffers = token_to_kv_pool.get_packed_buffers(layer_id)
-                direct_remnant_raw_indices = raw_indices
-                direct_remnant_freqs = torch.view_as_real(
-                    token_to_kv_pool.get_packed_freqs(layer_id)
-                )
-            elif compress_ratio == 4 and _sg_lr.packed_enabled():
-                ## REMNANT (decode/small-extend native reconstruction)
-                assert self.remnant_workspace is not None
-                packed_indices = (
-                    extra_indices.squeeze(1)
-                    if extra_indices.ndim == 3
-                    else extra_indices
-                )
-                packed_raw_indices = (
-                    raw_indices.squeeze(1) if raw_indices.ndim == 3 else raw_indices
-                )
-                extra_k_cache, extra_indices = _sg_lr.unpack_gather_native(
-                    token_to_kv_pool.get_packed_buffers(layer_id),
-                    packed_indices,
-                    packed_raw_indices,
-                    extra_topk_lengths,
-                    token_to_kv_pool.get_packed_freqs(layer_id),
-                    self.remnant_workspace,
-                )
-                extra_page_size = token_to_kv_pool.page_size // 4
-                extra_k_cache = extra_k_cache[
-                    :, : extra_page_size * k_cache_total_dim
-                ].view(
-                    extra_k_cache.shape[0],
-                    extra_page_size,
-                    1,
-                    k_cache_total_dim,
-                )
-                extra_indices = extra_indices.unsqueeze(1)
 
             if get_platform().is_sm120:
                 from sglang.kernels.ops.attention.flash_mla_sm120 import (
@@ -3959,9 +3937,6 @@ class DeepseekV4AttnBackend(
                     extra_k_cache=extra_k_cache,
                     extra_indices_in_kvcache=extra_indices,
                     extra_topk_length=extra_topk_lengths,
-                    remnant_buffers=direct_remnant_buffers,
-                    remnant_raw_indices=direct_remnant_raw_indices,
-                    remnant_freqs=direct_remnant_freqs,
                 )
                 o = attention_result[0]
 
@@ -4005,6 +3980,12 @@ class DeepseekV4AttnBackend(
         workspace that flash_mla_sparse_fwd reads through per-query rebased indices."""
         if _is_xpu:
             from sgl_kernel import flash_mla_sparse_fwd
+        elif get_platform().is_sm90 and get_model().cache_model_family == "dsv41" and get_model().kv_cache_format == "remnant":
+            # Author: Winston Cai. All explicit-FP4 layers, including C0/SWA,
+            # share the role-divergent prefill synchronization specialization.
+            from sgl_kernel.flash_mla import (
+                flash_mla_fp4_sparse_fwd as flash_mla_sparse_fwd,
+            )
         else:
             from sgl_kernel.flash_mla import flash_mla_sparse_fwd
 
@@ -4031,8 +4012,7 @@ class DeepseekV4AttnBackend(
             swa_slice = workspace
         else:
             extra_page_size = token_to_kv_pool.get_extra_key_page_size(layer_id)
-            if compress_ratio != 4 or not _sg_lr.packed_enabled():
-                extra_k_cache = token_to_kv_pool.get_extra_key_buffer(layer_id)
+            extra_k_cache = token_to_kv_pool.get_extra_key_buffer(layer_id)
             flat_token_ids, combined_indices, combined_lens = cache.layer_inputs(
                 compress_ratio, core_attn_metadata, extra_page_size
             )
@@ -4044,29 +4024,13 @@ class DeepseekV4AttnBackend(
             swa_slice = workspace[n_compressed:]
 
         if compressed_slice is not None:
-            if compress_ratio == 4 and _sg_lr.packed_enabled():
-                gather = cache.compressed[4]
-                assert gather.raw_positions is not None
-                if gather.packed_length is None:
-                    gather.packed_length = torch.full(
-                        (1,), flat_token_ids.numel(), dtype=torch.int32, device=q.device
-                    )
-                _sg_lr.unpack_gather_bf16(
-                    token_to_kv_pool.get_packed_buffers(layer_id),
-                    flat_token_ids[None, :],
-                    gather.raw_positions[None, :],
-                    gather.packed_length,
-                    token_to_kv_pool.get_packed_freqs(layer_id),
-                    compressed_slice,
-                )
-            else:
-                dequantize_k_cache_paged(
-                    extra_k_cache,
-                    flat_token_ids,
-                    page_size=extra_page_size,
-                    out=compressed_slice,
-                    layout=token_to_kv_pool.get_extra_key_layout(layer_id),
-                )
+            dequantize_k_cache_paged(
+                extra_k_cache,
+                flat_token_ids,
+                page_size=extra_page_size,
+                out=compressed_slice,
+                layout=token_to_kv_pool.get_extra_key_layout(layer_id),
+            )
         dequantize_k_cache_paged(
             token_to_kv_pool.get_swa_key_buffer_radix(layer_id),
             cache.swa_token_ids,
@@ -4400,9 +4364,9 @@ class DeepseekV4AttnBackend(
                 f"and is only valid on the DSpark draft backend "
                 f"(is_dspark_draft={self.is_dspark_draft})."
             )
-            assert (
-                swa_replay_start is None
-            ), "swa_replay_start is not wired for the DSpark draft window"
+            assert swa_replay_start is None, (
+                "swa_replay_start is not wired for the DSpark draft window"
+            )
             if dspark_swa_buffers is None:
                 swa_page_indices, swa_topk_lengths = self.get_dspark_swa_page_indices(
                     seq_lens_casual=seq_lens_casual,

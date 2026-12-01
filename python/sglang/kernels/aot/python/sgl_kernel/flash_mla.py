@@ -168,7 +168,7 @@ def flash_mla_with_kvcache(
 
     if remnant_buffers is not None:
         raise ValueError(
-            "Packed Direct requires FlashMLASchedMeta, not legacy tensor metadata"
+            "Remnant requires FlashMLASchedMeta, not legacy tensor metadata"
         )
     assert num_splits is not None
     assert block_table is not None
@@ -180,9 +180,9 @@ def flash_mla_with_kvcache(
     assert extra_topk_length is None
     if indices is not None:
         assert causal == False, "causal must be `false` if sparse attention is enabled."
-    assert (descale_q is None) == (
-        descale_k is None
-    ), "descale_q and descale_k should be both None or both not None"
+    assert (descale_q is None) == (descale_k is None), (
+        "descale_q and descale_k should be both None or both not None"
+    )
 
     if indices is not None:
         assert is_fp8_kvcache, "is_fp8_kvcache must be True for sparse attention"
@@ -309,9 +309,9 @@ def _flash_mla_with_kvcache_sched_meta(
         assert sched_meta.config.causal == causal, helper_msg
         assert sched_meta.config.is_fp8_kvcache == is_fp8_kvcache, helper_msg
         assert sched_meta.config.topk == topk, helper_msg
-        assert (
-            sched_meta.config.extra_page_block_size == extra_page_block_size
-        ), helper_msg
+        assert sched_meta.config.extra_page_block_size == extra_page_block_size, (
+            helper_msg
+        )
         assert sched_meta.config.extra_topk == extra_topk, helper_msg
 
     if topk is not None:
@@ -421,3 +421,137 @@ def flash_mla_sparse_fwd(
         q, kv, indices, sm_scale, d_v, attn_sink, topk_length
     )
     return results
+
+
+def flash_mla_fp4_sparse_fwd(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    indices: torch.Tensor,
+    sm_scale: float,
+    d_v: int = 512,
+    attn_sink: Optional[torch.Tensor] = None,
+    topk_length: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """BF16 D512 SM90 prefill for explicit FP4 caches, including SWA-only layers.
+
+    Author: Winston Cai. Inputs use the stock sparse prefill tensor contract;
+    separate instantiations allow role-divergent named-barrier participation.
+    """
+    if _flashmla_import_error is not None:
+        raise _IMPORT_ERROR from _flashmla_import_error
+
+    return torch.ops.sgl_kernel.fp4_sparse_prefill_fwd.default(
+        q, kv, indices, sm_scale, d_v, attn_sink, topk_length
+    )
+
+
+def flash_mla_with_fp4_kvcache(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    indices: torch.Tensor,
+    extra_k_cache: torch.Tensor,
+    extra_indices_in_kvcache: torch.Tensor,
+    *,
+    packed: bool = False,
+    topk_length: Optional[torch.Tensor] = None,
+    extra_topk_length: Optional[torch.Tensor] = None,
+    attn_sink: Optional[torch.Tensor] = None,
+    softmax_scale: Optional[float] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """SM90 decode over V4 SWA and post-RoPE V4.1 FP4 global pages.
+
+    Author: Winston Cai.
+    Pages are uint8 [pages,P,1,288 or 224] views over SoA bytes: P data
+    rows (256 unpruned FP4 codes or 128 codes + 64 bitmap bytes), then P 32-byte E4M3
+    scale rows. Eight bitmap words are MSB-first. Indices are physical int32
+    [B,S,K] padded to 64; lengths [B] mask poison outside valid selections.
+    Scheduling is regenerated on the current stream on every invocation,
+    including graph replay with changing lengths. No cache reconstruction.
+    """
+    scale = softmax_scale if softmax_scale is not None else q.shape[-1] ** -0.5
+    out, lse, _, _ = torch.ops.sgl_kernel.fp4_sparse_decode_fwd.default(
+        q,
+        k_cache,
+        indices,
+        topk_length,
+        attn_sink,
+        extra_k_cache,
+        extra_indices_in_kvcache,
+        extra_topk_length,
+        packed,
+        scale,
+    )
+    return out, lse
+
+
+def verify_remnant_kernels() -> None:
+    """Verify the extension and dispatch keys used for serving and tracing."""
+    if _flashmla_import_error is not None:
+        raise _IMPORT_ERROR from _flashmla_import_error
+    for name, dispatch_key in (
+        ("remnant_store_c4", "CUDA"),
+        ("remnant_store_fp4", "CUDA"),
+        ("remnant_attention", "CUDA"),
+        ("remnant_attention", "Meta"),
+    ):
+        qualified = f"sgl_kernel::{name}"
+        if not hasattr(torch.ops.sgl_kernel, name):
+            raise RuntimeError(f"serving FlashMLA extension is missing {qualified}")
+        if not torch._C._dispatch_has_kernel_for_dispatch_key(qualified, dispatch_key):
+            raise RuntimeError(f"{qualified} is missing its {dispatch_key} kernel")
+
+
+def remnant_store_c4(latent, norm_weight, norm_eps, plan, locations, decode, buffers):
+    """Write caller-owned C4 value, bitmap and scale planes on the current stream."""
+    if _flashmla_import_error is not None:
+        raise _IMPORT_ERROR from _flashmla_import_error
+    return torch.ops.sgl_kernel.remnant_store_c4(
+        latent, norm_weight, norm_eps, plan, locations, decode, *buffers
+    )
+
+
+def remnant_store_fp4(latent, locations, pages, page_size, count, freqs_cis=None):
+    """Write post-RoPE FP4 rows into one V4.1 cache owner's paged storage."""
+    if _flashmla_import_error is not None:
+        raise _IMPORT_ERROR from _flashmla_import_error
+    freqs = None if freqs_cis is None else torch.view_as_real(freqs_cis)
+    return torch.ops.sgl_kernel.remnant_store_fp4(
+        latent, locations, pages, page_size, count, freqs
+    )
+
+
+def remnant_attention(
+    q,
+    swa,
+    swa_ids,
+    swa_lengths,
+    extra_ids,
+    extra_lengths,
+    extra,
+    bitmap,
+    scales,
+    raw_ids,
+    freqs,
+    sink,
+    scale,
+    keep_count,
+):
+    """Run packed prefill or decode with physical cache IDs and separate RoPE positions."""
+    if _flashmla_import_error is not None:
+        raise _IMPORT_ERROR from _flashmla_import_error
+    return torch.ops.sgl_kernel.remnant_attention(
+        q,
+        swa.view(torch.uint8),
+        swa_ids,
+        swa_lengths,
+        extra_ids,
+        extra_lengths,
+        extra.view(torch.uint8),
+        bitmap,
+        scales,
+        raw_ids,
+        freqs,
+        sink,
+        scale,
+        keep_count,
+    )

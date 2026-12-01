@@ -334,6 +334,11 @@ def handle_model_specific_adjustments(server_args: Any):
 
                 major, _ = torch.cuda.get_device_capability()
 
+                from sglang.srt.remnant.glm_config import remnant_defaults
+
+                cache_defaults = remnant_defaults(cfg, hf_config)
+                if cache_defaults:
+                    declare_resolution(server_args, "glm_remnant_defaults", **cache_defaults)
                 run_post_process_pass(server_args, _dsa_kv_cache_dtype_default)
                 run_post_process_pass(server_args, _dsa_split_backend_resolution)
 

@@ -8,7 +8,6 @@ import hashlib
 import json
 import math
 import os
-import unittest
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,7 +21,11 @@ from sglang.srt.mem_cache import deepseek_v4_memory_pool as pool_module
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import RemnantPackedKVPool
 from sglang.srt.model_executor.pool_configurator import DSV4PoolConfigurator
 from sglang.srt.remnant import config
+from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
+
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+
 
 MODEL_CONFIG_SHA256 = "6c8f3d2d3b48707541b88f32f22ef3f0f8a6b57d8523281e2b8d3cdb0ae9a023"
 
@@ -53,7 +56,7 @@ def _gpu_storages(value, visited=None):
     return result
 
 
-def _native_pool_bytes(size, page, reserve, layers):
+def _baseline_pool_bytes(size, page, reserve, layers):
     # Independent V4 geometry: 576 value bytes + eight scales, page-aligned to 576.
     pages = math.ceil((size + reserve) / page)
     return pages * math.ceil(page * 584 / 576) * 576 * layers
@@ -84,7 +87,6 @@ def test_real_gpu_allocations(tmp_path):
     """
     from sglang.srt.runtime_context import get_context
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-    from sglang.srt.remnant import NativeWorkspace
 
     source = Path(
         os.environ.get("REMNANT_MODEL_CONFIG", "/opt/remnant-0731-config.json")
@@ -111,7 +113,6 @@ def test_real_gpu_allocations(tmp_path):
         "c4_layers": 21,
         "edge_cases": [],
         "modes": [],
-        "workspaces": [],
     }
 
     def save():
@@ -130,9 +131,6 @@ def test_real_gpu_allocations(tmp_path):
     ):
         for rows in (0, 1, 63, 64, 65, 130, 32768):
             for count in (None, 64, 128, 192, 256, 320, 384, 448):
-                remnant.configure_cache_format(
-                    "native" if count is None else "remnant", "triton"
-                )
                 cls = (
                     pool_module.DeepSeekV4SingleKVPool
                     if count is None
@@ -157,18 +155,18 @@ def test_real_gpu_allocations(tmp_path):
                     False,
                     global_page_size=256,
                     kv_layout=pool_module.KVLayout.V4,
-                    **options
+                    **options,
                 )
                 pages = math.ceil((rows + 256) / 64)
                 expected = (
-                    _native_pool_bytes(rows, 64, 256, 1)
+                    _baseline_pool_bytes(rows, 64, 256, 1)
                     if count is None
                     else pages * 64 * (count + 72)
                 )
                 measured = sum(_gpu_storages(pool).values())
                 assert measured == expected
                 plane_bytes = (
-                    {"native": measured}
+                    {"baseline": measured}
                     if count is None
                     else {
                         name: tensor.nbytes
@@ -198,16 +196,18 @@ def test_real_gpu_allocations(tmp_path):
                 clean()
 
     previous = None
-    for mode in ("native", "triton", "kernel"):
+    for mode in ("baseline", "remnant"):
         with get_context().override_server_args(
             device="cuda",
             dsv4_attn_backend="flashmla",
             max_running_requests=32,
             chunked_prefill_size=8192,
             page_size=256,
-            dsv4_c4_cache_format="native" if mode == "native" else "remnant",
-            dsv4_c4_cache_implementation="triton" if mode == "triton" else "kernel",
-            _dsv4_c4_cache_compression_ratios=ratios,
+            kv_cache_format=mode,
+            _kv_cache_model_family="dsv4",
+            _remnant_cache_profile=config.resolve_cache_profile(
+                SimpleNamespace(kv_cache_format=mode), SimpleNamespace(**model)
+            ),
         ):
             hf = SimpleNamespace(**model, kv_source_layer_ids=())
             metadata = SimpleNamespace(
@@ -283,12 +283,12 @@ def test_real_gpu_allocations(tmp_path):
             assert ownership == _gpu_storages(pool), "unaccounted pool-owned storage"
             actual = {name: sum(storages.values()) for name, storages in groups.items()}
             c4_pages = math.ceil((sizes.c4_max_total_num_tokens + 256) / 64)
-            expected_c4 = c4_pages * 64 * 21 * (585 if mode == "native" else 328)
+            expected_c4 = c4_pages * 64 * 21 * (585 if mode == "baseline" else 328)
             assert actual["c4"] == expected_c4
-            assert actual["swa"] == _native_pool_bytes(
+            assert actual["swa"] == _baseline_pool_bytes(
                 sizes.swa_max_total_num_tokens, 256, 256, layers
             )
-            assert actual["c128"] == _native_pool_bytes(
+            assert actual["c128"] == _baseline_pool_bytes(
                 sizes.c128_max_total_num_tokens, 2, 256, 20
             )
             # Default FP8 index rows contain 128 values and one FP32 scale.
@@ -321,54 +321,11 @@ def test_real_gpu_allocations(tmp_path):
             save()
             del pool, groups, ownership
             clean()
-            for batch in (8, 24, 32):
-                with get_context().override_server_args(
-                    dsv4_c4_cache_format="native" if mode == "native" else "remnant",
-                    dsv4_c4_cache_implementation=(
-                        "triton" if mode == "triton" else "kernel"
-                    ),
-                ):
-                    workspace = (
-                        None
-                        if mode == "native"
-                        else NativeWorkspace.allocate(batch, 512, 64, "cuda")
-                    )
-                tensors = (
-                    ()
-                    if workspace is None
-                    else (
-                        workspace.native_bytes,
-                        workspace.temporary_indices,
-                        workspace.dense_bf16,
-                    )
-                )
-                measured = sum(_gpu_storages(tensors).values())
-                expected = (
-                    0
-                    if mode == "native"
-                    else batch * 512 // 64 * 37440
-                    + batch * 512 * 4
-                    + (batch * 512 * 512 * 2 if mode == "triton" else 0)
-                )
-                assert measured == expected
-                report["workspaces"].append(
-                    {
-                        "mode": mode,
-                        "batch": batch,
-                        "selected_k": 512,
-                        "storage_bytes": measured,
-                        "owner": "one backend, reused across layers",
-                    }
-                )
-                save()
-                del workspace, tensors
-                clean()
     report["status"] = "passed"
     save()
 
 
 class TestRemnantPool(CustomTestCase):
-
     def setUp(self):
         super().setUp()
         patcher = mock.patch(
@@ -386,9 +343,6 @@ class TestRemnantPool(CustomTestCase):
         )
         layout.start()
         self.addCleanup(layout.stop)
-
-    def tearDown(self):
-        remnant.configure_cache_format("native")
 
     def _pool(self, counts):
         pool = object.__new__(RemnantPackedKVPool)
@@ -431,13 +385,20 @@ class TestRemnantPool(CustomTestCase):
 
     def test_stage_pool_uses_absolute_model_layer_layouts(self):
         ratios = (0, 4, 128, 4, 128, 4, 4)
-        remnant.configure_cache_format(
-            "remnant",
-            "triton",
-            keep_count=128,
-            layer_keep_counts='{"3":192,"5":320}',
-            compression_ratios=ratios,
+        profile = config.resolve_cache_profile(
+            SimpleNamespace(
+                kv_cache_format="remnant",
+                kv_cache_keep_count=128,
+                kv_cache_layer_keep_counts={3: 192, 5: 320},
+            ),
+            SimpleNamespace(model_type="deepseek_v4", compress_ratios=ratios),
         )
+        patcher = mock.patch(
+            "sglang.srt.runtime_context.get_model",
+            return_value=SimpleNamespace(remnant_profile=profile),
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
         stage = SimpleNamespace(
             compression_ratios=ratios,
             _stage_start=3,
@@ -469,7 +430,7 @@ class TestRemnantPool(CustomTestCase):
         scales = config.BITMAP_WORDS
         self.assertEqual(values + bitmap + scales, 328)
         self.assertEqual(self._pool((256,)).get_bytes_per_token(), 328)
-        self.assertEqual(config.NATIVE_RECORD_BYTES, 584)
+        self.assertEqual(config.BASELINE_RECORD_BYTES, 584)
 
     def test_pool_sizing_uses_packed_record_for_c4_only(self):
         configurator = object.__new__(DSV4PoolConfigurator)
@@ -495,14 +456,14 @@ class TestRemnantPool(CustomTestCase):
         )
 
         with mock.patch.object(remnant, "packed_enabled", return_value=False):
-            native_bytes = configurator._get_bytes_per_full_token()
+            baseline_bytes = configurator._get_bytes_per_full_token()
         with mock.patch.object(remnant, "packed_enabled", return_value=True):
             packed_bytes = configurator._get_bytes_per_full_token()
 
-        native_c4_bytes = pool_module.KVLayout.V4.page_bytes(64) / 64
-        expected_saving = (native_c4_bytes - 328) / 4 * configurator.num_layers_ca4
-        self.assertAlmostEqual(native_bytes - packed_bytes, expected_saving)
-        self.assertLess(packed_bytes, native_bytes)
+        baseline_c4_bytes = pool_module.KVLayout.V4.page_bytes(64) / 64
+        expected_saving = (baseline_c4_bytes - 328) / 4 * configurator.num_layers_ca4
+        self.assertAlmostEqual(baseline_bytes - packed_bytes, expected_saving)
+        self.assertLess(packed_bytes, baseline_bytes)
         configurator.num_layers_total = 6
         configurator.num_layers_ca4 = 4
         configurator.stage_owner_layers[4] = [0, 1, 2, 3]
@@ -511,14 +472,14 @@ class TestRemnantPool(CustomTestCase):
             for i, count in enumerate((128, 192, 256, 320))
         )
         with mock.patch.object(remnant, "packed_enabled", return_value=False):
-            native_bytes = configurator._get_bytes_per_full_token()
+            baseline_bytes = configurator._get_bytes_per_full_token()
         with mock.patch.object(remnant, "packed_enabled", return_value=True):
             mixed_bytes = configurator._get_bytes_per_full_token()
         self.assertAlmostEqual(
-            native_bytes - mixed_bytes,
-            sum(native_c4_bytes - count - 72 for count in (128, 192, 256, 320)) / 4,
+            baseline_bytes - mixed_bytes,
+            sum(baseline_c4_bytes - count - 72 for count in (128, 192, 256, 320)) / 4,
         )
 
 
 if __name__ == "__main__":
-    unittest.main()
+    raise SystemExit(pytest.main([__file__, "-v"]))

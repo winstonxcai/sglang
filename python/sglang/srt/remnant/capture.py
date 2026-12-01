@@ -1,4 +1,4 @@
-"""Opt-in, CPU-backed native attention observations. Never changes model tensors.
+"""Opt-in, CPU-backed baseline attention observations. Never changes model tensors.
 
 Author: Winston Cai.
 """
@@ -101,7 +101,7 @@ def enabled():
 
 
 def plan_writes(plan, locations):
-    """Native norm/store mapping, not the compressor state-ring WritePlan."""
+    """Baseline norm/store mapping, not the compressor state-ring WritePlan."""
     words = plan[1].detach().cpu().contiguous().view(torch.int32).reshape(-1, 4)
     locations = locations.detach().cpu().long()
     result = []
@@ -123,7 +123,7 @@ def sample_priority(rid, ordinal, seed=42):
     )
 
 
-def native_records(cache, locations, page_size):
+def baseline_records(cache, locations, page_size):
     """Gather actual page data and scale blocks into logical 584-byte records."""
     cache = cache.view(torch.uint8)
     loc = locations.long()
@@ -266,7 +266,7 @@ class Observer:
         from .config import packed_enabled
 
         if packed_enabled():
-            raise RuntimeError("calibration capture requires untouched native storage")
+            raise RuntimeError("calibration capture requires stock baseline storage")
         if not self.keep_shared:
             return
         # Finished requests may disappear from a batch without finishing peers.
@@ -357,8 +357,8 @@ class Observer:
                 continue
             cidx = csa_indices[index].reshape(-1).detach().cpu()
             sidx = swa_indices[index].reshape(-1).detach().cpu()
-            clen, slen = int(csa_lengths[index]), int(swa_lengths[index])
-            cvalid = (torch.arange(cidx.numel()) < clen) & (cidx != -1)
+            csa_length, slen = int(csa_lengths[index]), int(swa_lengths[index])
+            cvalid = (torch.arange(cidx.numel()) < csa_length) & (cidx != -1)
             svalid = (torch.arange(sidx.numel()) < slen) & (sidx != -1)
             if bool(
                 (
@@ -366,14 +366,14 @@ class Observer:
                     | (cidx[cvalid] >= csa_cache.shape[0] * csa_page_size)
                 ).any()
             ):
-                raise RuntimeError("out-of-range admitted native CSA location")
+                raise RuntimeError("out-of-range admitted baseline CSA location")
             if bool(
                 (
                     (sidx[svalid] < 0)
                     | (sidx[svalid] >= swa_cache.shape[0] * swa_page_size)
                 ).any()
             ):
-                raise RuntimeError("out-of-range admitted native SWA location")
+                raise RuntimeError("out-of-range admitted baseline SWA location")
             records = self.shadow.get((rid, layer), {})
             entries = []
             for physical in cidx[cvalid].tolist() if self.keep_shared else []:
@@ -405,7 +405,7 @@ class Observer:
                 "swa_indices": sidx,
                 "csa_valid": cvalid,
                 "swa_valid": svalid,
-                "csa_length": clen,
+                "csa_length": csa_length,
                 "swa_length": slen,
                 "csa_page_size": csa_page_size,
                 "swa_page_size": swa_page_size,
@@ -423,14 +423,14 @@ class Observer:
                     norm_weight=weight,
                     norm_eps=eps,
                     csa_bytes=HostCopy(
-                        native_records(
+                        baseline_records(
                             csa_cache.reshape(csa_cache.shape[0], -1),
                             cidx[cvalid].to(q.device),
                             csa_page_size,
                         )
                     ),
                     swa_bytes=HostCopy(
-                        native_records(
+                        baseline_records(
                             swa_cache.reshape(swa_cache.shape[0], -1),
                             sidx[svalid].to(q.device),
                             swa_page_size,

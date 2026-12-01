@@ -14,16 +14,16 @@ import io
 import json
 import math
 import os
-import stat
 import shutil
+import stat
 import sys
-import time
-import types
 import tarfile
 import threading
-from uuid import uuid4
+import time
+import types
 from collections import defaultdict
 from pathlib import Path
+from uuid import uuid4
 
 import numpy as np
 import torch
@@ -263,7 +263,7 @@ def normalize(c, weight, eps, frequencies):
     return rotate(value, frequencies)
 
 
-def decode_native(records):
+def decode_baseline(records):
     nope = records[:, :448].contiguous().view(torch.float8_e4m3fn).float()
     scales = torch.exp2(records[:, 576:583].float() - 127).repeat_interleave(64, -1)
     tail = records[:, 448:576].contiguous().view(torch.bfloat16).float()
@@ -463,7 +463,7 @@ def validate_state(state):
                 f"{prefix} compact row count/layout mismatch: expected {(expected, 584)}, got {tuple(records.shape)}"
             )
     rows = torch.cat(
-        (decode_native(state["swa_bytes"]), decode_native(state["csa_bytes"]))
+        (decode_baseline(state["swa_bytes"]), decode_baseline(state["csa_bytes"]))
     )
     output, _, lse = attention(q, rows, state["sink"].float(), state["softmax_scale"])
     if rows.shape[0] == 0:
@@ -479,7 +479,7 @@ def validate_state(state):
     )
     if "lse" in state:
         torch.testing.assert_close(lse, state["lse"].float(), atol=0.01, rtol=0)
-        # Equal +inf values are the legitimate Native LSE for an empty domain.
+        # Equal +inf values are the legitimate baseline LSE for an empty domain.
         lse_error = torch.where(
             lse == state["lse"].float(), 0, (lse - state["lse"].float()).abs()
         )
@@ -540,9 +540,10 @@ def render_serving_request(body, encoder, request_type):
 
 
 def audit_serving_prompts(items, model):
-    from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
-    from sglang.srt.entrypoints.openai import encoding_dsv4 as encoder
     from transformers import AutoTokenizer
+
+    from sglang.srt.entrypoints.openai import encoding_dsv4 as encoder
+    from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
 
     tokenizer = AutoTokenizer.from_pretrained(
         str(model), trust_remote_code=True, local_files_only=True
@@ -1365,7 +1366,7 @@ def replay(root, device, deadline, *, resume=False, preload=False):
                 json.dumps(execution, indent=2) + "\n"
             )
             print(
-                "Sensitivity restored and native oracle rechecked: layer",
+                "Sensitivity restored and baseline oracle rechecked: layer",
                 layer,
                 flush=True,
             )
@@ -1385,7 +1386,7 @@ def replay(root, device, deadline, *, resume=False, preload=False):
                 if config["requests"][rid]["split"] == "calibration":
                     squared.append(raw.square().flatten().detach().cpu())
                 rows = normalize(raw, weight, state["norm_eps"], state["csa_freqs"])
-                swa = decode_native(state["swa_bytes"])
+                swa = decode_baseline(state["swa_bytes"])
                 q, sink, scale = (
                     state["q"].float(),
                     state["sink"].float(),
@@ -1525,14 +1526,14 @@ def replay(root, device, deadline, *, resume=False, preload=False):
                 s = load_state(paths, device)
                 raw, weight = s["raw_c"].float(), s["norm_weight"].float()
                 q, sink, scale = s["q"].float(), s["sink"].float(), s["softmax_scale"]
-                swa = decode_native(s["swa_bytes"])
+                swa = decode_baseline(s["swa_bytes"])
                 continuous = normalize(raw, weight, s["norm_eps"], s["csa_freqs"])
                 baselines = {
                     "continuous": attention(
                         q, torch.cat((swa, continuous)), sink, scale
                     )[0],
                     "packed": attention(
-                        q, torch.cat((swa, decode_native(s["csa_bytes"]))), sink, scale
+                        q, torch.cat((swa, decode_baseline(s["csa_bytes"]))), sink, scale
                     )[0],
                 }
                 h = analytic[layer].to(device)
@@ -1611,7 +1612,7 @@ def report(root):
         "",
         "## Overview",
         "",
-        "Frozen OpenHands histories were replayed through untouched TP4 native attention. "
+        "Frozen OpenHands histories were replayed through untouched TP4 baseline attention. "
         "All 21 CSA layers and 64 real heads were analyzed using six calibration and four held-out issues. "
         "Both policies retain 256 coordinates in the same 328-byte format. This is a local attention-error "
         "experiment, not an end-to-end coding-quality or TPOT result.",
@@ -1681,7 +1682,7 @@ def report(root):
             "The means first balance queries within a layer, then layers within an issue, then the four issues. "
             "The p95 values pool held-out query/layer states and describe tails; they are not independent samples. "
             "Continuous comparisons isolate pruning. Packed comparisons include masked RMSNorm, E4M3/UE8M0 "
-            "rounding, BF16 reconstruction and inverse-RoPE rounding against native-byte attention.",
+            "rounding, BF16 reconstruction and inverse-RoPE rounding against attention over baseline records.",
             "",
             "## Sensitivity",
             "",
@@ -1707,7 +1708,9 @@ def report(root):
         if all(summaries[s]["ci"][1] < 0 for s in summaries)
         and not regressions
         and not tails_regress
-        else "inconclusive" if packed["delta"] < 0 else "not beneficial"
+        else "inconclusive"
+        if packed["delta"] < 0
+        else "not beneficial"
     )
     summaries.update(
         assessment=verdict,
@@ -1805,20 +1808,20 @@ def report(root):
         svg.extend(
             [
                 f'<text x="50" y="{y0}" font-size="15">CSA {layer}: calibration sensitivity, mean normalized</text>',
-                f'<path d="M50 {y0+140}H850 M50 {y0+15}V{y0+140}" stroke="black" fill="none"/>',
-                f'<path d="M{50+448/511*800:.1f} {y0+15}V{y0+140}" stroke="gray" stroke-dasharray="4 4"/>',
+                f'<path d="M50 {y0 + 140}H850 M50 {y0 + 15}V{y0 + 140}" stroke="black" fill="none"/>',
+                f'<path d="M{50 + 448 / 511 * 800:.1f} {y0 + 15}V{y0 + 140}" stroke="gray" stroke-dasharray="4 4"/>',
             ]
         )
         for vector, color in ((empirical, "#137b51"), (predicted, "#315ac3")):
             points = " ".join(
-                f"{50+i/511*800:.1f},{y0+140-v/upper*120:.1f}"
+                f"{50 + i / 511 * 800:.1f},{y0 + 140 - v / upper * 120:.1f}"
                 for i, v in enumerate(vector)
             )
             svg.append(
                 f'<polyline points="{points}" fill="none" stroke="{color}" stroke-width="1"/>'
             )
         svg.append(
-            f'<text x="50" y="{y0+158}" font-size="12">0 — NoPE — 447 | RoPE — 511. Green: deletion; blue: analytic; y max {upper:.2f}.</text>'
+            f'<text x="50" y="{y0 + 158}" font-size="12">0 — NoPE — 447 | RoPE — 511. Green: deletion; blue: analytic; y max {upper:.2f}.</text>'
         )
     svg.append("</svg>")
     (root / "analysis/sensitivity.svg").write_text("\n".join(svg))

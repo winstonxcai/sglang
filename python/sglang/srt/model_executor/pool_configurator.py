@@ -10,8 +10,6 @@ from available GPU memory using a unified coeff+bias model:
 
 from __future__ import annotations
 
-from sglang.srt import remnant as _sg_lr
-
 import logging
 from bisect import bisect_right
 from dataclasses import dataclass
@@ -19,6 +17,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from sglang.srt import remnant as _sg_lr
 from sglang.srt.arg_groups.overrides import resolving_view
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.configs.model_config import (
@@ -253,7 +252,6 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         # Logical-page KV sharding reserves a fixed double-buffered assembly
         # scratch next to the pool; charge it before token sizing.
         self._fixed_overhead_bytes = compute_page_shard_scratch_bytes(kvc)
-
         # EAGLE/STANDALONE: assumes the draft shares the target's per-layer KV size,
         # which holds for EAGLE/MTP drafts that reuse the target's attention config.
         if (
@@ -382,6 +380,16 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 * effective_num_layers
                 * kv_size
             )
+            # Author: Winston Cai. Indexer accounting below remains unchanged.
+            from sglang.srt.remnant.glm_config import enabled as glm_packed_enabled
+
+            if glm_packed_enabled():
+                profile = get_model().remnant_profile
+                cell_size = sum(
+                    profile.row_bytes(layer)
+                    for layer in mambaish_config(model_config).full_attention_layer_ids
+                    if kvc.layer_info.start_layer <= layer < kvc.layer_info.end_layer
+                )
             if is_float4_e2m1fn_x2(kv_cache_dtype):
                 # kv_scale_buffer
                 scale_block_size = 16
@@ -646,9 +654,9 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
 
         self._full_layers_num = len(kvc.layer_info.full_attention_layer_ids)
         self._swa_layers_num = len(kvc.layer_info.swa_attention_layer_ids)
-        assert (
-            self._swa_layers_num > 0
-        ), "Hybrid SWA model must have at least one SWA layer"
+        assert self._swa_layers_num > 0, (
+            "Hybrid SWA model must have at least one SWA layer"
+        )
 
         self._swa_full_tokens_ratio = get_schedule().swa_full_tokens_ratio
         self._sliding_window_size = kvc.sliding_window_size
@@ -1321,6 +1329,16 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
                 if self.packed_c4_layouts
                 else 0
             )
+        if compress_ratio in (1, 2) and get_model().kv_cache_format == "remnant":
+            owners = self.stage_owner_layers.get(compress_ratio, ())
+            page_size = self.page_size // compress_ratio
+            profile = get_model().remnant_profile
+            return (
+                sum(profile.page_bytes(owner, page_size) for owner in owners)
+                / (len(owners) * page_size)
+                if owners
+                else 0
+            )
         # Unified rings, the NPU pool and the trtllm uniform-FP8 pool do not go
         # through DeepSeekV4SingleKVPool.create_buffer, so they carry no page pad.
         if self._unified or _is_npu or get_exec().kernel.dsv4_attn_backend == "trtllm":
@@ -1361,7 +1379,10 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         """Compressed KV (+ indexer) bytes one full token adds per layer of `ratio`;
         compress state is priced per SWA slot (c4) or as fixed bytes (c128, ratio 2)."""
         if ratio in (1, 2):
-            return (self.kv_bytes + self.low_ratio_index_bytes) / ratio
+            kv_bytes = self.kv_bytes
+            if get_model().kv_cache_format == "remnant":
+                kv_bytes = self._get_paged_kv_bytes_per_token(ratio)
+            return (kv_bytes + self.low_ratio_index_bytes) / ratio
         if ratio == 4:
             c4_frac = 1 / (4 * self.c4_shrink_factor)
             return (
@@ -1442,6 +1463,33 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         if self.disaggregation_mode == "decode":
             return max_running_requests + self.disaggregation_decode_extra_slots + 1
         return max_running_requests + 1
+
+    def _get_v41_reserved_page_bytes(self) -> int:
+        """Physical dummy rows in the explicit SM90 FP4 pools.
+
+        Full tokens are aligned to the global page. Main KV pools reserve one
+        *global* page of compressed slots. Index pools reserve the compressed
+        full-page prefix plus their own physical page. SWA reserves its own
+        logical page. Workspaces/activations are budgeted by the caller.
+        """
+        if get_model().cache_model_family != "dsv41" or get_model().kv_cache_format != "remnant":
+            return 0
+        from sglang.srt.mem_cache.deepseek_v4_memory_pool import DSV41_INDEX_PAGE_SIZE
+
+        swa_page = get_schedule().page_size
+        total = swa_page * self._get_paged_kv_bytes_per_token() * self.num_layers_total
+        for ratio in (1, 2):
+            layers = self.num_layers(ratio)
+            total += layers * self.page_size * self._get_paged_kv_bytes_per_token(ratio)
+            index_rows = (
+                ceil_div(
+                    self.page_size // ratio + DSV41_INDEX_PAGE_SIZE,
+                    DSV41_INDEX_PAGE_SIZE,
+                )
+                * DSV41_INDEX_PAGE_SIZE
+            )
+            total += layers * index_rows * self.low_ratio_index_bytes
+        return int(total)
 
     def _get_c128_state_fixed_bytes(self, max_running_requests: int) -> int:
         num_layers = self.num_layers(128)
@@ -1575,9 +1623,9 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
     def calculate_pool_sizes(
         self, available_bytes: int, page_size: int
     ) -> MemoryPoolConfig:
-        assert (
-            page_size % 128 == 0
-        ), "page_size must be multiple of 128 for compressed attention"
+        assert page_size % 128 == 0, (
+            "page_size must be multiple of 128 for compressed attention"
+        )
 
         max_running_requests_per_worker = self._resolve_max_running_requests_per_worker(
             available_bytes
@@ -1600,6 +1648,7 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
             + swa_fixed_bytes
             + swa_ring_fixed_bytes
             + c4_state_fixed_bytes
+            + self._get_v41_reserved_page_bytes()
         )
         available_bytes_for_tokens = max(available_bytes - fixed_bytes, 0)
         full_token = int(available_bytes_for_tokens / self.bytes_per_full_token)
@@ -1633,9 +1682,9 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
     ) -> MemoryPoolConfig:
         # Token count, not a byte budget: the fixed pools are not re-subtracted, so
         # the input must not exceed what calculate_pool_sizes derived for it.
-        assert (
-            page_size % 128 == 0
-        ), "page_size must be multiple of 128 for compressed attention"
+        assert page_size % 128 == 0, (
+            "page_size must be multiple of 128 for compressed attention"
+        )
         sizes = self._compute_dsv4_sizes(max_total_num_tokens, page_size)
         return self._to_config(sizes)
 
