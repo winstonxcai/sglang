@@ -16,9 +16,9 @@ import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-PROTOCOL = "remnant-shared-cache-v2"
-PREFILL_PROTOCOL = "remnant-packed-prefill-v2"
-FP4_DECODE_PROTOCOL = "remnant-v41-shared-cache-v2"
+PROTOCOL = "remnant-shared-cache-v3"
+PREFILL_PROTOCOL = "remnant-packed-prefill-v3"
+FP4_DECODE_PROTOCOL = "remnant-v41-shared-cache-v3"
 RESULT_SCHEMA_VERSION = 3
 PREFILL_BACKEND = "flashmla"
 FP4_DECODE_MODES = ("baseline", "remnant")

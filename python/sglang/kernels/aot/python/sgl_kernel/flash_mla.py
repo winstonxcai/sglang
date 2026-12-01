@@ -484,11 +484,28 @@ def flash_mla_with_fp4_kvcache(
     return out, lse
 
 
+def verify_remnant_kernels() -> None:
+    """Verify the extension and dispatch keys used for serving and tracing."""
+    if _flashmla_import_error is not None:
+        raise _IMPORT_ERROR from _flashmla_import_error
+    for name, dispatch_key in (
+        ("remnant_store_c4", "CUDA"),
+        ("remnant_store_fp4", "CUDA"),
+        ("remnant_attention", "CUDA"),
+        ("remnant_attention", "Meta"),
+    ):
+        qualified = f"sgl_kernel::{name}"
+        if not hasattr(torch.ops.sgl_kernel, name):
+            raise RuntimeError(f"serving FlashMLA extension is missing {qualified}")
+        if not torch._C._dispatch_has_kernel_for_dispatch_key(qualified, dispatch_key):
+            raise RuntimeError(f"{qualified} is missing its {dispatch_key} kernel")
+
+
 def remnant_store_c4(latent, norm_weight, norm_eps, plan, locations, decode, buffers):
     """Write caller-owned C4 value, bitmap and scale planes on the current stream."""
     if _flashmla_import_error is not None:
         raise _IMPORT_ERROR from _flashmla_import_error
-    return torch.ops.flashmla_remnant.store_c4(
+    return torch.ops.sgl_kernel.remnant_store_c4(
         latent, norm_weight, norm_eps, plan, locations, decode, *buffers
     )
 
@@ -498,7 +515,7 @@ def remnant_store_fp4(latent, locations, pages, page_size, count, freqs_cis=None
     if _flashmla_import_error is not None:
         raise _IMPORT_ERROR from _flashmla_import_error
     freqs = None if freqs_cis is None else torch.view_as_real(freqs_cis)
-    return torch.ops.flashmla_remnant.store_fp4(
+    return torch.ops.sgl_kernel.remnant_store_fp4(
         latent, locations, pages, page_size, count, freqs
     )
 
@@ -522,7 +539,7 @@ def remnant_attention(
     """Run packed prefill or decode with physical cache IDs and separate RoPE positions."""
     if _flashmla_import_error is not None:
         raise _IMPORT_ERROR from _flashmla_import_error
-    return torch.ops.flashmla_remnant.attention(
+    return torch.ops.sgl_kernel.remnant_attention(
         q,
         swa.view(torch.uint8),
         swa_ids,

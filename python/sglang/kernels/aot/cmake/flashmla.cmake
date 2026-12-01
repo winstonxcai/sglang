@@ -99,6 +99,7 @@ set(FlashMLA_SOURCES
     # Attention entry points (the pybind registrations in these files are
     # compiled out by FLASH_MLA_LIBTORCH_ONLY).
     ${repo-flashmla_SOURCE_DIR}/csrc/api/dense_decode.cpp
+    ${repo-flashmla_SOURCE_DIR}/csrc/api/remnant.cpp
     ${repo-flashmla_SOURCE_DIR}/csrc/api/sparse_decode.cpp
     ${repo-flashmla_SOURCE_DIR}/csrc/api/sparse_prefill.cpp
 

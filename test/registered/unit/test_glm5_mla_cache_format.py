@@ -846,3 +846,80 @@ def test_glm_upstream_precompile_hashes_tilelang_only(monkeypatch, tmp_path):
     cubin.write_bytes(b"changed")
     with pytest.raises(RuntimeError, match="artifact changed"):
         upstream.verify_compilation(compiled)
+
+
+def test_flashmla_wrappers_dispatch_to_serving_extension():
+    from unittest.mock import Mock, sentinel
+
+    serving_ops = Mock()
+    torch = SimpleNamespace(ops=SimpleNamespace(sgl_kernel=serving_ops), uint8="uint8")
+    namespace = dict(torch=torch, _flashmla_import_error=None)
+    binding = "python/sglang/kernels/aot/python/sgl_kernel/flash_mla.py"
+    store_c4 = _load_function(binding, "remnant_store_c4", namespace)
+    store_fp4 = _load_function(binding, "remnant_store_fp4", namespace)
+    attention = _load_function(binding, "remnant_attention", namespace)
+
+    planes = (sentinel.values, sentinel.bitmap, sentinel.scales)
+    store_c4(sentinel.x, sentinel.weight, 1e-6, sentinel.plan, sentinel.ids, True, planes)
+    serving_ops.remnant_store_c4.assert_called_once_with(
+        sentinel.x, sentinel.weight, 1e-6, sentinel.plan, sentinel.ids, True, *planes
+    )
+    store_fp4(sentinel.x, sentinel.ids, sentinel.pages, 32, 64)
+    serving_ops.remnant_store_fp4.assert_called_once_with(
+        sentinel.x, sentinel.ids, sentinel.pages, 32, 64, None
+    )
+    swa, extra = Mock(), Mock()
+    attention(sentinel.q, swa, sentinel.ids, None, sentinel.ids, None, extra,
+              None, None, None, None, None, 0.125, 64)
+    serving_ops.remnant_attention.assert_called_once_with(
+        sentinel.q, swa.view.return_value, sentinel.ids, None, sentinel.ids, None,
+        extra.view.return_value, None, None, None, None, None, 0.125, 64
+    )
+
+
+@pytest.mark.parametrize(
+    "missing",
+    [
+        None,
+        ("remnant_store_c4", "CUDA"),
+        ("remnant_store_fp4", "CUDA"),
+        ("remnant_attention", "CUDA"),
+        ("remnant_attention", "Meta"),
+    ],
+)
+def test_flashmla_kernel_verification(missing):
+    required = {
+        ("sgl_kernel::remnant_store_c4", "CUDA"),
+        ("sgl_kernel::remnant_store_fp4", "CUDA"),
+        ("sgl_kernel::remnant_attention", "CUDA"),
+        ("sgl_kernel::remnant_attention", "Meta"),
+    }
+    available = required.copy()
+    if missing:
+        name, key = missing
+        available.remove((f"sgl_kernel::{name}", key))
+    seen = []
+
+    def has_kernel(name, key):
+        seen.append((name, key))
+        return (name, key) in available
+
+    schemas = SimpleNamespace(remnant_store_c4=1, remnant_store_fp4=1, remnant_attention=1)
+    torch = SimpleNamespace(
+        ops=SimpleNamespace(sgl_kernel=schemas),
+        _C=SimpleNamespace(_dispatch_has_kernel_for_dispatch_key=has_kernel),
+    )
+    verify = _load_function(
+        "python/sglang/kernels/aot/python/sgl_kernel/flash_mla.py",
+        "verify_remnant_kernels",
+        dict(torch=torch, _flashmla_import_error=None),
+    )
+    if missing:
+        with pytest.raises(RuntimeError, match=f"sgl_kernel::{name} is missing its {key} kernel"):
+            verify()
+    else:
+        verify()
+        assert set(seen) == required
+        del schemas.remnant_attention
+        with pytest.raises(RuntimeError, match="missing sgl_kernel::remnant_attention"):
+            verify()

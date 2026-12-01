@@ -1244,12 +1244,7 @@ def main() -> None:
         if is_fp4:
             upstream_baseline_control()
 
-        if getattr(flash_mla, "_flashmla_import_error", None) is not None:
-            raise RuntimeError(
-                "verified FlashMLA extension did not load"
-            ) from flash_mla._flashmla_import_error
-        if not all(hasattr(torch.ops.flashmla_remnant, name) for name in ("store_c4", "store_fp4", "attention")):
-            raise RuntimeError("verified Remnant operator is missing")
+        flash_mla.verify_remnant_kernels()
         if is_prefill and not hasattr(torch.ops.sgl_kernel, "sparse_prefill_fwd"):
             raise RuntimeError("verified sparse prefill operator is missing")
         if args.baseline_store_library:

@@ -284,6 +284,8 @@ def test_prefill_three_way_ratios_and_timing_coverage():
         ],
     }
     cases.validate_timing(payload, suite="prefill-read")
+    with pytest.raises(RuntimeError, match="protocol"):
+        cases.validate_timing({**payload, "protocol": "remnant-packed-prefill-v2"}, suite="prefill-read")
     candidate = copy.deepcopy(payload)
     candidate["cases"][0]["prefill_backend"] = "split"
     with pytest.raises(RuntimeError, match="backend mismatch"):
@@ -322,6 +324,8 @@ def test_profile_application_replay_cannot_overwrite_another_result():
         "cases": [{"valid": True, "path": "packed192"}],
     }
     cases.verify_profile_replay(payload, config)
+    with pytest.raises(FileExistsError):
+        cases.verify_profile_replay({**payload, "protocol": "remnant-packed-prefill-v2"}, config)
     for change in (
         lambda p: p["config"].update(profile_replay_id="other"),
         lambda p: p.update(status="failed"),
@@ -953,6 +957,8 @@ def test_timing_validation_matches_requested_modes_and_survivor_identity(keep_co
         ],
     }
     cases.validate_timing(payload, keep_count=keep_count)
+    with pytest.raises(RuntimeError, match="protocol"):
+        cases.validate_timing({**payload, "protocol": "remnant-shared-cache-v2"}, keep_count=keep_count)
     for field, value in (("packed_keep_count", 512), ("packed_record_bytes", 584)):
         bad = copy.deepcopy(payload)
         bad["cases"][0][field] = value
@@ -2054,6 +2060,8 @@ def test_v41_fp4_matrix_and_timing_gate():
             }
         )
     cases.validate_timing(payload, suite="v41-fp4-decode")
+    with pytest.raises(RuntimeError, match="protocol"):
+        cases.validate_timing({**payload, "protocol": "remnant-v41-shared-cache-v2"}, suite="v41-fp4-decode")
     for fault in (
         "missing-case",
         "missing-mode",
@@ -2450,3 +2458,32 @@ def test_deepseek_head_width_reaches_attention(
         call = (backend._forward_prefill_sparse if queries > 1 else run_baseline).call_args
         assert call.kwargs["q"].shape == (queries, 1, heads, 512)
         assert call.kwargs["attn_sink"] is sink
+
+
+def test_v41_fp4_oracle_nonfinite_and_signed_zero_codes():
+    import torch
+
+    oracle = load_module(
+        "_v41_fp4_reference",
+        ROOT / "python/sglang/test/kernels/deepseek_v4/dsv41_kv_quant_reference.py",
+    )
+    positive_nan, negative_nan = float("nan"), -float("nan")
+    values = torch.tensor(
+        [positive_nan, negative_nan, 0.0, -0.0, 0.125, -0.125, float("inf"), -float("inf")]
+    )
+    assert torch.signbit(values[:2]).tolist() == [False, True]
+    assert oracle.quantize_to_e2m1_codes(values).tolist() == [0, 0, 0, 8, 0, 8, 7, 15]
+
+    row = torch.ones((1, 1, 512), dtype=torch.bfloat16)
+    groups = row.view(-1, 16)
+    groups[0, :2] = torch.tensor([positive_nan, -1.0])
+    groups[1, :2] = torch.tensor([negative_nan, 1.0])
+    groups[2, :2] = torch.tensor([float("inf"), 448.0])
+    groups[3, :2] = torch.tensor([-float("inf"), 448.0])
+    groups[4, :4] = torch.tensor([0.0, -0.0, 0.001, -0.001])
+    raw = oracle.quantize_k_cache_v41_fp4(row)
+    payloads = raw[0, :256].view(32, 8)
+    assert raw[0, 256:260].tolist() == [0x7F, 0x7F, 0x7E, 0x7E]
+    assert payloads[:2].eq(0).all()
+    assert payloads[2:4, 0].tolist() == [0x27, 0x2F]
+    assert payloads[4, :2].tolist() == [0x80, 0x80]
