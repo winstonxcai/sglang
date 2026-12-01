@@ -3772,14 +3772,16 @@ class DeepseekV4AttnBackend(
                 and raw_indices is not None
                 and raw_indices.ndim == 2
             ):
-                # FlashMLA's direct Remnant entry point uses the same
+                # FlashMLA's Remnant entry point uses the same
                 # [batch, query, top-k] shape as extra_indices.
                 raw_indices = raw_indices.unsqueeze(1)
 
             assert attn_sink is not None
 
-            profile = get_model().remnant_profile
-            if profile is not None and profile.owners[layer_id] >= 0:
+            profile = _sg_lr.deepseek_profile_for_layer(
+                get_model().remnant_profile, layer_id
+            )
+            if profile is not None:
                 from sgl_kernel.flash_mla import remnant_attention
 
                 bitmap = scales = raw_ids = freqs = None

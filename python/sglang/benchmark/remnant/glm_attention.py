@@ -1,4 +1,4 @@
-"""Model-free Native FP8 / Packed Direct TileLang attention protocol.
+"""Model-free baseline and Remnant TileLang attention protocol.
 
 Author: Winston Cai.
 CPU case/selection contracts import no CUDA modules. GPU fixtures own all cache,
@@ -22,11 +22,12 @@ from dataclasses import asdict, dataclass
 from functools import cache
 from pathlib import Path
 
-PROTOCOL = "remnant-glm-attention-v1"
-DECODE_PROTOCOL = "remnant-glm-decode-v1"
-PREFILL_PROTOCOL = "remnant-glm-prefill-v1"
-PREFILL_SMALL_PROTOCOL = "remnant-glm-prefill-small-v1"
-UPSTREAM_PROTOCOL = "remnant-glm-upstream-decode-v1"
+PROTOCOL = "remnant-glm-attention-v2"
+_FIXTURE_SEED_NAMESPACE = "remnant-glm-attention-v1"
+DECODE_PROTOCOL = "remnant-glm-decode-v2"
+PREFILL_PROTOCOL = "remnant-glm-prefill-v2"
+PREFILL_SMALL_PROTOCOL = "remnant-glm-prefill-small-v2"
+UPSTREAM_PROTOCOL = "remnant-glm-upstream-decode-v2"
 UPSTREAM_SUITE = "glm-upstream-decode"
 PROTOCOLS = {
     "all": PROTOCOL,
@@ -34,7 +35,8 @@ PROTOCOLS = {
     "prefill": PREFILL_PROTOCOL,
     "prefill-small": PREFILL_SMALL_PROTOCOL,
 }
-MODES = ("native", "direct")
+MODES = ("baseline", "remnant")
+RATIO_NAME = "remnant_over_baseline"
 SEED = 20261024
 HISTORY, PAGE, DIM, KEEP, COLUMNS, GROUPS = 131072, 256, 512, 256, 2112, 512
 SCALE, ATOL, RTOL = 256**-0.5, 0.02, 0.02
@@ -99,7 +101,7 @@ def experiment(suite: str, phase: str) -> tuple[str, tuple[str, str], list[Case]
             raise ValueError("glm-upstream-decode requires --phase decode")
         return (
             UPSTREAM_PROTOCOL,
-            ("upstream", "direct"),
+            MODES,
             [case for case in cases("decode") if case.heads == 16],
         )
     if suite != "glm-attention":
@@ -113,7 +115,7 @@ def case_seed(case: Case, bank: int = 0) -> int:
     identity.pop("policy")
     return int.from_bytes(
         hashlib.sha256(
-            json.dumps([PROTOCOL, SEED, identity, bank], sort_keys=True).encode()
+            json.dumps([_FIXTURE_SEED_NAMESPACE, SEED, identity, bank], sort_keys=True).encode()
         ).digest()[:4],
         "little",
     )
@@ -226,7 +228,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--phase", choices=tuple(PROTOCOLS), default="all")
     p.add_argument("--packed-prefill-tile", type=int, choices=(32, 64, 128), default=32)
     p.add_argument(
-        "--modes", choices=("native,direct", "upstream,direct"), default=None
+        "--modes", choices=(",".join(MODES),), default=None
     )
     p.add_argument(
         "--resume",
@@ -257,9 +259,9 @@ def packed_reference(raw, norm, keep_count=KEEP):
 
 
 def attention_reference(q, dense, indices, *, device=None):
-    """Independent FP32 attention on selected queries, with Native FP8 Q rounding.
+    """Independent FP32 attention on selected queries, with baseline FP8 Q rounding.
 
-    Mirrors the Native primitive's FP8 probabilities before PV, BF16 partials
+    Mirrors the baseline primitive’s FP8 probabilities before PV, BF16 partials
     and softmax merge only within established output tolerance, not byte parity.
     No production TileLang function participates in this reference.
     """
@@ -332,9 +334,9 @@ def _device_contract(gpu_family: str = "H100") -> tuple[int, int]:
 
 
 class Fixture:
-    """Own disjoint Native and Packed banks, common BF16 Q and int32 selections.
+    """Own disjoint baseline and Remnant banks, common BF16 Q and int32 selections.
 
-    Cached tensor shapes: Native uint8 [slots,512], values uint8 [slots,256],
+    Cached tensor shapes: baseline uint8 [slots,512], values uint8 [slots,256],
     bitmap uint64 [slots,8]; all contiguous CUDA tensors. Slot zero/page zero
     remain dummy. No Adapter workspace, KDA pool or model weights are allocated.
     """
@@ -413,7 +415,7 @@ class Fixture:
             dtype=torch.bfloat16,
             device="cuda",
         )
-        self.ids, self.native, self.packed = [], [], []
+        self.ids, self.baseline, self.packed = [], [], []
         self.digest = hashlib.sha256()
         _hash_tensor(self.digest, self.q)
         norm = RMSNorm(DIM, eps=1e-5).cuda().to(torch.bfloat16)
@@ -424,7 +426,7 @@ class Fixture:
         ):
             self.check()
             ids = torch.from_numpy(selected).cuda().unsqueeze(1)
-            native = torch.zeros(self.slots, DIM, dtype=torch.uint8, device="cuda")
+            baseline = torch.zeros(self.slots, DIM, dtype=torch.uint8, device="cuda")
             values = torch.zeros(self.slots, KEEP, dtype=torch.uint8, device="cuda")
             bitmap = torch.zeros(self.slots, 8, dtype=torch.uint64, device="cuda")
             gen = torch.Generator(device="cuda").manual_seed(case_seed(case, bank))
@@ -442,7 +444,7 @@ class Fixture:
                 )
                 # Assignment scatters to backing storage; advanced-index copy_
                 # would mutate a temporary. Both paths consume identical raw rows.
-                native[loc] = norm(raw).to(torch.float8_e4m3fn).view(torch.uint8)
+                baseline[loc] = norm(raw).to(torch.float8_e4m3fn).view(torch.uint8)
                 normalize_and_store(raw, norm, loc, values, bitmap)
                 mask, expected_values, words, dense = packed_reference(raw, norm)
                 if not torch.equal(values[loc], expected_values) or not torch.equal(
@@ -455,7 +457,7 @@ class Fixture:
                 _hash_tensor(self.digest, raw)
                 del raw, loc, mask, expected_values, words, dense
             self.ids.append(ids)
-            self.native.append(native)
+            self.baseline.append(baseline)
             self.packed.append(PackedCache(values, bitmap))
             _hash_tensor(self.digest, ids)
         del selections, locations_by_bank, norm
@@ -467,7 +469,7 @@ class Fixture:
             l2_bytes=self.l2,
             selected_rows_per_bank=touched,
             packed_selected_bytes=sum(touched) * 320,
-            native_selected_bytes=sum(touched) * 512,
+            baseline_selected_bytes=sum(touched) * 512,
             backing_cache_bytes=cache_bytes,
             input_bytes=input_bytes,
             projected_bytes=self.projected_bytes,
@@ -475,10 +477,10 @@ class Fixture:
             inner_iter=inner,
             partial_groups=66 // inner,
             path_geometry={
-                self.baseline_name: dict(
+                "baseline": dict(
                     tile_rows=32, inner_iter=inner, partial_groups=66 // inner
                 ),
-                "direct": dict(
+                "remnant": dict(
                     tile_rows=packed_prefill_tile,
                     inner_iter={64: 17, 128: 9}.get(packed_prefill_tile, inner),
                     partial_groups=2 if packed_prefill_tile != 32 else 66 // inner,
@@ -491,12 +493,8 @@ class Fixture:
         self.validate()
 
     @property
-    def baseline_name(self) -> str:
-        return "upstream" if getattr(self, "upstream", False) else "native"
-
-    @property
     def modes(self) -> tuple[str, str]:
-        return self.baseline_name, "direct"
+        return MODES
 
     def check(self) -> None:
         if time.monotonic() >= self.deadline - 5:
@@ -508,20 +506,20 @@ class Fixture:
         from sglang.kernels.ops.attention.dsa.tilelang_kernel import tilelang_sparse_fwd
         from sglang.srt.remnant.glm import attention
 
-        if mode == self.baseline_name:
-            if self.baseline_name == "upstream":
+        if mode == "baseline":
+            if self.upstream:
                 from sglang.benchmark.remnant.glm_upstream import load_baseline
 
                 tilelang_sparse_fwd = load_baseline().tilelang_sparse_fwd
             return tilelang_sparse_fwd(
                 self.q,
-                self.native[bank].view(torch.float8_e4m3fn).unsqueeze(1),
+                self.baseline[bank].view(torch.float8_e4m3fn).unsqueeze(1),
                 self.ids[bank],
                 SCALE,
                 DIM,
             )
-        if mode != "direct":
-            raise ValueError(f"Unsupported GLM path {mode}")
+        if mode != "remnant":
+            raise ValueError(f"Unsupported GLM mode {mode}")
         cache = self.packed[bank]
         if self.packed_prefill_tile == 32:
             return attention(self.q, cache, self.ids[bank], SCALE)
@@ -541,7 +539,7 @@ class Fixture:
 
         from sglang.kernels.ops.attention.dsa.tilelang_kernel import tilelang_sparse_fwd
 
-        if self.baseline_name == "upstream":
+        if self.upstream:
             from sglang.benchmark.remnant.glm_upstream import load_baseline
 
             tilelang_sparse_fwd = load_baseline().tilelang_sparse_fwd
@@ -565,18 +563,18 @@ class Fixture:
                 selected,
             )
             query = self.q.cpu()[sample] if cpu else self.q[sample]
-            native_ref = attention_reference(
+            baseline_ref = attention_reference(
                 query,
-                self.native[bank].cpu() if cpu else self.native[bank],
+                self.baseline[bank].cpu() if cpu else self.baseline[bank],
                 selected,
                 device=reference_device,
             )
-            direct_ref = attention_reference(
+            remnant_ref = attention_reference(
                 query, dense, local, device=reference_device
             )
             for mode, reference in (
-                (self.baseline_name, native_ref),
-                ("direct", direct_ref),
+                ("baseline", baseline_ref),
+                ("remnant", remnant_ref),
             ):
                 output = self.call(mode, bank)
                 checked = output.cpu() if cpu else output
@@ -587,7 +585,7 @@ class Fixture:
                 torch.testing.assert_close(
                     checked[:, sample], reference, atol=ATOL, rtol=RTOL
                 )
-                if mode == "direct":
+                if mode == "remnant":
                     stock = tilelang_sparse_fwd(
                         query.to("cuda") if cpu else query,
                         (dense.to("cuda") if cpu else dense)
@@ -656,7 +654,7 @@ class Fixture:
     def validate_replay(self, *, reference_device=None) -> None:
         import torch
 
-        for mode in ("direct", self.baseline_name, "direct", self.baseline_name):
+        for mode in ("remnant", "baseline", "remnant", "baseline"):
             self.graphs[mode].replay()
             expected = self.call(mode, self.banks - 1)
             actual = self.outputs[mode]
@@ -664,7 +662,7 @@ class Fixture:
                 actual, expected = actual.cpu(), expected.cpu()
             torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
-        if self.baseline_name == "upstream":
+        if self.upstream:
             # Q keeps its address but changes in place after capture. This
             # tests replay inputs in both the pristine and production paths.
             self.q.neg_()
@@ -706,8 +704,8 @@ class Fixture:
             execution="cuda_graph",
             paths={m: summary(t) for m, t in samples.items()},
             paired_ratios={
-                f"direct_over_{self.baseline_name}": paired_ratio_summary(
-                    samples["direct"], samples[self.baseline_name]
+                RATIO_NAME: paired_ratio_summary(
+                    samples["remnant"], samples["baseline"]
                 )
             },
             round_orders=orders,
@@ -739,6 +737,7 @@ def benchmark_source_hashes(root: Path) -> dict[str, str]:
     """
     paths = (
         "benchmark/remnant/glm_attention.py",
+        "benchmark/remnant/glm_artifacts.py",
         "benchmark/remnant/glm_upstream.py",
         "benchmark/remnant/timing.py",
         "benchmark/remnant/cases.py",
@@ -756,9 +755,14 @@ def source_manifest() -> dict:
     import torch
 
     build_path = os.environ.get("REMNANT_BUILD_MANIFEST_PATH")
+    compiled_build = json.loads(Path(build_path).read_text()) if build_path else {}
+    if build_path:
+        _cpu_contract("glm_artifacts").validate_compile_manifest(
+            compiled_build.get("glm_compile") or {}
+        )
     return dict(
         sources=benchmark_source_hashes(Path(__file__).resolve().parents[2]),
-        compiled_build=json.loads(Path(build_path).read_text()) if build_path else {},
+        compiled_build=compiled_build,
         device=torch.cuda.get_device_name(),
         torch=torch.__version__,
         cuda=torch.version.cuda,
@@ -788,16 +792,10 @@ def verify_resume_artifacts(source: dict) -> None:
             "CPU workflow in scripts/modal/kernels.py, or start a fresh "
             "diagnostic run without --resume."
         )
+    _cpu_contract("glm_artifacts").validate_compile_manifest(compiled)
     for key in ("torch", "cuda", "tilelang"):
         if not source.get(key) or build.get(key) != source[key]:
             raise RuntimeError(f"GLM resume build/runtime {key} identity mismatch")
-    for variant in variants:
-        if (
-            not variant.get("cubin_sha256")
-            or compiled["cache_files"].get(variant.get("cubin_path"))
-            != variant["cubin_sha256"]
-        ):
-            raise RuntimeError(f"GLM resume has an unbound TileLang cubin: {variant}")
     for artifacts in (build["binaries"], compiled["cache_files"]):
         for name, expected in artifacts.items():
             path = Path(name)
@@ -816,11 +814,6 @@ def write_results(payload: dict, base: Path) -> None:
     tmp = base.with_suffix(".json.partial")
     tmp.write_text(json.dumps(payload, indent=2) + "\n")
     tmp.replace(base.with_suffix(".json"))
-    ratio_name = (
-        "direct_over_upstream"
-        if payload.get("protocol") == UPSTREAM_PROTOCOL
-        else "direct_over_native"
-    )
     with base.with_suffix(".csv").open("w", newline="") as f:
         writer = csv.DictWriter(
             f,
@@ -831,7 +824,7 @@ def write_results(payload: dict, base: Path) -> None:
                 "median_ms",
                 "p95_round_average_ms",
                 "samples_ms",
-                ratio_name,
+                RATIO_NAME,
                 "fixture",
             ),
             lineterminator="\n",
@@ -847,7 +840,7 @@ def write_results(payload: dict, base: Path) -> None:
                         median_ms=stats["median"],
                         p95_round_average_ms=stats["p95"],
                         samples_ms=json.dumps(stats["samples"]),
-                        **{ratio_name: json.dumps(case["paired_ratios"])},
+                        **{RATIO_NAME: json.dumps(case["paired_ratios"])},
                         fixture=json.dumps(case["fixture"]),
                     )
                 )
@@ -882,8 +875,6 @@ def _summary_function() -> Callable[[list[float]], dict]:
 def validate_timing(payload: dict, *, prefix: bool = False) -> None:
     phase = payload.get("phase", "all")
     protocol, modes, expected = experiment(payload.get("suite", "glm-attention"), phase)
-    baseline = modes[0]
-    ratio_name = f"direct_over_{baseline}"
     if protocol == UPSTREAM_PROTOCOL:
         metadata = _cpu_contract("glm_upstream").identity()
         if payload.get("source", {}).get("upstream") != metadata:
@@ -926,14 +917,14 @@ def validate_timing(payload: dict, *, prefix: bool = False) -> None:
                     f"Missing upstream decode graph/device geometry: {case['name']}"
                 )
         if phase == "prefill":
-            native_inner = fixture.get("inner_iter")
-            if native_inner not in (33, 66) or fixture.get("path_geometry") != {
-                "native": dict(
+            baseline_inner = fixture.get("inner_iter")
+            if baseline_inner not in (33, 66) or fixture.get("path_geometry") != {
+                "baseline": dict(
                     tile_rows=32,
-                    inner_iter=native_inner,
-                    partial_groups=66 // native_inner,
+                    inner_iter=baseline_inner,
+                    partial_groups=66 // baseline_inner,
                 ),
-                "direct": dict(tile_rows=64, inner_iter=17, partial_groups=2),
+                "remnant": dict(tile_rows=64, inner_iter=17, partial_groups=2),
             }:
                 raise RuntimeError(f"Invalid full GLM prefill geometry {case['name']}")
         banks = fixture["banks"]
@@ -960,8 +951,8 @@ def validate_timing(payload: dict, *, prefix: bool = False) -> None:
         orders = case["round_orders"]
         if (
             len(orders) != ROUNDS
-            or orders.count([baseline, "direct"]) != ROUNDS // 2
-            or orders.count(["direct", baseline]) != ROUNDS // 2
+            or orders.count(["baseline", "remnant"]) != ROUNDS // 2
+            or orders.count(["remnant", "baseline"]) != ROUNDS // 2
         ):
             raise RuntimeError(f"Unbalanced GLM timing {case['name']}")
         if (
@@ -979,20 +970,18 @@ def validate_timing(payload: dict, *, prefix: bool = False) -> None:
                 raise RuntimeError(
                     f"Invalid GLM derived statistics {case['name']}/{mode}"
                 )
-        ratios = case["paired_ratios"][ratio_name]["samples"]
+        ratios = case["paired_ratios"][RATIO_NAME]["samples"]
         if ratios != [
             d / n
             for d, n in zip(
-                case["paths"]["direct"]["samples"], case["paths"][baseline]["samples"]
+                case["paths"]["remnant"]["samples"], case["paths"]["baseline"]["samples"]
             )
         ]:
             raise RuntimeError(f"Invalid GLM paired ratios {case['name']}")
-        if case["paired_ratios"][ratio_name] != _summary_function()(ratios):
+        if case["paired_ratios"][RATIO_NAME] != _summary_function()(ratios):
             raise RuntimeError(f"Invalid GLM derived paired statistics {case['name']}")
     if phase == "decode" and (not prefix or "summary" in payload):
-        if payload.get("summary") != weighted_overhead(
-            payload["cases"], baseline=baseline
-        ):
+        if payload.get("summary") != weighted_overhead(payload["cases"]):
             raise RuntimeError("Invalid GLM derived decode summary")
 
 
@@ -1017,6 +1006,10 @@ def resume_prefix(
             "GLM checkpoint source/artifact/seed/round identity mismatch"
         )
     verify_resume_artifacts(source)
+    if suite == UPSTREAM_SUITE:
+        _cpu_contract("glm_upstream").verify_compilation(
+            source["compiled_build"].get("upstream_compile") or {}
+        )
     records = list(previous.get("cases", []))
     # A killed/failed final case has no accepted measurement. Interior failures
     # are never skipped or converted into coverage.
@@ -1026,10 +1019,8 @@ def resume_prefix(
     return records
 
 
-def weighted_overhead(records: list[dict], *, baseline: str = "native") -> dict:
+def weighted_overhead(records: list[dict]) -> dict:
     """Batch-weighted mean of paired round overheads; other axes equal weight."""
-
-    ratio_name = f"direct_over_{baseline}"
 
     def score(rows):
         weight = sum(c["case"]["queries"] for c in rows)
@@ -1038,7 +1029,7 @@ def weighted_overhead(records: list[dict], *, baseline: str = "native") -> dict:
                 100
                 * sum(
                     c["case"]["queries"]
-                    * (sum(c["paired_ratios"][ratio_name]["samples"]) / ROUNDS - 1)
+                    * (sum(c["paired_ratios"][RATIO_NAME]["samples"]) / ROUNDS - 1)
                     for c in rows
                 )
                 / weight
@@ -1057,7 +1048,7 @@ def weighted_overhead(records: list[dict], *, baseline: str = "native") -> dict:
         unacceptable_2x_cases=[
             c["name"]
             for c in rows
-            if sum(c["paired_ratios"][ratio_name]["samples"]) / ROUNDS >= 2
+            if sum(c["paired_ratios"][RATIO_NAME]["samples"]) / ROUNDS >= 2
         ],
     )
 
@@ -1066,11 +1057,8 @@ def main() -> None:
     args = parser().parse_args()
     protocol, modes, matrix = experiment(args.suite, args.phase)
     upstream = args.suite == UPSTREAM_SUITE
-    baseline = modes[0]
-    if args.modes is not None and args.modes != ",".join(modes):
-        raise ValueError(f"{args.suite} requires {modes}")
     if upstream and args.packed_prefill_tile != 32:
-        raise ValueError("Upstream decode requires production Direct tile32")
+        raise ValueError("Upstream decode requires the 32-row production Remnant tile")
     if args.phase == "prefill":
         if args.packed_prefill_tile != 64:
             raise ValueError("Full GLM prefill requires --packed-prefill-tile 64")
@@ -1143,7 +1131,7 @@ def main() -> None:
             accepted_cases=len(payload["cases"]),
         )
         if args.phase == "decode":
-            payload["summary"] = weighted_overhead(payload["cases"], baseline=baseline)
+            payload["summary"] = weighted_overhead(payload["cases"])
     deadline = time.monotonic() + args.max_seconds
     try:
         with torch.inference_mode():
@@ -1164,9 +1152,7 @@ def main() -> None:
                 record.update(fixture.time())
                 record["valid"] = True
                 if args.phase == "decode":
-                    payload["summary"] = weighted_overhead(
-                        payload["cases"], baseline=baseline
-                    )
+                    payload["summary"] = weighted_overhead(payload["cases"])
                 write_results(payload, base)
                 if upstream or args.phase == "prefill":
                     print(

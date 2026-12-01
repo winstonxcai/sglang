@@ -67,7 +67,7 @@ MODEL = SimpleNamespace(
 
 
 @pytest.mark.parametrize("model_dtype", [None, "float16", "float32", "bfloat16"])
-def test_native_default_is_unrestricted(model_dtype):
+def test_baseline_default_is_unrestricted(model_dtype):
     config.validate(
         args(kv_cache_format="baseline"), SimpleNamespace(), model_dtype=model_dtype
     )
@@ -518,3 +518,331 @@ def test_rejects_conflicting_user_backend_before_model_overrides(family, field):
     profile = cache.resolve_cache_profile(args(), MODELS[family])
     with pytest.raises(ValueError, match=field.replace("_", "-")):
         cache.validate_requested_backends(SimpleNamespace(**{field: "triton"}), profile)
+
+
+@pytest.mark.parametrize(
+    "mapping",
+    [
+        "kv-cache-layer-keep-counts: {0: 64, '00': 448}\n",
+        "<<: {kv-cache-layer-keep-counts: {0: 64, 0: 448}}\n",
+        "kv-cache-layer-keep-counts: {<<: {0: 64}, 0: 448}\n",
+        "kv-cache-layer-keep-counts: {<<: [{0: 64}, {'00': 448}]}\n",
+    ],
+)
+def test_yaml_rejects_hidden_duplicate_owners(parser, tmp_path, mapping):
+    file = tmp_path / "serve.yml"
+    file.write_text(mapping)
+    with pytest.raises(ValueError, match="duplicate Remnant layer ID"):
+        yaml_config.ConfigArgumentMerger(parser).merge_config_with_args(
+            ["--config", str(file)]
+        )
+
+
+def test_yaml_resolves_distinct_merged_owners(parser, tmp_path):
+    file = tmp_path / "serve.yml"
+    file.write_text(
+        "<<: [{kv-cache-format: remnant}, "
+        "{kv-cache-layer-keep-counts: {<<: &defaults {0: 64}, 1: 448}}]\n"
+        "kv-cache-keep-count: 128\n"
+    )
+    merger = yaml_config.ConfigArgumentMerger(parser)
+    from_yaml = parser.parse_args(
+        merger.merge_config_with_args(
+            ["--config", str(file), "--kv-cache-keep-count", "192"]
+        )
+    )
+    from_cli = parser.parse_args(
+        [
+            "--kv-cache-format", "remnant", "--kv-cache-keep-count", "192",
+            "--kv-cache-layer-keep-counts", '{"0":64,"1":448}',
+        ]
+    )
+    model = MODELS["dsv41"]
+    assert cache.resolve_cache_profile(from_yaml, model) == cache.resolve_cache_profile(
+        from_cli, model
+    )
+    # An explicit top-level setting replaces the entire inherited mapping.
+    file.write_text(
+        "<<: {kv-cache-layer-keep-counts: {0: 64, 0: 128}}\n"
+        "kv-cache-layer-keep-counts: {1: 448}\n"
+    )
+    assert parser.parse_args(
+        merger.merge_config_with_args(["--config", str(file)])
+    ).kv_cache_layer_keep_counts == '{"1": 448}'
+
+
+@pytest.mark.parametrize(
+    "cache_format,has_vision,explicit,disaggregated,text_only,mrope",
+    [
+        ("remnant", False, False, False, True, False),
+        ("remnant", False, True, False, True, False),
+        ("remnant", True, True, False, True, False),
+        ("remnant", True, False, False, None, None),
+        ("baseline", True, False, False, False, True),
+        ("baseline", True, False, True, True, True),
+    ],
+)
+def test_glm_model_constructor_selects_vision_and_positions(
+    cache_format, has_vision, explicit, disaggregated, text_only, mrope
+):
+    # Load the real constructor and weight filtering with only the model
+    # building blocks replaced. No checkpoint, CUDA, Triton, or TileLang.
+    class Module:
+        def determine_num_fused_shared_experts(self):
+            pass
+
+        def named_parameters(self):
+            return ()
+
+    calls = []
+    text = SimpleNamespace(
+        **vars(MODEL),
+        tie_word_embeddings=True,
+        rope_scaling={"mrope_section": [16, 24, 24]},
+        mhc=False,
+        n_routed_experts=0,
+    )
+    hf = SimpleNamespace(
+        text_config=text,
+        vision_config=object() if has_vision else None,
+        language_only=disaggregated,
+        language_model_only=explicit,
+    )
+    settings = args(kv_cache_format=cache_format, language_model_only=explicit)
+    if text_only is None:
+        with pytest.raises(ValueError, match="language-model-only"):
+            config.validate(settings, hf, model_dtype="bfloat16")
+        return
+    config.validate(settings, hf, model_dtype="bfloat16")
+
+    def vision_constructor(vision, **kwargs):
+        calls.append(("vision", vision))
+        return object()
+
+    module = ast.ClassDef(
+        name="Glm",
+        bases=[ast.Name(id="Module", ctx=ast.Load())],
+        keywords=[],
+        body=[
+            production_node(
+                "models/glm5_next.py",
+                ast.FunctionDef,
+                name,
+                "Glm5NextForConditionalGeneration",
+            )
+            for name in ("__init__", "load_weights")
+        ],
+        decorator_list=[],
+    )
+    namespace = dict(
+        Module=Module,
+        vision_utils=SimpleNamespace(
+            update_vit_attn_dummy_heads_config=lambda item: calls.append(("heads", item)),
+            pad_vit_attn_dummy_heads=lambda *a: calls.append(("pad", a[1])),
+        ),
+        get_parallel=lambda: SimpleNamespace(
+            pp_group=SimpleNamespace(is_last_rank=True, world_size=1)
+        ),
+        is_deepseek_dsa=lambda _: True,
+        Glm5NextModel=lambda *a, **kw: SimpleNamespace(embed_tokens=object()),
+        add_prefix=lambda name, prefix: name,
+        LogitsProcessor=lambda _: object(),
+        LazyValue=lambda factory: factory,
+        get_attn_tp_context=lambda: SimpleNamespace(init_context=lambda *a: None),
+        get_mm=lambda: SimpleNamespace(mm_enable_dp_encoder=False),
+        Glm5NextVisionModel=vision_constructor,
+        FusedMoE=SimpleNamespace(make_expert_params_mapping=lambda **kw: ()),
+        DeepseekV2WeightLoaderMixin=SimpleNamespace(post_load_weights=lambda *a, **kw: None),
+    )
+    exec("from __future__ import annotations\n" + ast.unparse(module), namespace)
+    model = namespace["Glm"](hf)
+    assert model.language_only is text_only
+    assert model.is_mrope_enabled is mrope
+    assert (model.visual is None) is text_only
+    model.load_weights([("visual.test.weight", object())])
+    assert calls == (
+        []
+        if text_only
+        else [("heads", hf), ("vision", hf.vision_config), ("pad", "visual.test.weight")]
+    )
+
+
+def _load_function(relative, name, namespace):
+    tree = ast.parse((ROOT / relative).read_text())
+    node = next(
+        node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == name
+    )
+    exec("from __future__ import annotations\n" + ast.unparse(node), namespace)
+    return namespace[name]
+
+
+@pytest.mark.parametrize("inner", [1, 2, 33, 66])
+def test_glm_bank_probe_observes_both_production_dispatchers(inner):
+    from contextlib import contextmanager
+    from unittest.mock import patch
+
+    class Tensor:
+        device = "cuda"
+        dtype = "fp8"
+
+        def __init__(self, *shape):
+            self.shape = shape
+
+        def dim(self):
+            return len(self.shape)
+
+        def to(self, *args):
+            return self
+
+        view = reshape = unsqueeze = to
+
+    torch = SimpleNamespace(
+        float8_e4m3fn="fp8",
+        float8_e4m3fnuz="fnuz",
+        cuda=SimpleNamespace(
+            get_device_properties=lambda _: SimpleNamespace(multi_processor_count=132)
+        ),
+    )
+
+    def partial(*args, **kwargs):
+        return lambda *inputs: ("output", "lse")
+
+    def combine(*args, **kwargs):
+        return lambda output, lse: output
+
+    baseline = ModuleType("baseline")
+    vars(baseline).update(
+        torch=torch,
+        _is_hip=False,
+        _pick_inner_iter=lambda *args: 1,
+        sparse_mla_fwd_decode_partial_fp8=partial,
+        sparse_mla_fwd_decode_combine=combine,
+    )
+    remnant = ModuleType("remnant")
+    vars(remnant).update(
+        torch=torch,
+        tilelang_kernel=baseline,
+        remnant_partial=partial,
+        sparse_mla_fwd_decode_combine=combine,
+    )
+    root = "python/sglang/kernels/ops/attention/dsa"
+    baseline_dispatch = _load_function(
+        f"{root}/tilelang_kernel.py", "tilelang_sparse_fwd", vars(baseline)
+    )
+    remnant_dispatch = _load_function(
+        f"{root}/remnant.py", "remnant_attention", vars(remnant)
+    )
+    observe_dispatch = _load_function(
+        "test/registered/attention/unittests/test_glm5_remnant.py",
+        "_observe_attention_geometry",
+        dict(contextmanager=contextmanager, patch=patch),
+    )
+    q = Tensor(2, 8, 512)
+    indices = Tensor(2, 1, 2112)
+    with (
+        patch.object(baseline, "_pick_inner_iter", return_value=inner) as pick,
+        observe_dispatch(baseline, remnant) as observed,
+    ):
+        assert baseline_dispatch(q, Tensor(513, 1, 512), indices, 0.0625) == "output"
+        assert remnant_dispatch(q, Tensor(513, 256), object(), indices, 0.0625) == "output"
+    assert pick.call_count == 2
+    expected = dict(heads=8, tile_rows=32, inner_iter=inner, partial_groups=66 // inner)
+    assert observed == {"baseline": expected, "remnant": expected}
+
+
+def test_glm_precompile_covers_all_production_widths(monkeypatch):
+    from collections import Counter
+
+    artifacts = load_cpu_module(
+        "glm_artifacts_matrix_contract",
+        "python/sglang/benchmark/remnant/glm_artifacts.py",
+    )
+    calls = []
+
+    def kernel(name, args):
+        calls.append((name, *args))
+        return SimpleNamespace(get_kernel_source=lambda: repr((name, *args)))
+
+    tilelang = ModuleType("sglang.kernels.ops.attention.dsa.tilelang_kernel")
+    remnant = ModuleType("sglang.kernels.ops.attention.dsa.remnant")
+
+    def baseline_partial(heads, dim, tail, topk, *, block_I, inner_iter, **kwargs):
+        assert (dim, tail, topk) == (512, 0, 2112)
+        return kernel("partial", (heads, inner_iter, block_I, None))
+
+    def remnant_partial(heads, topk, *, block_I, inner_iter, keep_count, **kwargs):
+        assert topk == 2112
+        return kernel("partial", (heads, inner_iter, block_I, keep_count))
+
+    def combine(heads, dim, columns, *, block_I, **kwargs):
+        assert dim == 512
+        return kernel("combine", (heads, block_I, columns))
+
+    tilelang.sparse_mla_fwd_decode_partial_fp8 = baseline_partial
+    tilelang.sparse_mla_fwd_decode_combine = combine
+    remnant.remnant_partial = remnant_partial
+    monkeypatch.setitem(sys.modules, tilelang.__name__, tilelang)
+    monkeypatch.setitem(sys.modules, remnant.__name__, remnant)
+    keys, combines = [], []
+    for case in artifacts.SM90_GEOMETRIES:
+        partials, combination = artifacts.compile_sm90_variant(case)
+        keys.extend(artifacts.partial_variant_key(v) for v in partials)
+        combines.append(combination)
+
+    expected = {
+        (heads, split, 32, width)
+        for heads in (8, 16, 32, 64)
+        for split in (1, 2, 33, 66)
+        for width in (None, 64, 128, 192, 256, 320, 384, 448)
+    } | {(8, 17, 64, 256), (16, 17, 64, 256), (16, 9, 128, 256)}
+    assert len(keys) == len(expected) == 131
+    assert set(keys) == expected
+    assert Counter(calls) == Counter(
+        [("partial", *item) for item in expected]
+        + [("combine", h, 32, 2112 // i) for h in (8, 16, 32, 64) for i in (1, 2, 33, 66)]
+        + [("combine", 8, 64, 128), ("combine", 16, 64, 128), ("combine", 16, 128, 256)]
+    )
+    assert len(combines) == 19
+
+
+def test_glm_upstream_precompile_hashes_tilelang_only(monkeypatch, tmp_path):
+    import hashlib
+
+    upstream = load_cpu_module(
+        "glm_upstream_compile_contract", "python/sglang/benchmark/remnant/glm_upstream.py"
+    )
+    cache = tmp_path / "tilelang"
+    cache.mkdir()
+    cubin = cache / "kernel.cubin"
+    cubin.write_bytes(b"CPU fixture")
+    digest = hashlib.sha256(cubin.read_bytes()).hexdigest()
+
+    def bind(receipt):
+        for variant in receipt["tilelang"]:
+            variant.update(cubin_path=str(cubin), cubin_sha256=digest)
+
+    binder = ModuleType("sglang.benchmark.remnant.glm_artifacts")
+    binder.bind_partial_launch_metadata = bind
+    monkeypatch.setitem(sys.modules, binder.__name__, binder)
+    monkeypatch.delenv("TRITON_CACHE_DIR", raising=False)
+    monkeypatch.setenv("TILELANG_CACHE_DIR", str(cache))
+    monkeypatch.setenv(upstream.SOURCE_ENV, str(tmp_path / "upstream"))
+    monkeypatch.setenv("TILELANG_DEFAULT_TARGET", '{"kind":"cuda","arch":"sm_90a"}')
+    monkeypatch.setattr(
+        upstream,
+        "load_baseline",
+        lambda: SimpleNamespace(
+            sparse_mla_fwd_decode_partial_fp8=lambda *a, **kw: SimpleNamespace(
+                get_kernel_source=lambda: "CPU fixture"
+            ),
+            sparse_mla_fwd_decode_combine=lambda *a, **kw: None,
+        ),
+    )
+    compiled = upstream.precompile()
+    assert compiled["cache_files"] == {str(cubin): digest}
+    upstream.verify_compilation(compiled)
+    with pytest.raises(RuntimeError, match="source identity"):
+        upstream.verify_compilation({**compiled, "source": {}})
+    cubin.write_bytes(b"changed")
+    with pytest.raises(RuntimeError, match="artifact changed"):
+        upstream.verify_compilation(compiled)

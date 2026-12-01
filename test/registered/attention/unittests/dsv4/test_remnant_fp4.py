@@ -25,7 +25,7 @@ from sglang.test.kernels.deepseek_v4.dsv41_kv_quant_reference import (
     quantize_k_cache_v41_fp4,
 )
 
-from .test_remnant_flashmla_direct import _make_swa_cache
+from .test_remnant_flashmla import _make_swa_cache
 from .test_remnant_pool import _gpu_storages
 
 # This model-free suite is run by the budgeted Modal runner, never broad CI.
@@ -258,7 +258,7 @@ def _attention_reference(t):
     return out, lse.transpose(1, 2)
 
 
-def _direct(t):
+def _run_remnant(t):
     from sgl_kernel.flash_mla import remnant_attention
 
     return remnant_attention(
@@ -283,9 +283,9 @@ def _direct(t):
 @pytest.mark.parametrize("keep_count", COUNTS)
 @pytest.mark.parametrize("heads", [64, 128])
 @pytest.mark.parametrize("page", [128, 256])
-def test_fp4_direct(keep_count, heads, page):
+def test_fp4_remnant(keep_count, heads, page):
     t = _attention_case(keep_count, heads, page)
-    for actual, reference in zip(_direct(t), _attention_reference(t)):
+    for actual, reference in zip(_run_remnant(t), _attention_reference(t)):
         torch.testing.assert_close(actual.cpu(), reference, atol=0.02, rtol=0.02)
 
 
@@ -304,7 +304,7 @@ def test_fp4_large_offsets():
     t.cache_view = storage.as_strided(
         (2, t.page, 1, row_bytes), (stride, row_bytes, row_bytes, 1)
     )
-    for actual, expected in zip(_direct(t), _attention_reference(t)):
+    for actual, expected in zip(_run_remnant(t), _attention_reference(t)):
         torch.testing.assert_close(actual.cpu(), expected, atol=0.02, rtol=0.02)
 
 
@@ -321,7 +321,7 @@ def test_fp4_graph_and_stream(keep_count, heads):
 
         def run():
             remnant_store_fp4(t.x, t.loc, t.cache, t.page, keep_count, None)
-            return _direct(t)
+            return _run_remnant(t)
 
         run()
         graph = torch.cuda.CUDAGraph()
@@ -645,7 +645,7 @@ def test_fp4_compressor_boundary(ratio, keep_count):
 @pytest.mark.parametrize("keep_count", [64, 256, 448])
 @torch.inference_mode()
 def test_fp4_c2_decode_store(keep_count, monkeypatch):
-    """Actual C2 decode pooling carries state into the Native/Packed writer.
+    """Actual C2 decode pooling carries state into the unpruned/Remnant FP4 writer.
 
     Author: Winston Cai. Synthetic identity/zero-gate projections make the CPU
     expected pair an exact average, independent of the production pooling code.
@@ -878,7 +878,7 @@ def test_fp4_backend_dispatch():
             softmax_scale=512**-0.5,
         )
         q = torch.ones((1, 64, 512), dtype=torch.bfloat16)
-        direct = mock.Mock(return_value=(q[:, None], torch.zeros((1, 64, 1))))
+        remnant = mock.Mock(return_value=(q[:, None], torch.zeros((1, 64, 1))))
         with (
             mock.patch.object(
                 module,
@@ -895,7 +895,7 @@ def test_fp4_backend_dispatch():
             mock.patch.object(capture, "enabled", return_value=False),
             mock.patch.dict(
                 sys.modules,
-                {"sgl_kernel.flash_mla": SimpleNamespace(remnant_attention=direct)},
+                {"sgl_kernel.flash_mla": SimpleNamespace(remnant_attention=remnant)},
             ),
         ):
             actual = module.DeepseekV4AttnBackend._forward_attention(
@@ -910,9 +910,9 @@ def test_fp4_backend_dispatch():
                 attn_sink=torch.zeros(64),
             )
         assert torch.equal(actual, q)
-        direct.assert_called_once()
-        assert direct.call_args.args[6].shape[-1] == row_bytes
-        assert direct.call_args.args[-1] == profile.count_for(layer_id)
+        remnant.assert_called_once()
+        assert remnant.call_args.args[6].shape[-1] == row_bytes
+        assert remnant.call_args.args[-1] == profile.count_for(layer_id)
 
 
 @GPU
@@ -928,5 +928,5 @@ def test_fp4_fragment_masks(heads):
     t.lengths = torch.tensor([0, 65, 73], dtype=torch.int32, device="cuda").expand(
         8, -1
     )
-    for actual, expected in zip(_direct(t), _attention_reference(t)):
+    for actual, expected in zip(_run_remnant(t), _attention_reference(t)):
         torch.testing.assert_close(actual.cpu(), expected, atol=0.02, rtol=0.02)

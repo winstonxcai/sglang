@@ -1257,14 +1257,20 @@ class Glm5NextForConditionalGeneration(nn.Module):
         prefix: str = "",
     ) -> None:
         super().__init__()
-        vision_utils.update_vit_attn_dummy_heads_config(config)
         self.mm_config = config
         text_config = config.text_config
+        vision_config = getattr(config, "vision_config", None)
         self.encoder_only = bool(getattr(config, "encoder_only", False))
-        # Standalone text-only serving shares the vision-weight filtering
-        # used by the disaggregated language worker.
-        lm_only = bool(getattr(config, "language_model_only", False))
+        if self.encoder_only and vision_config is None:
+            raise ValueError("GLM encoder-only startup requires a vision configuration")
+        # Standalone text-only serving shares weight filtering with the
+        # disaggregated language worker, which still consumes mRoPE positions.
+        lm_only = vision_config is None or bool(
+            getattr(config, "language_model_only", False)
+        )
         self.language_only = lm_only or bool(getattr(config, "language_only", False))
+        if not self.language_only:
+            vision_utils.update_vit_attn_dummy_heads_config(config)
 
         self.fuse_qkv_a_proj = (
             not self.encoder_only
@@ -1323,7 +1329,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
         self.visual = None
         if not self.language_only:
             self.visual = Glm5NextVisionModel(
-                config.vision_config,
+                vision_config,
                 quant_config=quant_config,
                 prefix=add_prefix("visual", prefix),
                 use_data_parallel=self.use_data_parallel,

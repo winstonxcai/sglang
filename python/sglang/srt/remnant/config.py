@@ -40,7 +40,7 @@ def validate_cache_format(value: str) -> None:
 HEAD_DIM = 512  # full compressed-latent dimension
 ROPE_DIM = 64  # rotary tail dims
 NOPE_DIM = HEAD_DIM - ROPE_DIM  # 448
-TILE_SIZE = 64  # native store's fp8 scale tile
+TILE_SIZE = 64  # stock FP8 store scale tile
 BITMAP_WORDS = HEAD_DIM // 64  # 8  (uint64 words per packed row)
 # Default C4 geometry. Each layer can select its own value-plane width.
 PACKED_KEPT_VALUES = HEAD_DIM // 2
@@ -50,7 +50,7 @@ PACKED_SCALE_BYTES = HEAD_DIM // TILE_SIZE
 PACKED_RECORD_BYTES = (
     PACKED_VALUE_BYTES + PACKED_BITMAP_BYTES + PACKED_SCALE_BYTES
 )  # 328 B
-NATIVE_RECORD_BYTES = 584
+BASELINE_RECORD_BYTES = 584
 FP8_E4M3_MAX = 448.0
 
 VALID_KEEP_COUNTS = (64, 128, 192, 256, 320, 384, 448)
@@ -236,6 +236,20 @@ class PackedLayerLayout:
     @property
     def record_bytes(self) -> int:
         return self.keep_count + PACKED_BITMAP_BYTES + PACKED_SCALE_BYTES
+
+
+def deepseek_profile_for_layer(
+    profile: CacheProfile | None, layer_id: int
+) -> CacheProfile | None:
+    """Return the DeepSeek profile when this layer reads a Remnant cache."""
+    if (
+        profile is not None
+        and profile.family in ("dsv4", "dsv41")
+        and 0 <= layer_id < len(profile.owners)
+        and profile.owners[layer_id] >= 0
+    ):
+        return profile
+    return None
 
 
 def packed_enabled() -> bool:

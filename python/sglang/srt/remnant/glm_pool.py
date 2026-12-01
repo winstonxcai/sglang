@@ -1,4 +1,4 @@
-"""GLM Packed MLA subpool; indexer, KDA mapping and tails retain Native ownership.
+"""GLM Remnant MLA subpool with stock indexer, KDA mapping, and tail ownership.
 
 Author: Winston Cai.
 """
@@ -77,7 +77,7 @@ class GLMPackedTokenToKVPool(DSATokenToKVPool):
         loc: torch.Tensor,
     ) -> torch.Tensor:
         cache = self.get_glm_packed_buffer(layer_id)
-        # Native reserves slot zero for padded tokens. Several padded rows may
+        # The stock pool reserves slot zero for padded tokens. Several padded rows may
         # share it; suppress their writes rather than racing on bitmap words.
         return normalize_and_store(
             raw, norm, loc, cache.values, cache.bitmaps, first_slot=1

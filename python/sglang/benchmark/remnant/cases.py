@@ -1,4 +1,4 @@
-"""Versioned model-free three-mode cases and measurement summaries.
+"""Versioned model-free cache benchmark cases and measurement summaries.
 
 Author: Winston Cai. No CUDA imports: shared by the benchmark and contract tests.
 """
@@ -16,9 +16,11 @@ import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-PROTOCOL = "remnant-shared-cache-v1"
-PREFILL_PROTOCOL = "remnant-packed-prefill-v1"
-FP4_DECODE_PROTOCOL = "remnant-v41-shared-cache-v1"
+PROTOCOL = "remnant-shared-cache-v2"
+PREFILL_PROTOCOL = "remnant-packed-prefill-v2"
+FP4_DECODE_PROTOCOL = "remnant-v41-shared-cache-v2"
+RESULT_SCHEMA_VERSION = 3
+PREFILL_BACKEND = "flashmla"
 FP4_DECODE_MODES = ("baseline", "remnant")
 UPSTREAM_FLASHMLA_SHA = "3620b63fc4ebe33950c50e1b7701b6607f44150e"
 SEED = 20260919
@@ -61,7 +63,7 @@ class FP4DecodeCase(DecodeCase):
 
 def fp4_decode_cases() -> list[FP4DecodeCase]:
     return [
-        # V4.1 has 64 query heads; SM90 pads smaller TP shards back to 64.
+        # Compare 64-head V4.1 paths with the same query geometry.
         # Its 256-token logical pages hold 256 C1 or 128 C2 compressed rows.
         FP4DecodeCase(64, b, 512, global_page_size=page)
         for page in (256, 128)
@@ -162,13 +164,14 @@ def store_cases() -> list[StoreCase]:
 
 def case_seed(case: DecodeCase | StoreCase | PrefillReadCase, seed: int) -> int:
     # Local generators make a case independent of selection or iteration order.
-    protocol, name = (
-        (PREFILL_PROTOCOL, case.fixture_name)
+    # Keep random inputs identical across result schema revisions.
+    namespace, name = (
+        ("remnant-packed-prefill-v1", case.fixture_name)
         if isinstance(case, PrefillReadCase)
-        else (PROTOCOL, case.name)
+        else ("remnant-shared-cache-v1", case.name)
     )
     return int.from_bytes(
-        hashlib.sha256(f"{protocol}:{seed}:{name}".encode()).digest()[:4], "little"
+        hashlib.sha256(f"{namespace}:{seed}:{name}".encode()).digest()[:4], "little"
     )
 
 
@@ -288,7 +291,7 @@ def write_results(payload: dict, base: Path) -> None:
             "packed_keep_count",
             "record_bytes",
             "execution",
-            "prefill_reader",
+            "prefill_backend",
             "mean_ms",
             "median_ms",
             "p95_ms",
@@ -325,8 +328,8 @@ def write_results(payload: dict, base: Path) -> None:
                             )
                         ),
                         execution=case["execution"],
-                        prefill_reader=(
-                            case.get("prefill_reader", "direct")
+                        prefill_backend=(
+                            case["prefill_backend"]
                             if case["suite"] == "prefill-read"
                             else ""
                         ),
@@ -370,12 +373,6 @@ def parser() -> argparse.ArgumentParser:
         default=",".join(map(str, DEFAULT_PREFILL_QUERY_CHUNKS)),
         help="Per-request uncached query tokens, not the server's chunked-prefill ceiling",
     )
-    p.add_argument(
-        "--prefill-reader",
-        choices=("direct",),
-        default="direct",
-        help="Packed FlashMLA prefill reads cache pages directly",
-    )
     p.add_argument("--seed", type=int, default=SEED)
     p.add_argument("--warmup", type=int, default=10)
     p.add_argument("--rounds", type=int, default=30)
@@ -391,7 +388,8 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--case", help="Select one case, required for profiling")
     p.add_argument("--check-imports", action="store_true")
     p.add_argument(
-        "--native-library", default=os.environ.get("REMNANT_NATIVE_STORE_LIBRARY")
+        "--baseline-store-library",
+        default=os.environ.get("REMNANT_BASELINE_STORE_LIBRARY"),
     )
     return p
 
@@ -400,7 +398,7 @@ def selected_cases(args) -> list:
     if args.suite == "prefill-read":
         if args.modes is not None or args.keep_count != 256 or args.profile_mode:
             raise ValueError(
-                "prefill-read compares native/packed192/packed256 together; use --profile-path"
+                "prefill-read compares baseline/packed192/packed256 together; use --profile-path"
             )
     elif args.profile_path:
         raise ValueError("--profile-path requires --suite prefill-read")
@@ -437,7 +435,7 @@ def selected_cases(args) -> list:
             or args.keep_count not in KEEP_COUNTS
         ):
             raise ValueError(
-                "V4.1 compares upstream Native, custom dense FP4 and Packed Direct keep256"
+                "V4.1 compares the upstream baseline and Remnant FP4"
             )
         if args.profile_mode or args.profile_path:
             raise ValueError("V4.1 FP4 profiling is deferred")
@@ -473,6 +471,7 @@ def verify_profile_replay(payload: dict, config: dict) -> None:
         not config.get("profile_replay_id")
         or not config.get("profile_path")
         or config.get("suite") != "prefill-read"
+        or payload.get("schema_version") != RESULT_SCHEMA_VERSION
         or payload.get("protocol") != PREFILL_PROTOCOL
         or payload.get("config") != config
         or payload.get("status") != "passed"
@@ -494,7 +493,6 @@ def validate_timing(
     keep_count: int = 256,
     modes: str | None = None,
     suite: str = "all",
-    prefill_reader: str = "direct",
 ) -> None:
     """Require the full default matrix and all measured rounds before promotion."""
     if suite == "v41-fp4-decode":
@@ -502,6 +500,7 @@ def validate_timing(
         records = payload.get("cases", [])
         if (
             payload.get("status") != "passed"
+            or payload.get("schema_version") != RESULT_SCHEMA_VERSION
             or payload.get("protocol") != FP4_DECODE_PROTOCOL
             or len(records) != len(definitions)
             or {r["name"] for r in records} != set(definitions)
@@ -518,18 +517,18 @@ def validate_timing(
                 or record.get("repeats") != 100
                 or set(record.get("paths", {})) != set(FP4_DECODE_MODES)
                 or record.get("baseline") != "upstream H100 auto FP8/BF16"
-                or record.get("native_scheduler")
+                or record.get("baseline_scheduler")
                 != "first use per ratio; regenerated inside graph"
-                or record.get("native_control", {}).get("source_commit")
+                or record.get("baseline_control", {}).get("source_commit")
                 != UPSTREAM_FLASHMLA_SHA
-                or record.get("native_control", {}).get("architectures") != ["sm_90a"]
+                or record.get("baseline_control", {}).get("architectures") != ["sm_90a"]
                 or any(
                     not re.fullmatch(
-                        r"[a-f0-9]{64}", record.get("native_control", {}).get(key, "")
+                        r"[a-f0-9]{64}", record.get("baseline_control", {}).get(key, "")
                     )
                     for key in ("source_sha256", "binary_sha256", "python_sha256")
                 )
-                or record.get("native_control") != records[0].get("native_control")
+                or record.get("baseline_control") != records[0].get("baseline_control")
                 or not re.fullmatch(
                     r"[a-f0-9]{64}", record.get("common_inputs_sha256", "")
                 )
@@ -541,7 +540,7 @@ def validate_timing(
                         "packed_keep_count": 512,
                     },
                     "remnant": {
-                        "implementation": "Packed FP4 Direct",
+                        "implementation": "Remnant FP4",
                         "record_bytes": keep_count // 2 + 96,
                         "packed_keep_count": keep_count,
                     },
@@ -555,8 +554,6 @@ def validate_timing(
         return
     if suite not in ("all", "prefill-read"):
         raise ValueError(f"unsupported timing judge suite: {suite}")
-    if suite == "prefill-read" and prefill_reader != "direct":
-        raise ValueError("The v0.5.22 packed prefill reader is direct")
     args = parser().parse_args([])
     args.suite = suite
     requested_modes = (
@@ -574,12 +571,11 @@ def validate_timing(
         or len(cases) != len(expected)
         or payload.get("protocol")
         != (PREFILL_PROTOCOL if suite == "prefill-read" else PROTOCOL)
-        or payload.get("schema_version") != 2
+        or payload.get("schema_version") != RESULT_SCHEMA_VERSION
         or payload.get("config", {}).get("keep_count", 256) != keep_count
         or (
             suite == "prefill-read"
-            and payload.get("config", {}).get("prefill_reader", "direct")
-            != prefill_reader
+            and payload.get("config", {}).get("prefill_backend") != PREFILL_BACKEND
         )
     ):
         raise RuntimeError(
@@ -605,8 +601,8 @@ def validate_timing(
         ):
             raise RuntimeError(f"Wrong prefill variant layouts: {case['name']}")
         if suite == "prefill-read":
-            if case.get("prefill_reader", "direct") != prefill_reader:
-                raise RuntimeError(f"Prefill reader mismatch: {case['name']}")
+            if case.get("prefill_backend") != PREFILL_BACKEND:
+                raise RuntimeError(f"Prefill backend mismatch: {case['name']}")
             definition = definitions[case["name"]]
             digest = case.get("common_inputs_sha256", "")
             if (
@@ -693,6 +689,7 @@ def profile_summary(
     *,
     traffic_only: bool = False,
     minimum_launches: dict[str, int] | None = None,
+    forbidden_launches: list[str] | None = None,
 ) -> dict:
     import io
 
@@ -741,6 +738,13 @@ def profile_summary(
         raise RuntimeError(
             f"Nsight Compute kernel coverage missing {missing}; observed {kernels}"
         )
+    unexpected = [
+        kernel
+        for kernel in kernels
+        if any(re.search(pattern, kernel, re.I) for pattern in forbidden_launches or ())
+    ]
+    if unexpected:
+        raise RuntimeError(f"Nsight Compute unexpected kernels: {unexpected}")
     for pattern, minimum in (minimum_launches or {}).items():
         launches = {
             r.get("ID") for r in metrics if re.search(pattern, r["Kernel Name"], re.I)

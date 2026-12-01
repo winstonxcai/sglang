@@ -9,8 +9,8 @@ import tilelang
 import tilelang.language as T
 import torch
 
+from . import tilelang_kernel
 from .tilelang_kernel import (
-    _pick_inner_iter,
     pass_configs,
     sparse_mla_fwd_decode_combine,
 )
@@ -378,7 +378,7 @@ def remnant_attention(q, values, bitmap, indices, sm_scale, *, block_i=32):
     inner = (
         (tiles + 1) // 2
         if block_i != 32
-        else _pick_inner_iter(q.shape[0], tiles, cu, 1)
+        else tilelang_kernel._pick_inner_iter(q.shape[0], tiles, cu, 1)
     )
     partial = remnant_partial(
         heads,

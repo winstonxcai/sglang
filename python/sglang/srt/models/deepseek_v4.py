@@ -188,7 +188,9 @@ from sglang.srt.multimodal.deepseek_v41_image_processing import (
     image_token_types,
     materialize_image_gpu,
 )
+from sglang.srt.remnant import deepseek_profile_for_layer
 from sglang.srt.runtime_context import (
+    get_model,
     get_device,
     get_exec,
     get_forward,
@@ -1032,6 +1034,11 @@ class MqaAttentionBase(nn.Module):
         )
 
     def _kernel_num_heads(self, num_tokens: int) -> int:
+        if get_platform().is_sm90 and deepseek_profile_for_layer(
+            get_model().remnant_profile, self.layer_id
+        ) is not None:
+            return self.n_local_heads
+
         if self.attn_tp_size == 1:
             return self.n_local_heads
 

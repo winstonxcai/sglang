@@ -168,7 +168,7 @@ def flash_mla_with_kvcache(
 
     if remnant_buffers is not None:
         raise ValueError(
-            "Packed Direct requires FlashMLASchedMeta, not legacy tensor metadata"
+            "Remnant requires FlashMLASchedMeta, not legacy tensor metadata"
         )
     assert num_splits is not None
     assert block_table is not None
@@ -458,11 +458,11 @@ def flash_mla_with_fp4_kvcache(
     attn_sink: Optional[torch.Tensor] = None,
     softmax_scale: Optional[float] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """SM90 Direct over V4 SWA and post-RoPE V4.1 FP4 global pages.
+    """SM90 decode over V4 SWA and post-RoPE V4.1 FP4 global pages.
 
     Author: Winston Cai.
     Pages are uint8 [pages,P,1,288 or 224] views over SoA bytes: P data
-    rows (256 Native; 128 codes + 64 bitmap Packed), then P 32-byte E4M3
+    rows (256 unpruned FP4 codes or 128 codes + 64 bitmap bytes), then P 32-byte E4M3
     scale rows. Eight bitmap words are MSB-first. Indices are physical int32
     [B,S,K] padded to 64; lengths [B] mask poison outside valid selections.
     Scheduling is regenerated on the current stream on every invocation,

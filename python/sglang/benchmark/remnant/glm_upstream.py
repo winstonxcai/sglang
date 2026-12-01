@@ -27,6 +27,7 @@ FILES = {
     "srt/utils/common.py": "5423d1bb153e72852306934ab56ee0b3eccab8b3ec6395dc9da0fea79f7e74da",
 }
 SOURCE_ENV = "REMNANT_GLM_UPSTREAM_SOURCE"
+COMPILE_SCHEMA_VERSION = 2
 IMAGE_SOURCE = "/opt/remnant-glm-upstream-v0522"
 
 
@@ -64,7 +65,7 @@ def verify_source(directory: Path, package: Path) -> dict:
 
 @cache
 def load_baseline():
-    """Load an independently named upstream module, never the fork Native arm."""
+    """Load an independently named upstream module, separate from the fork baseline."""
     package = Path(__file__).resolve().parents[2]
     directory = Path(os.environ[SOURCE_ENV])
     verify_source(directory, package)
@@ -100,7 +101,7 @@ def precompile() -> dict:
     """Compile only heads16 decode partial/combine variants on CPU/SM90a."""
     from sglang.benchmark.remnant.glm_artifacts import bind_partial_launch_metadata
 
-    required = ("TRITON_CACHE_DIR", "TILELANG_CACHE_DIR", SOURCE_ENV)
+    required = ("TILELANG_CACHE_DIR", SOURCE_ENV)
     if any(not os.environ.get(name) for name in required):
         raise RuntimeError(f"Upstream CPU preparation requires {required}")
     os.environ.setdefault(
@@ -139,12 +140,12 @@ def precompile() -> dict:
             threads=128,
         )
     compiled = dict(
+        schema_version=COMPILE_SCHEMA_VERSION,
         source=identity(),
         tilelang=variants,
         cache_files={
             str(path): hashlib.sha256(path.read_bytes()).hexdigest()
-            for root in (Path(os.environ[name]) for name in required[:2])
-            for path in sorted(root.rglob("*"))
+            for path in sorted(Path(os.environ["TILELANG_CACHE_DIR"]).rglob("*"))
             if path.is_file()
         },
     )
@@ -154,13 +155,15 @@ def precompile() -> dict:
 
 def verify_compilation(compiled: dict) -> None:
     """Fail before timing on absent, changed or incomplete cached artifacts."""
+    if compiled.get("schema_version") != COMPILE_SCHEMA_VERSION:
+        raise RuntimeError("Unsupported upstream compilation schema")
     if compiled.get("source") != identity():
         raise RuntimeError("Upstream compiled source identity changed")
     variants = compiled.get("tilelang", [])
-    if {(v["heads"], v["inner"], v["packed"]) for v in variants} != {
-        (16, 1, False),
-        (16, 2, False),
-    } or len(variants) != 2:
+    if len(variants) != 2 or {
+        (v["heads"], v["inner"], v["packed"], v["block_i"], v.get("keep_count"))
+        for v in variants
+    } != {(16, 1, False, 32, None), (16, 2, False, 32, None)}:
         raise RuntimeError("Missing upstream heads16 SM90 variants")
     artifacts = compiled.get("cache_files", {})
     for variant in variants:

@@ -488,7 +488,7 @@ class CalibrationTests(unittest.TestCase):
             .to(torch.uint8)
             .reshape(2, -1)
         )
-        records = capture.native_records(pool, torch.tensor([15, 16, 15]), page_size)
+        records = capture.baseline_records(pool, torch.tensor([15, 16, 15]), page_size)
         torch.testing.assert_close(records[0, :576], pool[0, 15 * 576 : 16 * 576])
         torch.testing.assert_close(records[1, 576:], pool[1, 16 * 576 : 16 * 576 + 8])
         torch.testing.assert_close(records[0], records[2])
@@ -1010,7 +1010,7 @@ class CalibrationTests(unittest.TestCase):
             with (
                 patch.object(
                     capture,
-                    "native_records",
+                    "baseline_records",
                     side_effect=AssertionError("shared gather"),
                 ),
                 patch.object(capture, "HostCopy", CountingCopy),

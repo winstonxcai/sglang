@@ -56,7 +56,7 @@ def _gpu_storages(value, visited=None):
     return result
 
 
-def _native_pool_bytes(size, page, reserve, layers):
+def _baseline_pool_bytes(size, page, reserve, layers):
     # Independent V4 geometry: 576 value bytes + eight scales, page-aligned to 576.
     pages = math.ceil((size + reserve) / page)
     return pages * math.ceil(page * 584 / 576) * 576 * layers
@@ -159,14 +159,14 @@ def test_real_gpu_allocations(tmp_path):
                 )
                 pages = math.ceil((rows + 256) / 64)
                 expected = (
-                    _native_pool_bytes(rows, 64, 256, 1)
+                    _baseline_pool_bytes(rows, 64, 256, 1)
                     if count is None
                     else pages * 64 * (count + 72)
                 )
                 measured = sum(_gpu_storages(pool).values())
                 assert measured == expected
                 plane_bytes = (
-                    {"native": measured}
+                    {"baseline": measured}
                     if count is None
                     else {
                         name: tensor.nbytes
@@ -285,10 +285,10 @@ def test_real_gpu_allocations(tmp_path):
             c4_pages = math.ceil((sizes.c4_max_total_num_tokens + 256) / 64)
             expected_c4 = c4_pages * 64 * 21 * (585 if mode == "baseline" else 328)
             assert actual["c4"] == expected_c4
-            assert actual["swa"] == _native_pool_bytes(
+            assert actual["swa"] == _baseline_pool_bytes(
                 sizes.swa_max_total_num_tokens, 256, 256, layers
             )
-            assert actual["c128"] == _native_pool_bytes(
+            assert actual["c128"] == _baseline_pool_bytes(
                 sizes.c128_max_total_num_tokens, 2, 256, 20
             )
             # Default FP8 index rows contain 128 values and one FP32 scale.
@@ -430,7 +430,7 @@ class TestRemnantPool(CustomTestCase):
         scales = config.BITMAP_WORDS
         self.assertEqual(values + bitmap + scales, 328)
         self.assertEqual(self._pool((256,)).get_bytes_per_token(), 328)
-        self.assertEqual(config.NATIVE_RECORD_BYTES, 584)
+        self.assertEqual(config.BASELINE_RECORD_BYTES, 584)
 
     def test_pool_sizing_uses_packed_record_for_c4_only(self):
         configurator = object.__new__(DSV4PoolConfigurator)
@@ -456,14 +456,14 @@ class TestRemnantPool(CustomTestCase):
         )
 
         with mock.patch.object(remnant, "packed_enabled", return_value=False):
-            native_bytes = configurator._get_bytes_per_full_token()
+            baseline_bytes = configurator._get_bytes_per_full_token()
         with mock.patch.object(remnant, "packed_enabled", return_value=True):
             packed_bytes = configurator._get_bytes_per_full_token()
 
-        native_c4_bytes = pool_module.KVLayout.V4.page_bytes(64) / 64
-        expected_saving = (native_c4_bytes - 328) / 4 * configurator.num_layers_ca4
-        self.assertAlmostEqual(native_bytes - packed_bytes, expected_saving)
-        self.assertLess(packed_bytes, native_bytes)
+        baseline_c4_bytes = pool_module.KVLayout.V4.page_bytes(64) / 64
+        expected_saving = (baseline_c4_bytes - 328) / 4 * configurator.num_layers_ca4
+        self.assertAlmostEqual(baseline_bytes - packed_bytes, expected_saving)
+        self.assertLess(packed_bytes, baseline_bytes)
         configurator.num_layers_total = 6
         configurator.num_layers_ca4 = 4
         configurator.stage_owner_layers[4] = [0, 1, 2, 3]
@@ -472,12 +472,12 @@ class TestRemnantPool(CustomTestCase):
             for i, count in enumerate((128, 192, 256, 320))
         )
         with mock.patch.object(remnant, "packed_enabled", return_value=False):
-            native_bytes = configurator._get_bytes_per_full_token()
+            baseline_bytes = configurator._get_bytes_per_full_token()
         with mock.patch.object(remnant, "packed_enabled", return_value=True):
             mixed_bytes = configurator._get_bytes_per_full_token()
         self.assertAlmostEqual(
-            native_bytes - mixed_bytes,
-            sum(native_c4_bytes - count - 72 for count in (128, 192, 256, 320)) / 4,
+            baseline_bytes - mixed_bytes,
+            sum(baseline_c4_bytes - count - 72 for count in (128, 192, 256, 320)) / 4,
         )
 
 

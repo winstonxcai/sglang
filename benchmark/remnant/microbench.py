@@ -1,10 +1,9 @@
 """Production baseline and Remnant on one H100, without weights.
 
 Author: Winston Cai.
-Decode and post-compressor store are separate measurements. Native retains all
-coordinates; Packed modes retain a configured multiple of 64, below 512.
-A matched Packed Torch reference is a validity control, never a Native timing
-baseline. Times are milliseconds per
+Decode and post-compressor store are separate measurements. The baseline retains
+all coordinates. Remnant retains a configured multiple of 64, below 512.
+A matched Torch reference validates Remnant. Times are milliseconds per
 complete operation; p95 describes round-average timings, not request latency.
 """
 
@@ -43,8 +42,10 @@ from sgl_kernel import flash_mla
 from sglang.benchmark.remnant.cases import (
     FP4_DECODE_MODES,
     FP4_DECODE_PROTOCOL,
+    PREFILL_BACKEND,
     PREFILL_PROTOCOL,
     PROTOCOL,
+    RESULT_SCHEMA_VERSION,
     UPSTREAM_FLASHMLA_SHA,
     DecodeCase,
     FP4DecodeCase,
@@ -65,7 +66,8 @@ from sglang.benchmark.remnant.cases import (
 )
 from sglang.benchmark.remnant.quantization import (
     check_fp8_storage,
-    v41_native_fp8_reference,
+    v41_baseline_fp8_reference,
+    v41_keep_indices,
 )
 from sglang.benchmark.remnant.timing import measure, paired_samples
 from sglang.kernels.ops.attention.dsv4.compress import (
@@ -82,7 +84,7 @@ from sglang.srt.remnant.reference import (
 PAGE_SIZE = 64  # Production C4 geometry: base page 256 / compress ratio 4.
 EPS = 1e-6
 ATOL = RTOL = 2e-2
-NATIVE_STORE_MODULE = None
+BASELINE_STORE_MODULE = None
 
 
 def configure(mode: str, keep_count: int = 256) -> None:
@@ -113,19 +115,19 @@ def plan(seq: list[int] | torch.Tensor, ragged: list[int] | torch.Tensor, phase:
     )
 
 
-def native_storage(rows: int, page_size: int = PAGE_SIZE) -> torch.Tensor:
+def baseline_storage(rows: int, page_size: int = PAGE_SIZE) -> torch.Tensor:
     pages = (rows + page_size - 1) // page_size
     size = ((page_size * 584 + 575) // 576) * 576
     return torch.zeros((pages, size), device="cuda", dtype=torch.uint8)
 
 
-def native_view(storage: torch.Tensor, page_size: int = PAGE_SIZE) -> torch.Tensor:
+def baseline_view(storage: torch.Tensor, page_size: int = PAGE_SIZE) -> torch.Tensor:
     return storage.as_strided(
         (len(storage), page_size, 1, 584), (storage.stride(0), 584, 584, 1)
     )
 
 
-def repage_native(storage: torch.Tensor, rows: int, page_size: int) -> torch.Tensor:
+def repage_baseline(storage: torch.Tensor, rows: int, page_size: int) -> torch.Tensor:
     """Retile CPU-built page64 producer bytes for the SWA page geometry, untimed."""
     pages = (rows + page_size - 1) // page_size
     size = ((page_size * 584 + 575) // 576) * 576
@@ -154,14 +156,14 @@ def packed_storage(rows: int, keep_count: int = 256) -> tuple[torch.Tensor, torc
     )
 
 
-def native_write(x, weight, metadata, locations, freqs, storage):
-    if NATIVE_STORE_MODULE is None:
+def baseline_write(x, weight, metadata, locations, freqs, storage):
+    if BASELINE_STORE_MODULE is None:
         raise RuntimeError(
-            "Native store library must be built on CPU before GPU execution"
+            "baseline store library must be built on CPU before GPU execution"
         )
     # Exact underlying production FFI entry point; loading its verified library
     # directly prevents a cache miss from triggering nvcc on the GPU worker.
-    NATIVE_STORE_MODULE.forward(
+    BASELINE_STORE_MODULE.forward(
         x,
         metadata[1],
         weight,
@@ -179,7 +181,7 @@ def packed_write(mode, x, weight, metadata, locations, buffers):
                                metadata.is_decode, buffers)
 
 
-def decode_native(storage: torch.Tensor, page_size: int = PAGE_SIZE) -> torch.Tensor:
+def decode_baseline(storage: torch.Tensor, page_size: int = PAGE_SIZE) -> torch.Tensor:
     """Independent page reader: value bytes and scales have separate regions."""
     codes = storage[:, : page_size * 576].reshape(-1, 576)
     scales = storage[:, page_size * 576 : page_size * 584].reshape(-1, 8)
@@ -201,7 +203,7 @@ def rotate_tail(
     return torch.cat((dense[:, :448].float(), rotated.float()), dim=-1)
 
 
-def native_reference(
+def baseline_reference(
     x: torch.Tensor, weight: torch.Tensor, positions: torch.Tensor, freqs: torch.Tensor
 ) -> torch.Tensor:
     normalized = (
@@ -213,7 +215,7 @@ def native_reference(
     nope = quantized[:, :448].float() * torch.exp2(
         scales[:, :7].float() - 127
     ).repeat_interleave(64, dim=-1)
-    # Stock Native rotates FP32 normalized tail before its single BF16 rounding.
+    # Stock baseline rotates FP32 normalized tail before its single BF16 rounding.
     tail = torch.view_as_complex(normalized[:, 448:].reshape(-1, 32, 2).contiguous())
     rotated = (
         torch.view_as_real(tail * freqs[positions.long()])
@@ -275,8 +277,8 @@ class Operation:
         return self.label or self.mode
 
 
-def check_native_storage(storage, x, weight, positions, freqs, name, destinations=None):
-    decoded = decode_native(storage)
+def check_baseline_storage(storage, x, weight, positions, freqs, name, destinations=None):
+    decoded = decode_baseline(storage)
     scales = storage[:, PAGE_SIZE * 576 : PAGE_SIZE * 584].reshape(-1, 8)[:, :7]
     if destinations is not None:
         decoded, scales = decoded[destinations], scales[destinations]
@@ -285,7 +287,7 @@ def check_native_storage(storage, x, weight, positions, freqs, name, destination
     check_fp8_storage(decoded[:, :448], scales, x, weight, EPS, name)
     torch.testing.assert_close(
         decoded[:, 448:],
-        native_reference(x, weight, positions, freqs)[:, 448:],
+        baseline_reference(x, weight, positions, freqs)[:, 448:],
         atol=ATOL,
         rtol=RTOL,
     )
@@ -299,22 +301,22 @@ def indexed_rows(tensor: torch.Tensor, indices) -> torch.Tensor:
     return tensor[indices]
 
 
-def upstream_native_control():
+def upstream_baseline_control():
     """Load only the CPU-built, source-bound upstream control. Author: Winston Cai."""
     import flash_mla
     import flash_mla.cuda
     import flash_mla.flash_mla_interface
 
-    path = os.environ.get("REMNANT_NATIVE_CONTROL_MANIFEST")
+    path = os.environ.get("REMNANT_BASELINE_CONTROL_MANIFEST")
     if not path:
         raise RuntimeError(
-            "V4.1 Native requires the CPU-built upstream control manifest"
+            "V4.1 baseline requires the CPU-built upstream control manifest"
         )
     control = json.loads(Path(path).read_text())
     if control.get("source_commit") != UPSTREAM_FLASHMLA_SHA or control.get(
         "architectures"
     ) != ["sm_90a"]:
-        raise RuntimeError(f"V4.1 Native control source/target mismatch: {path}")
+        raise RuntimeError(f"V4.1 baseline control source/target mismatch: {path}")
     for name, module in (
         ("binary", flash_mla.cuda),
         ("python", flash_mla.flash_mla_interface),
@@ -325,7 +327,7 @@ def upstream_native_control():
             or hashlib.sha256(actual.read_bytes()).hexdigest()
             != control[name + "_sha256"]
         ):
-            raise RuntimeError(f"V4.1 Native loaded an unverified {name}: {actual}")
+            raise RuntimeError(f"V4.1 baseline loaded an unverified {name}: {actual}")
     return flash_mla, control
 
 
@@ -334,7 +336,7 @@ def fp4_decode_operations(case: FP4DecodeCase, seed: int, keep_count: int = 256,
 
     Both oracles start from the same pre-store BF16 latent.
     """
-    upstream_flash_mla, native_control = upstream_native_control()
+    upstream_flash_mla, baseline_control = upstream_baseline_control()
 
     from sglang.kernels.ops.attention.dsv4.attn import fused_store_cache
     from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
@@ -349,10 +351,8 @@ def fp4_decode_operations(case: FP4DecodeCase, seed: int, keep_count: int = 256,
     x = torch.randn((rows, 512), generator=rng).bfloat16()
     dense_bytes = quantize_k_cache_v41_fp4(x.reshape(-1, page, 512))
     dense_fp4_values = dequantize_k_cache_v41_fp4(dense_bytes, page).reshape(rows, 512)
-    native_values = v41_native_fp8_reference(dense_fp4_values)
-    selected = torch.argsort(
-        dense_fp4_values.abs(), dim=-1, descending=True, stable=True
-    )[:, :keep_count]
+    baseline_values = v41_baseline_fp8_reference(dense_fp4_values)
+    selected = v41_keep_indices(dense_fp4_values, keep_count)
     packed_values = torch.zeros_like(dense_fp4_values).scatter_(
         1, selected, dense_fp4_values.gather(1, selected)
     )
@@ -370,8 +370,8 @@ def fp4_decode_operations(case: FP4DecodeCase, seed: int, keep_count: int = 256,
     weight = torch.ones(512, device="cuda", dtype=torch.float32)
     freqs = frequencies(len(swa_x) * 4 + 1)
     swa_plan = plan([4] * len(swa_x), list(range(len(swa_x))), "prefill")
-    swa_storage = native_storage(len(swa_x))
-    native_write(
+    swa_storage = baseline_storage(len(swa_x))
+    baseline_write(
         swa_x,
         weight,
         swa_plan,
@@ -380,11 +380,11 @@ def fp4_decode_operations(case: FP4DecodeCase, seed: int, keep_count: int = 256,
         swa_storage,
     )
     swa_values = (
-        decode_native(swa_storage)[: len(swa_x)]
+        decode_baseline(swa_storage)[: len(swa_x)]
         .cpu()
         .reshape(case.batch, case.swa_length, 512)
     )
-    swa_cache = repage_native(swa_storage, len(swa_x), case.swa_page_size)
+    swa_cache = repage_baseline(swa_storage, len(swa_x), case.swa_page_size)
     swa_view = swa_cache.as_strided(
         (len(swa_cache), case.swa_page_size, 1, 584), (swa_cache.stride(0), 584, 584, 1)
     )
@@ -397,7 +397,7 @@ def fp4_decode_operations(case: FP4DecodeCase, seed: int, keep_count: int = 256,
     loc = torch.arange(page, page + rows, device="cuda", dtype=torch.int64)
     x_gpu = x.cuda()
     operations = []
-    for mode, values in (("baseline", native_values), ("remnant", packed_values)):
+    for mode, values in (("baseline", baseline_values), ("remnant", packed_values)):
         record_bytes = 584 if mode == "baseline" else keep_count // 2 + 96
         page_bytes = KVLayout.V4.page_bytes(page) if mode == "baseline" else page * record_bytes
         cache = torch.zeros(
@@ -414,7 +414,7 @@ def fp4_decode_operations(case: FP4DecodeCase, seed: int, keep_count: int = 256,
                 type="flashmla",
                 layout=KVLayout.V4,
             )
-            decoded = decode_native(cache.cpu(), page)[page : page + rows].bfloat16()
+            decoded = decode_baseline(cache.cpu(), page)[page : page + rows].bfloat16()
             torch.testing.assert_close(decoded, values, rtol=0, atol=0)
         else:
             flash_mla.remnant_store_fp4(x_gpu, loc, cache, page, keep_count, None)
@@ -511,15 +511,15 @@ def fp4_decode_operations(case: FP4DecodeCase, seed: int, keep_count: int = 256,
                 "packed_keep_count": 512,
             },
             "remnant": {
-                "implementation": "Packed FP4 Direct",
+                "implementation": "Remnant FP4",
                 "record_bytes": keep_count // 2 + 96,
                 "packed_keep_count": keep_count,
             },
         },
         "global_page_size": page,
         "baseline": "upstream H100 auto FP8/BF16",
-        "native_control": native_control,
-        "native_scheduler": "first use per ratio; regenerated inside graph",
+        "baseline_control": baseline_control,
+        "baseline_scheduler": "first use per ratio; regenerated inside graph",
     }
 
 
@@ -557,9 +557,9 @@ def decode_operations(
     swa_x = torch.randn(
         (case.batch * case.swa_length, 512), device="cuda", generator=rng
     )
-    swa_storage = native_storage(len(swa_x))
+    swa_storage = baseline_storage(len(swa_x))
     swa_plan = plan([4] * len(swa_x), list(range(len(swa_x))), "prefill")
-    native_write(
+    baseline_write(
         swa_x,
         weight,
         swa_plan,
@@ -567,17 +567,17 @@ def decode_operations(
         freqs,
         swa_storage,
     )
-    swa = decode_native(swa_storage)[: len(swa_x)].reshape(
+    swa = decode_baseline(swa_storage)[: len(swa_x)].reshape(
         case.batch, case.swa_length, 512
     )
     swa_indices = torch.arange(len(swa_x), device="cuda", dtype=torch.int32).reshape(
         case.batch, 1, case.swa_length
     )
     swa_lengths = torch.full_like(lengths, case.swa_length)
-    native_cache = native_storage(rows)
-    native_write(x, weight, metadata, loc, freqs, native_cache)
-    check_native_storage(
-        native_cache, x, weight, raw_rows * 4, freqs, case.name + "/native"
+    baseline_cache = baseline_storage(rows)
+    baseline_write(x, weight, metadata, loc, freqs, baseline_cache)
+    check_baseline_storage(
+        baseline_cache, x, weight, raw_rows * 4, freqs, case.name + "/baseline"
     )
     caches = {}
     for mode in modes:
@@ -606,12 +606,12 @@ def decode_operations(
         def call(mode=mode, mla_meta=mla_meta):
             if mode == "remnant":
                 return flash_mla.remnant_attention(
-                    q, native_view(swa_storage), swa_indices, swa_lengths, physical, lengths,
+                    q, baseline_view(swa_storage), swa_indices, swa_lengths, physical, lengths,
                     *caches[mode], raw, torch.view_as_real(freqs), None, 512**-0.5, keep_count,
                 )
             return flash_mla.flash_mla_with_kvcache(
                 q,
-                native_view(swa_storage),
+                baseline_view(swa_storage),
                 None,
                 None,
                 512,
@@ -622,11 +622,11 @@ def decode_operations(
                 topk_length=swa_lengths,
                 extra_topk_length=lengths,
                 extra_indices_in_kvcache=physical,
-                extra_k_cache=native_view(native_cache),
+                extra_k_cache=baseline_view(baseline_cache),
             )
 
         def reference(mode=mode):
-            dense = decode_native(native_cache)[:rows] if mode == "baseline" else matched
+            dense = decode_baseline(baseline_cache)[:rows] if mode == "baseline" else matched
             return attention_reference(q, swa, dense, physical, lengths)
 
         def validate(mode=mode, call=call, reference=reference):
@@ -642,7 +642,7 @@ def decode_operations(
                     x,
                     q,
                     caches,
-                    native_cache,
+                    baseline_cache,
                     swa_storage,
                     mla_meta,
                     freqs,
@@ -673,7 +673,7 @@ def decode_operations(
         ),
         "packed_keep_count": keep_count,
         "packed_record_bytes": keep_count + 72,
-        "native_baseline": "unpruned production Native",
+        "baseline_layout": "unpruned upstream layout",
         "page_size": PAGE_SIZE,
     }
 
@@ -699,19 +699,19 @@ def store_operations(
         for i, s in enumerate(seq)
         if s >= 0 and (case.phase == "prefill" or s % 4 == 0) and destinations[i] >= 0
     ]
-    # Native's API accepts only valid destinations. Represent identical skipped
+    # baseline's API accepts only valid destinations. Represent identical skipped
     # writes in its plan, before timing, without passing negative pointers.
-    native_seq = [
+    baseline_seq = [
         s if destinations[i] >= 0 else (5 if case.phase == "decode" else -1)
         for i, s in enumerate(seq)
     ]
     if case.phase == "decode":
-        native_seq = [5 if s < 0 else s for s in native_seq]
-    native_plan = plan(native_seq, ragged, case.phase)
-    native_loc = loc.clamp_min(0)
+        baseline_seq = [5 if s < 0 else s for s in baseline_seq]
+    baseline_plan = plan(baseline_seq, ragged, case.phase)
+    baseline_loc = loc.clamp_min(0)
     freqs = frequencies(max(4, max(seq) + 1))
     capacity = case.rows + 7
-    native_cache = native_storage(capacity)
+    baseline_cache = baseline_storage(capacity)
     caches = {m: packed_storage(capacity, keep_count) for m in modes if m != "baseline"}
     expected_packed = (
         pack_rows_ref(
@@ -725,8 +725,8 @@ def store_operations(
 
         def call(mode=mode):
             if mode == "baseline":
-                native_write(x, weight, native_plan, native_loc, freqs, native_cache)
-                return native_cache
+                baseline_write(x, weight, baseline_plan, baseline_loc, freqs, baseline_cache)
+                return baseline_cache
             packed_write(mode, x, weight, metadata, loc, caches[mode])
             return caches[mode]
 
@@ -739,15 +739,15 @@ def store_operations(
                     [destinations[i] for i in valid], device="cuda", dtype=torch.long
                 )
                 if mode == "baseline":
-                    check_native_storage(
-                        native_cache,
+                    check_baseline_storage(
+                        baseline_cache,
                         x[ids],
                         weight,
                         torch.tensor(
                             [max(seq[i] - 4, 0) for i in valid], device="cuda"
                         ),
                         freqs,
-                        case.name + "/native",
+                        case.name + "/baseline",
                         dest,
                     )
                 else:
@@ -771,7 +771,7 @@ def store_operations(
             if untouched:
                 if mode == "baseline":
                     assert (
-                        torch.count_nonzero(decode_native(native_cache)[untouched]) == 0
+                        torch.count_nonzero(decode_baseline(baseline_cache)[untouched]) == 0
                     )
                 else:
                     for t in caches[mode]:
@@ -793,12 +793,12 @@ def store_operations(
                     x,
                     weight,
                     metadata,
-                    native_plan,
-                    native_cache,
+                    baseline_plan,
+                    baseline_cache,
                     caches,
                     freqs,
                     loc,
-                    native_loc,
+                    baseline_loc,
                 ),
                 validate,
                 kernels,
@@ -816,8 +816,16 @@ def store_operations(
         "packed_keep_count": keep_count,
         "packed_record_bytes": keep_count + 72,
         "dtype": "float32",
-        "native_invalid_destinations": "represented by skipped plan entries before timing",
+        "baseline_invalid_destinations": "represented by skipped plan entries before timing",
     }
+
+
+def prefill_compressed_selection(selected, physical, available):
+    """Build matching [query, 1, top-k] raw/physical IDs and int32 live lengths."""
+    raw_ids = selected.unsqueeze(1)
+    compressed_ids = physical[raw_ids.long().clamp_min(0)]
+    compressed_ids.masked_fill_(raw_ids < 0, -1)
+    return raw_ids, compressed_ids, available.clamp_max(selected.shape[-1])
 
 
 def prefill_read_operations(
@@ -851,13 +859,12 @@ def prefill_read_operations(
     )
     freqs = frequencies(case.history_length + 4)
     raw = torch.arange(rows, device="cuda", dtype=torch.int32)
-    gather_lengths = torch.full((1,), rows, device="cuda", dtype=torch.int32)
     physical = torch.randperm(rows, device="cuda", generator=rng).to(torch.int32)
     metadata = plan((raw + 1) * 4, raw, "prefill")
-    native = native_storage(rows)
-    native_write(x, weight, metadata, physical.long(), freqs, native)
-    check_native_storage(
-        native, x, weight, raw * 4, freqs, case.name + "/native", physical.long()
+    baseline = baseline_storage(rows)
+    baseline_write(x, weight, metadata, physical.long(), freqs, baseline)
+    check_baseline_storage(
+        baseline, x, weight, raw * 4, freqs, case.name + "/baseline", physical.long()
     )
     swa_x = torch.randn(
         (swa_rows, 512), device="cuda", dtype=torch.float32, generator=rng
@@ -869,8 +876,8 @@ def prefill_read_operations(
         dtype=torch.int32,
     )
     swa_plan = plan(swa_positions + 4, torch.arange(swa_rows, device="cuda"), "prefill")
-    swa_source = native_storage(swa_rows)
-    native_write(
+    swa_source = baseline_storage(swa_rows)
+    baseline_write(
         swa_x,
         weight,
         swa_plan,
@@ -878,11 +885,11 @@ def prefill_read_operations(
         freqs,
         swa_source,
     )
-    check_native_storage(
+    check_baseline_storage(
         swa_source, swa_x, weight, swa_positions, freqs, case.name + "/swa"
     )
-    swa_source = repage_native(swa_source, swa_rows, case.swa_page_size)
-    swa_expected = decode_native(swa_source, case.swa_page_size)[:swa_rows]
+    swa_source = repage_baseline(swa_source, swa_rows, case.swa_page_size)
+    swa_expected = decode_baseline(swa_source, case.swa_page_size)[:swa_rows]
     swa_ids = torch.arange(swa_rows, device="cuda", dtype=torch.int32)
     positions = torch.arange(
         case.history_length - case.query_length,
@@ -914,6 +921,9 @@ def prefill_read_operations(
         compress_ratio=4,
         topk=case.topk,
     )
+    raw_ids, compressed_ids, compressed_lengths = prefill_compressed_selection(
+        selected, physical, available
+    )
     indices = combined[:, None].contiguous()
     sink = torch.linspace(-1, 1, case.heads, device="cuda", dtype=torch.float32)
     sample_ids = (
@@ -935,6 +945,8 @@ def prefill_read_operations(
             swa=swa_expected,
             indices=indices,
             lengths=lengths,
+            compressed_ids=compressed_ids,
+            compressed_lengths=compressed_lengths,
             sink=sink,
         )
     )
@@ -944,8 +956,8 @@ def prefill_read_operations(
         keep_count = layout["packed_keep_count"] or 256
         configure(mode, keep_count)
         if mode == "baseline":
-            source = native
-            expected_c4 = decode_native(native)[physical.long()]
+            source = baseline
+            expected_c4 = decode_baseline(baseline)[physical.long()]
         else:
             source = packed_storage(rows, keep_count)
             packed_write("remnant", x, weight, metadata, physical.long(), source)
@@ -982,11 +994,9 @@ def prefill_read_operations(
         )
         # The stock gather combines logical C4 and SWA IDs. The packed kernel
         # takes physical pages and retains separate raw IDs for C4 RoPE.
-        raw_ids = selected[:, None]
-        compressed_ids = physical[selected.long()][:, None]
         local_ids = (torch.arange(case.query_length, device="cuda", dtype=torch.int32)[:, None]
                      + torch.arange(case.swa_length, device="cuda", dtype=torch.int32))[:, None]
-        local_views = [native_view(src, case.swa_page_size) for src in swa_sources]
+        local_views = [baseline_view(src, case.swa_page_size) for src in swa_sources]
         cursor = [0]
 
         def call(mode=mode, sources=sources, local_views=local_views, swa_sources=swa_sources,
@@ -999,8 +1009,18 @@ def prefill_read_operations(
                 dequantize_k_cache_paged(swa_sources[bank], swa_ids, case.swa_page_size, out=workspace[rows:])
                 return flash_mla.flash_mla_sparse_fwd(q, workspace, indices, 512**-0.5, 512, sink, lengths)
             return flash_mla.remnant_attention(
-                q[:, None], local_views[bank], local_ids, None, compressed_ids, None,
-                *sources[bank], raw_ids, torch.view_as_real(freqs), sink, 512**-0.5, keep_count,
+                q[:, None],
+                local_views[bank],
+                local_ids,
+                None,
+                compressed_ids,
+                compressed_lengths,
+                *sources[bank],
+                raw_ids,
+                torch.view_as_real(freqs),
+                sink,
+                512**-0.5,
+                keep_count,
             )
 
         def validate(mode=mode, call=call, cursor=cursor, expected_workspace=expected_workspace):
@@ -1029,7 +1049,9 @@ def prefill_read_operations(
         operations.append(Operation(mode, call, (sources, swa_sources, workspaces), validate, kernels,
                                     keep_count=keep_count, label=label))
     return operations, {
-        "common_inputs_sha256": common_hash, "prefill_reader": "direct", "path_layouts": prefill_path_layouts(),
+        "common_inputs_sha256": common_hash,
+        "prefill_backend": PREFILL_BACKEND,
+        "path_layouts": prefill_path_layouts(),
         "c4_rows": rows, "swa_rows": swa_rows, "cache_policy": case.cache_policy, "buffer_banks": banks,
         "workspace_bytes": {"baseline": (rows + swa_rows) * 1024, "remnant": 0},
         "validation": {"sampled_query_ids": sample_ids.tolist(), "attention_reference": "Torch softmax including sink"},
@@ -1117,15 +1139,23 @@ def profile_case(case, op: Operation, args) -> dict:
             raise RuntimeError("cudaProfilerStop failed")
     op.validate()
     minimum_launches = {}
+    forbidden_launches = []
     if isinstance(case, PrefillReadCase):
-        if case.stage != "attention":
-            minimum_launches["dequantize_k_cache_paged"] = (
-                2 if op.mode == "baseline" else 1
-            )
-        if case.stage != "reconstruction":
-            # The production compatibility wrapper converts max and LSE
-            # separately; both ATen kernels belong to the measured operation.
-            minimum_launches["elementwise.*MulFunctor"] = 2
+        if op.mode == "baseline":
+            # Both output log conversions belong to the stock complete call.
+            minimum_launches = {
+                "dequantize_k_cache_paged": 2,
+                "sparse_attn_fwd_kernel": 1,
+                "elementwise.*MulFunctor": 2,
+            }
+        else:
+            minimum_launches = {"attention_kernel": 1}
+            forbidden_launches = [
+                "dequantize_k_cache_paged",
+                "sparse_attn_fwd_kernel",
+                "elementwise.*MulFunctor",
+                "packed_to_native|unpack|reconstruct",
+            ]
     return {
         "execution": "profiled_eager",
         "mode": op.mode,
@@ -1135,6 +1165,7 @@ def profile_case(case, op: Operation, args) -> dict:
         "capture_range": capture_range,
         "expected_kernels": op.expected_kernels,
         "minimum_launches": minimum_launches,
+        "forbidden_launches": forbidden_launches,
         "acceptance_timing": False,
     }
 
@@ -1211,23 +1242,23 @@ def main() -> None:
         args.modes = ",".join(modes)
     if args.check_imports:
         if is_fp4:
-            upstream_native_control()
+            upstream_baseline_control()
 
         if getattr(flash_mla, "_flashmla_import_error", None) is not None:
             raise RuntimeError(
                 "verified FlashMLA extension did not load"
             ) from flash_mla._flashmla_import_error
         if not all(hasattr(torch.ops.flashmla_remnant, name) for name in ("store_c4", "store_fp4", "attention")):
-            raise RuntimeError("verified Direct Packed operator is missing")
+            raise RuntimeError("verified Remnant operator is missing")
         if is_prefill and not hasattr(torch.ops.sgl_kernel, "sparse_prefill_fwd"):
             raise RuntimeError("verified sparse prefill operator is missing")
-        if args.native_library:
+        if args.baseline_store_library:
             from tvm_ffi import load_module
 
-            module = load_module(args.native_library)
+            module = load_module(args.baseline_store_library)
             if not callable(module.forward):
                 raise RuntimeError(
-                    "Native CPU binary lacks production forward entry point"
+                    "baseline CPU binary lacks production forward entry point"
                 )
         print(json.dumps({"protocol": PROTOCOL, "cases": len(cases), "modes": modes}))
         return
@@ -1237,16 +1268,18 @@ def main() -> None:
         or "H100" not in torch.cuda.get_device_name()
     ):
         raise RuntimeError("Requires one H100/SM90")
-    global NATIVE_STORE_MODULE
-    if not args.native_library or not Path(args.native_library).is_file():
+    global BASELINE_STORE_MODULE
+    if not args.baseline_store_library or not Path(args.baseline_store_library).is_file():
         raise RuntimeError(
-            "--native-library must point to the CPU-built Native store library"
+            "--baseline-store-library must point to the CPU-built baseline store library"
         )
     from tvm_ffi import load_module
 
-    NATIVE_STORE_MODULE = load_module(args.native_library)
+    BASELINE_STORE_MODULE = load_module(args.baseline_store_library)
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     base = Path(args.output or f"microbench-{stamp}").with_suffix("")
+    if is_prefill:
+        args.prefill_backend = PREFILL_BACKEND
     replay_payload = None
     if base.with_suffix(".json").exists() or base.with_suffix(".csv").exists():
         if not base.with_suffix(".json").is_file():
@@ -1271,7 +1304,7 @@ def main() -> None:
                 )
     can_write = replay_payload is None
     payload = {
-        "schema_version": 2,
+        "schema_version": RESULT_SCHEMA_VERSION,
         "protocol": FP4_DECODE_PROTOCOL
         if is_fp4
         else (PREFILL_PROTOCOL if is_prefill else PROTOCOL),
@@ -1372,8 +1405,8 @@ def main() -> None:
     finally:
         configure("baseline")
         payload["source"] = source_manifest()
-        payload["source"]["binaries"][args.native_library] = hashlib.sha256(
-            Path(args.native_library).read_bytes()
+        payload["source"]["binaries"][args.baseline_store_library] = hashlib.sha256(
+            Path(args.baseline_store_library).read_bytes()
         ).hexdigest()
         payload["finished_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
         if can_write:

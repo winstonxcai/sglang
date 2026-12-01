@@ -19,6 +19,11 @@ from typing import TypedDict
 from typing_extensions import NotRequired
 
 ATTENTION_SCALE = 256**-0.5
+COMPILE_SCHEMA_VERSION = 2
+KEEP_COUNTS = tuple(range(64, 449, 64))
+SM90_GEOMETRIES = tuple(
+    (heads, inner, 32) for heads in (8, 16, 32, 64) for inner in (1, 2, 33, 66)
+) + ((8, 17, 64), (16, 17, 64), (16, 9, 128))
 
 
 class CudaParameter(TypedDict):
@@ -32,7 +37,7 @@ class PartialVariant(TypedDict):
     inner: int
     packed: bool
     keep_count: NotRequired[int]
-    block_i: NotRequired[int]
+    block_i: int
     source_sha256: str
     cubin_path: NotRequired[str]
     cubin_sha256: NotRequired[str]
@@ -41,12 +46,24 @@ class PartialVariant(TypedDict):
     dynamic_shared: NotRequired[int]
 
 
-class CompileManifest(TypedDict):
+class CombineVariant(TypedDict):
+    heads: int
+    inner: int
+    block_i: int
+    source_sha256: str
+
+
+class PartialCacheManifest(TypedDict):
+    tilelang: list[PartialVariant]
+    cache_files: dict[str, str]
+
+
+class CompileManifest(PartialCacheManifest):
+    schema_version: int
     attention_scale: float
     precompile_workers: int
     tilelang_producers: dict[str, str]
-    tilelang: list[PartialVariant]
-    cache_files: dict[str, str]
+    tilelang_combines: list[CombineVariant]
 
 
 def packed_loader_probe():
@@ -116,21 +133,76 @@ def packed_loader_probe():
     return probe
 
 
-def compile_sm90_variant(case: tuple[int, int, int]) -> list[PartialVariant]:
-    """One independent head/split pair, owned by a CPU compiler process."""
+def partial_variant_key(variant: PartialVariant) -> tuple[int, int, int, int | None]:
+    """Identify an exact partial specialization, with no keep count for baseline."""
+    keep_count = variant.get("keep_count")
+    if type(variant["packed"]) is not bool or variant["packed"] != (
+        keep_count is not None
+    ):
+        raise ValueError("GLM partial has inconsistent packed status and keep count")
+    return variant["heads"], variant["inner"], variant["block_i"], keep_count
+
+
+def validate_compile_manifest(compiled: CompileManifest) -> None:
+    """Require the complete SM90 matrix and cache bindings before use."""
+    try:
+        if (
+            compiled["schema_version"] != COMPILE_SCHEMA_VERSION
+            or compiled["attention_scale"] != ATTENTION_SCALE
+        ):
+            raise ValueError("compiler schema or attention scale changed")
+        expected_partials = {
+            (heads, inner, tile, count)
+            for heads, inner, tile in SM90_GEOMETRIES
+            for count in ((*KEEP_COUNTS, None) if tile == 32 else (256,))
+        }
+        partials = compiled["tilelang"]
+        partial_keys = {partial_variant_key(variant) for variant in partials}
+        if partial_keys != expected_partials or len(partials) != len(expected_partials):
+            raise ValueError("partial variants are incomplete or duplicated")
+        combines = compiled["tilelang_combines"]
+        combine_keys = {(v["heads"], v["inner"], v["block_i"]) for v in combines}
+        if combine_keys != set(SM90_GEOMETRIES) or len(combines) != len(
+            SM90_GEOMETRIES
+        ):
+            raise ValueError("combine variants are incomplete or duplicated")
+        producers = compiled["tilelang_producers"]
+        if set(producers) != {str(count) for count in KEEP_COUNTS}:
+            raise ValueError("producer variants are incomplete")
+        cache = compiled["cache_files"]
+        sources = {
+            digest for path, digest in cache.items() if path.endswith("/device_kernel.cu")
+        }
+        compiled_sources = set(producers.values()) | {
+            variant["source_sha256"] for variant in (*partials, *combines)
+        }
+        if not compiled_sources <= sources:
+            raise ValueError("generated sources are missing from the TileLang cache")
+        for variant in partials:
+            path, digest = variant["cubin_path"], variant["cubin_sha256"]
+            if not path or not digest or cache.get(path) != digest:
+                raise ValueError(
+                    f"partial cubin is unbound: {partial_variant_key(variant)}"
+                )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise RuntimeError(f"Incomplete CPU-compiled GLM TileLang manifest: {exc}") from exc
+
+
+def compile_sm90_variant(
+    case: tuple[int, int, int],
+) -> tuple[list[PartialVariant], CombineVariant]:
+    """Compile one attention geometry and its shared combine kernel."""
+    from sglang.kernels.ops.attention.dsa.remnant import remnant_partial
     from sglang.kernels.ops.attention.dsa.tilelang_kernel import (
         sparse_mla_fwd_decode_combine,
         sparse_mla_fwd_decode_partial_fp8,
     )
 
-    from sglang.kernels.ops.attention.dsa.remnant import remnant_partial
-
     heads, inner, block_i = case
-    variants = []
     params = dict(
         sm_scale=ATTENTION_SCALE, block_I=block_i, inner_iter=inner, threads=128
     )
-    counts = range(64, 449, 64) if case == (8, 1, 32) else (256,)
+    counts = KEEP_COUNTS if block_i == 32 else (256,)
     kernels = [
         (count, remnant_partial(heads, 2112, keep_count=count, **params))
         for count in counts
@@ -139,6 +211,7 @@ def compile_sm90_variant(case: tuple[int, int, int]) -> list[PartialVariant]:
         kernels.append(
             (None, sparse_mla_fwd_decode_partial_fp8(heads, 512, 0, 2112, **params))
         )
+    partials = []
     for count, kernel in kernels:
         variant = PartialVariant(
             heads=heads,
@@ -151,12 +224,21 @@ def compile_sm90_variant(case: tuple[int, int, int]) -> list[PartialVariant]:
         )
         if count is not None:
             variant["keep_count"] = count
-        variants.append(variant)
-    sparse_mla_fwd_decode_combine(
-        heads, 512, ((2112 + block_i * inner - 1) // (block_i * inner)) * block_i,
-        head_per_block=4, block_I=block_i, threads=128,
+        partials.append(variant)
+    combine = sparse_mla_fwd_decode_combine(
+        heads,
+        512,
+        ((2112 + block_i * inner - 1) // (block_i * inner)) * block_i,
+        head_per_block=4,
+        block_I=block_i,
+        threads=128,
     )
-    return variants
+    return partials, CombineVariant(
+        heads=heads,
+        inner=inner,
+        block_i=block_i,
+        source_sha256=hashlib.sha256(combine.get_kernel_source().encode()).hexdigest(),
+    )
 
 
 def precompile_sm90() -> None:
@@ -177,29 +259,31 @@ def precompile_sm90() -> None:
     from concurrent.futures import ProcessPoolExecutor
 
     from sglang.kernels.ops.attention.dsa.remnant import remnant_store
+
     artifacts: CompileManifest = {
+        "schema_version": COMPILE_SCHEMA_VERSION,
         "attention_scale": ATTENTION_SCALE,
         "precompile_workers": 4,
         "tilelang_producers": {
             str(count): hashlib.sha256(
                 remnant_store(count).get_kernel_source().encode()
             ).hexdigest()
-            for count in range(64, 449, 64)
+            for count in KEEP_COUNTS
         },
         "tilelang": [],
+        "tilelang_combines": [],
     }
-    cases = [(heads, inner, 32) for heads in (8, 16, 32, 64) for inner in (1, 2, 33, 66)]
-    cases.extend([(8, 17, 64), (16, 17, 64), (16, 9, 128)])
     # Separate processes isolate TVM compiler state; each pair owns its combine
     # variant. The maintained runner supplies the overall bounded subprocess.
     with ProcessPoolExecutor(
         max_workers=4, mp_context=multiprocessing.get_context("spawn")
     ) as executor:
-        for variants in executor.map(compile_sm90_variant, cases):
-            artifacts["tilelang"].extend(variants)
+        for partials, combine in executor.map(compile_sm90_variant, SM90_GEOMETRIES):
+            artifacts["tilelang"].extend(partials)
+            artifacts["tilelang_combines"].append(combine)
             print(
                 "Compiled GLM variants",
-                [(v["heads"], v["inner"], v["block_i"], v["packed"]) for v in variants],
+                [partial_variant_key(variant) for variant in partials],
                 flush=True,
             )
     packed_loader_probe()(8388610)
@@ -209,12 +293,13 @@ def precompile_sm90() -> None:
         if path.is_file()
     }
     bind_partial_launch_metadata(artifacts)
+    validate_compile_manifest(artifacts)
     Path(os.environ["REMNANT_GLM_COMPILE_MANIFEST"]).write_text(
         json.dumps(artifacts, indent=2) + "\n"
     )
 
 
-def bind_partial_launch_metadata(compiled: CompileManifest) -> None:
+def bind_partial_launch_metadata(compiled: PartialCacheManifest) -> None:
     """Bind exact production cubins, generated ABI and dynamic shared bytes.
 
     The qualified TileLang version uses this public CUDA cache key API. Resolve

@@ -1,4 +1,4 @@
-"""GLM raw FP8 Packed contracts; independent of DeepSeek's scaled codec.
+"""GLM Remnant raw FP8 contracts; independent of DeepSeek's scaled codec.
 
 Author: Winston Cai.
 """
@@ -35,12 +35,12 @@ def validate(args: Any, hf_config: Any, *, model_dtype: Any) -> None:
         return
     text = getattr(hf_config, "text_config", hf_config)
     if getattr(text, "model_type", None) != "glm5_next_text":
-        raise ValueError("GLM Packed requires GLM-5.3-Flash text configuration")
+        raise ValueError("GLM Remnant requires GLM-5.3-Flash text configuration")
     if (
         getattr(text, "kv_lora_rank", None),
         getattr(text, "qk_rope_head_dim", None),
     ) != (LATENT_DIM, 0):
-        raise ValueError("GLM Packed requires latent dimension 512 and no RoPE tail")
+        raise ValueError("GLM Remnant requires latent dimension 512 and no RoPE tail")
     geometry = {
         "qk_nope_head_dim": 256,
         "v_head_dim": 256,
@@ -58,7 +58,7 @@ def validate(args: Any, hf_config: Any, *, model_dtype: Any) -> None:
         if getattr(text, name, None) != value
     ]
     if mismatched:
-        raise ValueError("GLM Packed unqualified geometry: " + ", ".join(mismatched))
+        raise ValueError("GLM Remnant unqualified geometry: " + ", ".join(mismatched))
     unsupported = []
     if str(model_dtype).removeprefix("torch.") != "bfloat16":
         unsupported.append(
@@ -106,7 +106,7 @@ def validate(args: Any, hf_config: Any, *, model_dtype: Any) -> None:
     if getattr(args, "kv_cache_dtype", None) != "fp8_e4m3":
         unsupported.append("kv_cache_dtype must be fp8_e4m3")
     # These are the resolved outer dispatch choices. TileLang DSA options alone
-    # do not prevent an explicit FA3/Triton override from selecting dense APIs.
+    # do not prevent an explicit dense backend override from selecting dense APIs.
     for phase in ("prefill", "decode"):
         backend = getattr(args, f"{phase}_attention_backend", None) or getattr(
             args, "attention_backend", None
@@ -122,7 +122,7 @@ def validate(args: Any, hf_config: Any, *, model_dtype: Any) -> None:
         unsupported.append("device must be CUDA/SM90")
     if unsupported:
         raise ValueError(
-            "GLM Packed unsupported configuration: " + ", ".join(unsupported)
+            "GLM Remnant unsupported configuration: " + ", ".join(unsupported)
         )
 
 

@@ -1,4 +1,4 @@
-"""Three-mode benchmark contracts and independent GPU validity checks.
+"""Baseline and Remnant benchmark contracts and independent GPU validity checks.
 
 Author: Winston Cai. CPU checks import no CUDA modules; GPU skips are explicit.
 """
@@ -70,6 +70,77 @@ def test_prefill_fixture_matches_combine_keyword_contract():
     assert {arg.arg for arg in required} <= {keyword.arg for keyword in call.keywords}
 
 
+def test_prefill_passes_causal_compressed_lengths_to_flashmla():
+    import ast
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import torch
+
+    tree = ast.parse((ROOT / "benchmark/remnant/microbench.py").read_text())
+    functions = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+    selection = functions["prefill_compressed_selection"]
+    factory = functions["prefill_read_operations"]
+    call = next(
+        n for n in ast.walk(factory) if isinstance(n, ast.FunctionDef) and n.name == "call"
+    )
+    available_expr = next(
+        n.value
+        for n in factory.body
+        if isinstance(n, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "available" for target in n.targets)
+    )
+    # 2,048-token history with a 512-token query chunk, then a longer history.
+    positions = torch.tensor([1536, 2047, 4095], dtype=torch.int32)
+    available = eval(
+        compile(ast.Expression(available_expr), "microbench.py", "eval"),
+        {"positions": positions, "rows": 1024},
+    )
+    selected = torch.full((3, 512), 5, dtype=torch.int32)
+    selected[0, 1] = -1
+    selected[0, 384:] = 23
+    physical = torch.arange(1023, -1, -1, dtype=torch.int32)
+    namespace = {"torch": torch}
+    exec(
+        compile(ast.Module(body=[selection], type_ignores=[]), "microbench.py", "exec"),
+        namespace,
+    )
+    raw, compressed, lengths = namespace["prefill_compressed_selection"](
+        selected, physical, available
+    )
+    flashmla = Mock()
+    namespace.update(
+        mode="remnant",
+        q=torch.empty(3, 1, 512),
+        local_views=["swa"],
+        swa_sources=[],
+        workspaces=[],
+        keep_count=192,
+        sources=[("values", "bitmaps", "scales")],
+        cursor=[0],
+        banks=1,
+        local_ids="swa ids",
+        compressed_ids=compressed,
+        compressed_lengths=lengths,
+        raw_ids=raw,
+        freqs=torch.empty(1, dtype=torch.complex64),
+        sink=None,
+        flash_mla=SimpleNamespace(remnant_attention=flashmla),
+    )
+    exec(
+        compile(ast.Module(body=[call], type_ignores=[]), "microbench.py", "exec"),
+        namespace,
+    )
+    namespace["call"]()
+    actual = flashmla.call_args.args
+    assert actual[2] == "swa ids" and actual[3] is None
+    assert actual[4][0, 0, :3].tolist() == [1018, -1, 1018]
+    assert actual[4][0, 0, 384:].tolist() == [1000] * 128
+    assert actual[5].dtype == torch.int32 and actual[5].tolist() == [384, 512, 512]
+    assert actual[9][0, 0, :3].tolist() == [5, -1, 5]
+    assert actual[9][0, 0, 384:].tolist() == [23] * 128
+
+
 def test_store_matrix_layouts_are_valid_and_reproducible():
     specs = cases.store_cases()
     assert len(specs) == 25 and len({c.name for c in specs}) == 25
@@ -97,7 +168,7 @@ def test_invalid_matrix_values(value):
         cases.positive_ints(value, "batch")
 
 
-@pytest.mark.parametrize("value", ["", "packed", "adapter", "native,native"])
+@pytest.mark.parametrize("value", ["", "packed", "adapter", "baseline,baseline", "native,direct"])
 def test_invalid_modes(value):
     with pytest.raises(ValueError):
         cases.parse_modes(value)
@@ -168,13 +239,14 @@ def test_prefill_read_matrix_shared_seeds_and_explicit_selection():
         ["--suite", "prefill-read", "--case", "prefill_h64_s143360_q128_warm_complete"]
     )
     assert [c.name for c in cases.selected_cases(selected)] == [selected.case]
-    assert args.prefill_reader == "direct"
     for argv in (
-        ["--suite", "prefill-read", "--modes", "native,triton"],
+        ["--suite", "prefill-read", "--modes", "baseline,triton"],
         ["--suite", "prefill-read", "--keep-count", "192"],
         ["--profile-path", "packed192"],
         ["--suite", "prefill-read", "--histories", "1024"],
+        ["--prefill-reader", "direct"],
         ["--prefill-reader", "fused"],
+        ["--native-library", "/tmp/retired.so"],
         ["--suite", "decode", "--prefill-reader", "fused"],
     ):
         with pytest.raises((ValueError, SystemExit)):
@@ -192,7 +264,8 @@ def test_prefill_three_way_ratios_and_timing_coverage():
     assert ratios["packed192_over_packed256"]["mean"] == pytest.approx(2 / 3)
     payload = {
         "protocol": cases.PREFILL_PROTOCOL,
-        "schema_version": 2,
+        "schema_version": cases.RESULT_SCHEMA_VERSION,
+        "config": {"prefill_backend": cases.PREFILL_BACKEND},
         "status": "passed",
         "cases": [
             {
@@ -204,6 +277,7 @@ def test_prefill_three_way_ratios_and_timing_coverage():
                     c.fixture_name.encode()
                 ).hexdigest(),
                 "path_layouts": cases.prefill_path_layouts(),
+                "prefill_backend": cases.PREFILL_BACKEND,
                 "paths": {m: {"samples": [1.0] * 30} for m in cases.PREFILL_VARIANTS},
             }
             for c in cases.prefill_read_cases()
@@ -211,8 +285,8 @@ def test_prefill_three_way_ratios_and_timing_coverage():
     }
     cases.validate_timing(payload, suite="prefill-read")
     candidate = copy.deepcopy(payload)
-    candidate["cases"][0]["prefill_reader"] = "split"
-    with pytest.raises(RuntimeError, match="reader mismatch"):
+    candidate["cases"][0]["prefill_backend"] = "split"
+    with pytest.raises(RuntimeError, match="backend mismatch"):
         cases.validate_timing(candidate, suite="prefill-read")
     for change in (
         lambda p: p["cases"].pop(),
@@ -242,6 +316,7 @@ def test_profile_application_replay_cannot_overwrite_another_result():
     }
     payload = {
         "config": config.copy(),
+        "schema_version": cases.RESULT_SCHEMA_VERSION,
         "protocol": cases.PREFILL_PROTOCOL,
         "status": "passed",
         "cases": [{"valid": True, "path": "packed192"}],
@@ -280,6 +355,7 @@ def test_prefill_profile_batches_preserve_case_selection_and_replay_identity():
     }
     payload = {
         "config": config.copy(),
+        "schema_version": cases.RESULT_SCHEMA_VERSION,
         "protocol": cases.PREFILL_PROTOCOL,
         "status": "passed",
         "cases": [{"name": n, "valid": True, "path": "packed192"} for n in names],
@@ -296,8 +372,9 @@ def test_prefill_profile_batches_preserve_case_selection_and_replay_identity():
             cases.verify_profile_replay(bad, config)
 
 
+@pytest.mark.parametrize("mode", ["baseline", "remnant"])
 @pytest.mark.parametrize("fail", [False, True])
-def test_prefill_profile_nvtx_wraps_only_warmed_operation_and_cleans_up(fail):
+def test_prefill_profile_nvtx_wraps_only_warmed_operation_and_cleans_up(fail, mode):
     import ast
     from contextlib import contextmanager, nullcontext
     from types import SimpleNamespace
@@ -348,9 +425,10 @@ def test_prefill_profile_nvtx_wraps_only_warmed_operation_and_cleans_up(fail):
         namespace,
     )
     case = cases.PrefillReadCase(64, 4100, 8, "complete")
+    path = "baseline" if mode == "baseline" else "packed192"
     op = SimpleNamespace(
-        mode="remnant",
-        key="packed192",
+        mode=mode,
+        key=path,
         keep_count=192,
         validate=lambda: None,
         call=call,
@@ -361,13 +439,60 @@ def test_prefill_profile_nvtx_wraps_only_warmed_operation_and_cleans_up(fail):
             namespace["profile_case"](case, op, SimpleNamespace(warmup=10))
     else:
         result = namespace["profile_case"](case, op, SimpleNamespace(warmup=10))
-        assert result["capture_range"] == f"remnant_{case.name}_packed192"
-        assert result["minimum_launches"]["elementwise.*MulFunctor"] == 2
+        assert result["capture_range"] == f"remnant_{case.name}_{path}"
+        verify_prefill_profile_launches(mode, result)
     assert observations[:10] == [{"profiler": False, "nvtx": None}] * 10
     assert observations[10:] == [
-        {"profiler": True, "nvtx": f"remnant_{case.name}_packed192"}
+        {"profiler": True, "nvtx": f"remnant_{case.name}_{path}"}
     ]
     assert state == {"profiler": False, "nvtx": None}
+
+
+def verify_prefill_profile_launches(mode, profile):
+    import csv
+    import io
+
+    def export(names):
+        output = io.StringIO()
+        writer = csv.writer(output)
+        writer.writerow(["ID", "Kernel Name", "Metric Name", "Metric Unit", "Metric Value"])
+        for launch, kernel in enumerate(names):
+            for metric in (
+                "gpu__time_duration.sum",
+                "dram__bytes_read.sum",
+                "dram__bytes_write.sum",
+                "lts__t_sectors_op_read.sum",
+                "lts__t_sectors_op_write.sum",
+                "lts__t_sector_hit_rate.pct",
+            ):
+                writer.writerow([str(launch), kernel, metric, "unit", "1"])
+        return cases.profile_summary(
+            output.getvalue(),
+            profile["expected_kernels"],
+            traffic_only=True,
+            minimum_launches=profile["minimum_launches"],
+            forbidden_launches=profile["forbidden_launches"],
+        )
+
+    baseline_launches = [
+        "dequantize_k_cache_paged",
+        "dequantize_k_cache_paged",
+        "sparse_attn_fwd_kernel",
+        "elementwise_kernel<MulFunctor>",
+        "elementwise_kernel<MulFunctor>",
+    ]
+    remnant_launches = ["attention_kernel"]
+    expected = baseline_launches if mode == "baseline" else remnant_launches
+    assert len(export(expected)["kernels"]) == len(set(expected))
+    if mode == "baseline":
+        for i in (0, 2, 3):
+            with pytest.raises(RuntimeError, match="launch coverage"):
+                export(baseline_launches[:i] + baseline_launches[i + 1 :])
+    else:
+        with pytest.raises(RuntimeError, match="unexpected kernels"):
+            export(baseline_launches + remnant_launches)
+        with pytest.raises(RuntimeError, match="unexpected kernels"):
+            export(remnant_launches + ["unpack_cache_kernel"])
 
 
 def test_prefill_timing_preserves_variant_configuration_and_pairing():
@@ -475,7 +600,7 @@ def test_prefill_traffic_requires_reads_writes_hits_and_launch_coverage():
         )
 
 
-def test_native_repage_preserves_values_scales_and_zero_padding():
+def test_baseline_repage_preserves_values_scales_and_zero_padding():
     import ast
 
     import torch
@@ -484,7 +609,7 @@ def test_native_repage_preserves_values_scales_and_zero_padding():
     function = next(
         n
         for n in tree.body
-        if isinstance(n, ast.FunctionDef) and n.name == "repage_native"
+        if isinstance(n, ast.FunctionDef) and n.name == "repage_baseline"
     )
     namespace = {"torch": torch, "PAGE_SIZE": 64}
     exec(
@@ -493,7 +618,7 @@ def test_native_repage_preserves_values_scales_and_zero_padding():
     )
     source = torch.randint(0, 256, (3, 37632), dtype=torch.uint8)
     for page_size in (128, 256):
-        target = namespace["repage_native"](source, 130, page_size)
+        target = namespace["repage_baseline"](source, 130, page_size)
         for row in range(130):
             sp, sr = divmod(row, 64)
             tp, tr = divmod(row, page_size)
@@ -591,22 +716,50 @@ def test_prefill_workspace_dtype_and_independent_constant_attention_on_cpu():
 
 
 @pytest.fixture
-def benchmark():
+def benchmark(monkeypatch):
     import torch
 
     if not torch.cuda.is_available():
         pytest.skip("H100 numerical/graph validation requires CUDA")
-    library = os.environ.get("REMNANT_NATIVE_STORE_LIBRARY")
+    library = os.environ.get("REMNANT_BASELINE_STORE_LIBRARY")
     if not library:
-        pytest.fail("CPU-built Native library required; no automatic GPU build")
+        pytest.fail("CPU-built baseline library required; no automatic GPU build")
     module = load_module(
-        "_three_mode_benchmark", ROOT / "benchmark/remnant/microbench.py"
+        "_cache_benchmark", ROOT / "benchmark/remnant/microbench.py"
     )
-    from tvm_ffi import load_module as load_native
+    from tvm_ffi import load_module as load_baseline
 
-    module.NATIVE_STORE_MODULE = load_native(library)
-    yield module
-    module.configure("native")
+    monkeypatch.setattr(module, "BASELINE_STORE_MODULE", load_baseline(library))
+    return module
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_benchmark_fixture_restores_loaded_module(fail, monkeypatch):
+    from types import SimpleNamespace
+
+    import torch
+
+    original, shared_library = object(), object()
+    module = SimpleNamespace(BASELINE_STORE_MODULE=original)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setenv("REMNANT_BASELINE_STORE_LIBRARY", "fixture.so")
+    monkeypatch.setitem(
+        benchmark.__wrapped__.__globals__, "load_module", lambda *_: module
+    )
+
+    def load_library(path):
+        assert path == "fixture.so"
+        return shared_library
+
+    monkeypatch.setitem(sys.modules, "tvm_ffi", SimpleNamespace(load_module=load_library))
+    try:
+        with monkeypatch.context() as patch:
+            assert benchmark.__wrapped__(patch).BASELINE_STORE_MODULE is shared_library
+            if fail:
+                raise RuntimeError("fixture body")
+    except RuntimeError as exc:
+        assert fail and str(exc) == "fixture body"
+    assert module.BASELINE_STORE_MODULE is original
 
 
 @pytest.mark.parametrize("keep_count", [192, 256])
@@ -626,7 +779,7 @@ def test_gpu_decode_outputs(heads, batch, length, keep_count, benchmark):
         ops, identity = benchmark.decode_operations(
             benchmark.DecodeCase(heads, batch, length), cases.SEED, keep_count
         )
-        assert identity["native_baseline"] == "unpruned production Native"
+        assert identity["baseline_layout"] == "unpruned upstream layout"
         for op in ops:
             op.validate()
 
@@ -646,10 +799,10 @@ def test_gpu_store_contract(case, keep_count, benchmark):
             op.validate()
 
 
-def test_gpu_all_survivor_counts_preserve_native_and_raw_inputs(benchmark):
+def test_gpu_all_survivor_counts_preserve_baseline_and_raw_inputs(benchmark):
     import torch
 
-    identity = native_hash = None
+    identity = baseline_hash = None
     with torch.inference_mode():
         for keep_count in cases.KEEP_COUNTS:
             ops, record = benchmark.decode_operations(
@@ -662,11 +815,11 @@ def test_gpu_all_survivor_counts_preserve_native_and_raw_inputs(benchmark):
             assert record["packed_keep_count"] == keep_count
             assert record["packed_record_bytes"] == keep_count + 72
             assert ops[1].owned[2]["remnant"][0].shape[-1] == keep_count
-            current_native = benchmark.tensor_hash(dict(cache=ops[0].owned[3]))
+            current_baseline = benchmark.tensor_hash(dict(cache=ops[0].owned[3]))
             if identity is not None:
                 assert record["common_inputs_sha256"] == identity
-                assert current_native == native_hash
-            identity, native_hash = record["common_inputs_sha256"], current_native
+                assert current_baseline == baseline_hash
+            identity, baseline_hash = record["common_inputs_sha256"], current_baseline
             for op in ops:
                 op.validate()
 
@@ -696,8 +849,8 @@ def test_gpu_graph_replay_changes_queries_lengths_and_selections(keep_count, ben
             # Validate actual captured outputs against fresh independent
             # references, rather than letting an eager call hide graph errors.
             _, swa_storage = op.owned[3:5]
-            swa = benchmark.decode_native(swa_storage).reshape(8, 64, 512)
-            rows = benchmark.decode_native(op.owned[3])[:4096]
+            swa = benchmark.decode_baseline(swa_storage).reshape(8, 64, 512)
+            rows = benchmark.decode_baseline(op.owned[3])[:4096]
             if op.mode != "baseline":
                 cache = op.owned[2][op.mode]
                 decoded = benchmark.unpack_rows_ref(
@@ -747,7 +900,7 @@ def test_json_and_flat_csv_schema(tmp_path):
 
     result = {
         "protocol": cases.PROTOCOL,
-        "schema_version": 2,
+        "schema_version": cases.RESULT_SCHEMA_VERSION,
         "environment": {"device": "fixture"},
         "source": {"binaries": {"test.so": "hash"}},
         "cases": [
@@ -784,7 +937,7 @@ def test_timing_validation_matches_requested_modes_and_survivor_identity(keep_co
     modes = cases.benchmark_modes(keep_count)
     payload = {
         "protocol": cases.PROTOCOL,
-        "schema_version": 2,
+        "schema_version": cases.RESULT_SCHEMA_VERSION,
         "status": "passed",
         "config": {"keep_count": keep_count},
         "cases": [
@@ -828,17 +981,17 @@ def test_gpu_store_graph_replay_changes_inputs_and_destinations(keep_count, benc
             x,
             weight,
             metadata,
-            native_plan,
-            native_cache,
+            baseline_plan,
+            baseline_cache,
             caches_,
             freqs,
             loc,
-            native_loc,
+            baseline_loc,
         ) = ops[0].owned
         x.mul_(0.37).add_(0.013)
         weight.mul_(1.2)
         loc.copy_(loc.roll(3))
-        native_loc.copy_(loc)
+        baseline_loc.copy_(loc)
         for op, (graph, output) in zip(ops, captured):
             benchmark.configure(op.mode, op.keep_count)
             graph.replay()
@@ -865,12 +1018,12 @@ def test_gpu_store_graph_replay_changes_inputs_and_destinations(keep_count, benc
         if "remnant" in caches_:
             for a, b in zip(caches_["remnant"], caches_["remnant"]):
                 assert torch.equal(a, b)
-        expected_native = benchmark.native_reference(
+        expected_baseline = benchmark.baseline_reference(
             x, weight, torch.zeros(25, device="cuda", dtype=torch.long), freqs
         )
         torch.testing.assert_close(
-            benchmark.decode_native(native_cache)[ids],
-            expected_native,
+            benchmark.decode_baseline(baseline_cache)[ids],
+            expected_baseline,
             atol=benchmark.ATOL,
             rtol=benchmark.RTOL,
         )
@@ -939,6 +1092,15 @@ shared_timing = load_module(
 )
 
 
+def test_cache_benchmark_seed_is_independent_of_result_protocol_version():
+    assert cases.case_seed(cases.DecodeCase(64, 8, 512), cases.SEED) == 3427004522
+    prefill = cases.PrefillReadCase(64, 4096, 8)
+    assert cases.case_seed(prefill, cases.SEED) == 3101805229
+    case = glm.cases("decode")[0]
+    assert glm.case_seed(case) == 1242256696
+    assert glm.case_seed(case, 2) == 1031089781
+
+
 def test_glm_matrix_order_and_baseline_identity():
     matrix = glm.cases()
     assert len(matrix) == len({c.name for c in matrix}) == 128
@@ -949,33 +1111,7 @@ def test_glm_matrix_order_and_baseline_identity():
     for heads in (16, 8):
         subset = [c for c in matrix if c.heads == heads]
         assert [c.phase for c in subset[:24]] == ["decode"] * 24
-    assert glm.MODES == ("native", "direct")
-
-
-def test_glm_graph_probe_metadata():
-    """Validate the lightweight graph fixture's public metadata without CUDA."""
-    import ast
-
-    source = ROOT / "test/registered/attention/unittests/test_glm5_remnant.py"
-    helper = next(
-        node
-        for node in ast.parse(source.read_text()).body
-        if isinstance(node, ast.FunctionDef) and node.name == "_benchmark_bank_graph"
-    )
-    identity = next(
-        node.value
-        for node in helper.body
-        if isinstance(node, ast.Assign)
-        and any(ast.unparse(target) == "f.identity" for target in node.targets)
-    )
-    expression = compile(ast.Expression(identity), str(source), "eval")
-    for inner in (1, 2, 33, 66):
-        metadata = eval(expression, {"inner": inner})
-        assert metadata["inner_iter"] == inner
-        assert metadata["path_geometry"] == {
-            mode: dict(tile_rows=32, inner_iter=inner, partial_groups=66 // inner)
-            for mode in ("native", "direct")
-        }
+    assert glm.MODES == ("baseline", "remnant")
 
 
 def test_glm_grouped_causal_prefill_and_shared_prefix():
@@ -1046,7 +1182,7 @@ def test_glm_shared_round_schedule_and_preconditioning():
         before=before.append,
         sample=lambda call, repeat: (call(), float(repeat))[1],
     )
-    assert order.count(["native", "direct"]) == order.count(["direct", "native"]) == 15
+    assert order.count(["baseline", "remnant"]) == order.count(["remnant", "baseline"]) == 15
     assert before == calls == [m for row in order for m in row]
     assert values == {m: [34.0] * 30 for m in glm.MODES}
     assert shared_timing.round_orders(glm.MODES, 30, 123, balanced=True) == order
@@ -1056,11 +1192,13 @@ def test_glm_shared_round_schedule_and_preconditioning():
 
 def test_glm_cli_rejects_adapter_and_deepseek_options():
     for argv in (
-        ["--modes", "native,adapter"],
+        ["--modes", "baseline,adapter"],
+        ["--modes", "native,direct"],
+        ["--modes", "upstream,direct"],
         ["--keep-count", "256"],
-        ["--native-library", "/tmp/native.so"],
+        ["--baseline-store-library", "/tmp/baseline.so"],
         ["--suite", "store"],
-        ["--profile-mode", "native"],
+        ["--profile-mode", "baseline"],
     ):
         with pytest.raises(SystemExit):
             glm.parser().parse_args(argv)
@@ -1068,7 +1206,7 @@ def test_glm_cli_rejects_adapter_and_deepseek_options():
         ["--model-family", "glm53", "--suite", "glm-attention"]
     )
     assert args.modes is None
-    assert glm.experiment(args.suite, args.phase)[1] == ("native", "direct")
+    assert glm.experiment(args.suite, args.phase)[1] == ("baseline", "remnant")
 
 
 def test_glm_entrypoint_dispatches_before_deepseek_imports():
@@ -1103,11 +1241,11 @@ def _glm_complete_timing_payload():
                     common_inputs_sha256="0" * 64,
                 ),
                 paths={m: cases.summary([1.0] * 30) for m in glm.MODES},
-                round_orders=[["native", "direct"], ["direct", "native"]] * 15,
+                round_orders=[["baseline", "remnant"], ["remnant", "baseline"]] * 15,
                 execution="cuda_graph",
                 cycles_per_sample=100 // banks,
                 calls_per_sample=100,
-                paired_ratios={"direct_over_native": cases.summary([1.0] * 30)},
+                paired_ratios={"remnant_over_baseline": cases.summary([1.0] * 30)},
             )
         )
     return dict(protocol=glm.PROTOCOL, status="passed", cases=records)
@@ -1120,7 +1258,7 @@ def test_glm_full_timing_coverage_rejects_sample_and_cache_corruption():
     glm.validate_timing(payload)
     for field, value in [
         ("calls_per_sample", 99),
-        ("round_orders", [["native", "direct"]] * 30),
+        ("round_orders", [["baseline", "remnant"]] * 30),
     ]:
         changed = copy.deepcopy(payload)
         changed["cases"][0][field] = value
@@ -1131,7 +1269,7 @@ def test_glm_full_timing_coverage_rejects_sample_and_cache_corruption():
     with pytest.raises(RuntimeError, match="cache policy"):
         glm.validate_timing(changed)
     changed = copy.deepcopy(payload)
-    changed["cases"][0]["paths"]["direct"]["samples"] = [1.0] * 29
+    changed["cases"][0]["paths"]["remnant"]["samples"] = [1.0] * 29
     with pytest.raises(RuntimeError, match="rounds"):
         glm.validate_timing(changed)
 
@@ -1175,11 +1313,11 @@ def test_glm_selected_initialization_covers_real_backing_locations():
     assert np.all(locations >= glm.PAGE)
     # Independent expected gather/scatter on shuffled pages and duplicated,
     # invalid, tail and request-offset positions. Unselected storage stays zero.
-    native = np.zeros((locations.max() + 1, 2), dtype=np.int64)
-    dense = np.arange(len(native) * 2, dtype=np.int64).reshape(-1, 2)
-    native[locations] = dense[locations]
-    np.testing.assert_array_equal(native[ids[ids >= 0]], dense[ids[ids >= 0]])
-    assert not native[0].any()
+    baseline = np.zeros((locations.max() + 1, 2), dtype=np.int64)
+    dense = np.arange(len(baseline) * 2, dtype=np.int64).reshape(-1, 2)
+    baseline[locations] = dense[locations]
+    np.testing.assert_array_equal(baseline[ids[ids >= 0]], dense[ids[ids >= 0]])
+    assert not baseline[0].any()
     np.testing.assert_array_equal(
         glm.selected_physical_rows(np.array([-1, 257, 256, 257, -1, 1024])),
         [256, 257, 1024],
@@ -1191,13 +1329,39 @@ def _glm_source_with_artifacts(tmp_path):
 
     binary = tmp_path / "runtime.so"
     cubin = tmp_path / "partial.cubin"
+    source = tmp_path / "device_kernel.cu"
     binary.write_bytes(b"runtime artifact")
     cubin.write_bytes(b"TileLang artifact")
+    source.write_bytes(b"TileLang generated source")
 
     def digest(path):
         return hashlib.sha256(path.read_bytes()).hexdigest()
 
-    versions = dict(torch="torch", cuda="cuda", triton="triton", tilelang="tilelang")
+    geometries = [
+        (heads, inner, 32)
+        for heads in (8, 16, 32, 64)
+        for inner in (1, 2, 33, 66)
+    ] + [(8, 17, 64), (16, 17, 64), (16, 9, 128)]
+    widths = (64, 128, 192, 256, 320, 384, 448)
+    variants = []
+    combines = []
+    for heads, inner, block_i in geometries:
+        geometry = dict(
+            heads=heads, inner=inner, block_i=block_i, source_sha256=digest(source)
+        )
+        combines.append(geometry)
+        for width in (*widths, None) if block_i == 32 else (256,):
+            variant = dict(
+                geometry,
+                packed=width is not None,
+                cubin_path=str(cubin),
+                cubin_sha256=digest(cubin),
+            )
+            if width is not None:
+                variant["keep_count"] = width
+            variants.append(variant)
+
+    versions = dict(torch="torch", cuda="cuda", tilelang="tilelang")
     return dict(
         sources=glm.benchmark_source_hashes(ROOT / "python/sglang"),
         compiled_build=dict(
@@ -1206,15 +1370,37 @@ def _glm_source_with_artifacts(tmp_path):
             source_identities={"sglang": {"commit": "source-commit"}},
             binaries={str(binary): digest(binary)},
             glm_compile=dict(
+                schema_version=2,
                 attention_scale=glm.SCALE,
-                tilelang_producers={str(c): digest(cubin) for c in range(64, 449, 64)},
-                tilelang=[dict(cubin_path=str(cubin), cubin_sha256=digest(cubin))],
-                cache_files={str(cubin): digest(cubin)},
+                tilelang_producers={str(c): digest(source) for c in widths},
+                tilelang=variants,
+                tilelang_combines=combines,
+                cache_files={str(path): digest(path) for path in (cubin, source)},
             ),
             **versions,
         ),
         **versions,
     )
+
+
+@pytest.mark.parametrize("fault", ["missing", "duplicate", "wrong width"])
+def test_glm_resume_requires_each_keep_count_specialization(fault, tmp_path):
+    source = _glm_source_with_artifacts(tmp_path)
+    variants = source["compiled_build"]["glm_compile"]["tilelang"]
+    index = next(
+        i
+        for i, v in enumerate(variants)
+        if (v["heads"], v["inner"], v["block_i"], v.get("keep_count"))
+        == (16, 33, 32, 448)
+    )
+    if fault == "missing":
+        variants.pop(index)
+    elif fault == "duplicate":
+        variants.append(variants[index].copy())
+    else:
+        variants[index]["keep_count"] = 512
+    with pytest.raises(RuntimeError, match="partial variants"):
+        glm.verify_resume_artifacts(source)
 
 
 def test_glm_resume_requires_identical_valid_ordered_prefix(tmp_path):
@@ -1228,6 +1414,9 @@ def test_glm_resume_requires_identical_valid_ordered_prefix(tmp_path):
     previous["cases"] = previous["cases"][:3] + [dict(valid=False)]
     accepted = glm.resume_prefix(previous, source)
     assert len(accepted) == 3
+    retired = {**previous, "protocol": "remnant-glm-attention-v1"}
+    with pytest.raises(RuntimeError, match="protocol"):
+        glm.resume_prefix(retired, source)
     assert previous["cases"][-1] == dict(valid=False)  # input retained as evidence
     for key, value in [("source", {}), ("seed", 0), ("rounds", 29)]:
         changed = copy.deepcopy(previous)
@@ -1243,7 +1432,7 @@ def test_glm_resume_requires_identical_valid_ordered_prefix(tmp_path):
     with pytest.raises(RuntimeError, match="128-case"):
         glm.resume_prefix(changed, source)
     changed = copy.deepcopy(previous)
-    changed["cases"][0]["paths"]["native"]["samples"] = [1.0] * 29
+    changed["cases"][0]["paths"]["baseline"]["samples"] = [1.0] * 29
     with pytest.raises(RuntimeError, match="rounds"):
         glm.resume_prefix(changed, source)
 
@@ -1341,7 +1530,7 @@ def test_glm_resume_verifies_current_artifact_bytes(artifact, change, tmp_path):
         glm.resume_prefix(previous, source)
 
 
-@pytest.mark.parametrize("mode", ["native", "direct", "direct_over_native"])
+@pytest.mark.parametrize("mode", ["baseline", "remnant", "remnant_over_baseline"])
 @pytest.mark.parametrize("statistic", ["mean", "median", "p95", "stdev"])
 def test_glm_validation_and_resume_reject_inconsistent_statistics(
     mode, statistic, tmp_path
@@ -1350,7 +1539,7 @@ def test_glm_validation_and_resume_reject_inconsistent_statistics(
     previous = _glm_complete_timing_payload()
     previous.update(source=source, seed=glm.SEED, rounds=glm.ROUNDS)
     record = previous["cases"][0]
-    stats = record["paired_ratios"] if mode == "direct_over_native" else record["paths"]
+    stats = record["paired_ratios"] if mode == "remnant_over_baseline" else record["paths"]
     stats[mode][statistic] = 1234.0
     with pytest.raises(RuntimeError, match="derived"):
         glm.validate_timing(previous)
@@ -1360,8 +1549,8 @@ def test_glm_validation_and_resume_reject_inconsistent_statistics(
 
 def test_glm_twofold_gate_uses_raw_ratios():
     records = _glm_complete_timing_payload()["cases"][:2]
-    records[0]["paired_ratios"]["direct_over_native"]["mean"] = 3.0
-    records[1]["paired_ratios"]["direct_over_native"].update(
+    records[0]["paired_ratios"]["remnant_over_baseline"]["mean"] = 3.0
+    records[1]["paired_ratios"]["remnant_over_baseline"].update(
         samples=[2.1] * glm.ROUNDS, mean=1.0
     )
     assert glm.weighted_overhead(records)["unacceptable_2x_cases"] == [
@@ -1409,7 +1598,7 @@ def test_glm_decode_scope_and_weighting():
         glm.validate_timing({**payload, "protocol": glm.PROTOCOL})
     for c in payload["cases"]:
         ratio = 1.01 if c["case"]["queries"] == 1 else 1.2
-        c["paired_ratios"]["direct_over_native"].update(
+        c["paired_ratios"]["remnant_over_baseline"].update(
             samples=[ratio] * 30, mean=ratio
         )
     score = glm.weighted_overhead(payload["cases"])
@@ -1452,8 +1641,8 @@ def test_glm_full_prefill_scope_and_resume(tmp_path):
         case["fixture"].update(
             inner_iter=66,
             path_geometry={
-                "native": dict(tile_rows=32, inner_iter=66, partial_groups=1),
-                "direct": dict(tile_rows=64, inner_iter=17, partial_groups=2),
+                "baseline": dict(tile_rows=32, inner_iter=66, partial_groups=1),
+                "remnant": dict(tile_rows=64, inner_iter=17, partial_groups=2),
             },
         )
     glm.validate_timing(payload)
@@ -1667,13 +1856,13 @@ def test_glm_cpu_preparation_requires_explicit_cache_paths(monkeypatch):
     with pytest.raises(RuntimeError, match="requires explicit paths"):
         artifacts.precompile_sm90()
 
-def test_v41_native_reference_preserves_tail_and_rounds_fp8_ties():
+def test_v41_baseline_reference_preserves_tail_and_rounds_fp8_ties():
     import torch
 
     reference = load_module(
-        "_v41_native_quantization",
+        "_v41_baseline_quantization",
         ROOT / "python/sglang/benchmark/remnant/quantization.py",
-    ).v41_native_fp8_reference
+    ).v41_baseline_fp8_reference
     values = torch.zeros((2, 512), dtype=torch.bfloat16)
     values[0, :3] = torch.tensor([1.0, 1.0625, 1.1875])
     values[:, 448:] = torch.arange(64).bfloat16() / 7
@@ -1683,8 +1872,27 @@ def test_v41_native_reference_preserves_tail_and_rounds_fp8_ties():
     assert torch.equal(decoded[1, :448], values[1, :448])
     assert torch.equal(decoded[:, 448:], values[:, 448:])
     for invalid in (values.float(), values[:, :448], values.reshape(1, 2, 512)):
-        with pytest.raises(ValueError, match="Native reference requires"):
+        with pytest.raises(ValueError, match="baseline reference requires"):
             reference(invalid)
+
+
+@pytest.mark.parametrize("count", [64, 128, 192, 256, 320, 384, 448])
+def test_v41_tied_magnitudes_prefer_lower_ids(count):
+    import torch
+
+    keep = load_module(
+        "_v41_keep_quantization",
+        ROOT / "python/sglang/benchmark/remnant/quantization.py",
+    ).v41_keep_indices
+    latent = torch.ones(2, 512, dtype=torch.bfloat16)
+    latent[:, 1::2] = -1
+    # Place two larger magnitudes beyond the tied cutoff. The equal-magnitude
+    # block crosses the bitmap word boundary at count-64, count, and count+64.
+    latent[1, count] = -2
+    latent[1, count + 63] = 3
+    ids = keep(latent, count)
+    assert ids[0].tolist() == list(range(count))
+    assert ids[1].tolist() == [count + 63, count, *range(count - 2)]
 
 
 def test_v41_shared_cache_ratios():
@@ -1692,7 +1900,7 @@ def test_v41_shared_cache_ratios():
     assert result["remnant_over_baseline"]["samples"] == [0.5, 0.5]
 
 
-def test_v41_native_call_does_not_reuse_warmup_metadata():
+def test_v41_baseline_call_does_not_reuse_warmup_metadata():
     """Exercise the actual callback without CUDA; fresh schedules must reach the API."""
     import ast
     from types import SimpleNamespace
@@ -1743,7 +1951,7 @@ def test_v41_native_call_does_not_reuse_warmup_metadata():
 
 
 @pytest.mark.parametrize("global_page_size", [128, 256])
-def test_gpu_v41_upstream_native_comparison(global_page_size, benchmark):
+def test_gpu_v41_upstream_baseline_comparison(global_page_size, benchmark):
     """Both production page sizes; original control, graphs and a nondefault stream."""
     import torch
 
@@ -1758,7 +1966,7 @@ def test_gpu_v41_upstream_native_comparison(global_page_size, benchmark):
         operations, identity = benchmark.fp4_decode_operations(case, cases.SEED)
         assert tuple(op.key for op in operations) == cases.FP4_DECODE_MODES
         assert (
-            identity["native_control"]["source_commit"] == cases.UPSTREAM_FLASHMLA_SHA
+            identity["baseline_control"]["source_commit"] == cases.UPSTREAM_FLASHMLA_SHA
         )
         for operation in operations:
             operation.validate()
@@ -1779,7 +1987,7 @@ def test_v41_fp4_matrix_and_timing_gate():
 
     args = cases.parser().parse_args(["--suite", "v41-fp4-decode"])
     assert cases.FP4_DECODE_MODES == ("baseline", "remnant")
-    for modes in ("native,kernel", "dense_fp4", "native,triton,kernel"):
+    for modes in ("baseline,kernel", "dense_fp4", "baseline,triton,kernel"):
         args.modes = modes
         with pytest.raises(ValueError, match="V4.1 compares"):
             cases.selected_cases(args)
@@ -1804,7 +2012,8 @@ def test_v41_fp4_matrix_and_timing_gate():
     }
     payload = {
         "status": "passed",
-        "protocol": "remnant-v41-shared-cache-v1",
+        "protocol": cases.FP4_DECODE_PROTOCOL,
+        "schema_version": cases.RESULT_SCHEMA_VERSION,
         "config": vars(args),
         "cases": [],
     }
@@ -1817,8 +2026,8 @@ def test_v41_fp4_matrix_and_timing_gate():
                 "execution": "cuda_graph",
                 "repeats": 100,
                 "baseline": "upstream H100 auto FP8/BF16",
-                "native_scheduler": "first use per ratio; regenerated inside graph",
-                "native_control": {
+                "baseline_scheduler": "first use per ratio; regenerated inside graph",
+                "baseline_control": {
                     "source_commit": cases.UPSTREAM_FLASHMLA_SHA,
                     "source_sha256": "b" * 64,
                     "binary_sha256": "c" * 64,
@@ -1837,7 +2046,7 @@ def test_v41_fp4_matrix_and_timing_gate():
                         "packed_keep_count": 512,
                     },
                     "remnant": {
-                        "implementation": "Packed FP4 Direct",
+                        "implementation": "Remnant FP4",
                         "record_bytes": 224,
                         "packed_keep_count": 256,
                     },
@@ -1872,13 +2081,13 @@ def test_v41_fp4_matrix_and_timing_gate():
         elif fault == "missing-diagnostic":
             broken["cases"][0]["paths"].pop("dense_fp4")
         elif fault == "custom-baseline":
-            broken["cases"][0]["baseline"] = "unpruned dense Native FP4"
+            broken["cases"][0]["baseline"] = "unpruned dense baseline FP4"
         elif fault == "fork-control":
-            broken["cases"][0]["native_control"]["source_commit"] = "3eb8594"
+            broken["cases"][0]["baseline_control"]["source_commit"] = "3eb8594"
         elif fault == "missing-control":
-            broken["cases"][0].pop("native_control")
+            broken["cases"][0].pop("baseline_control")
         elif fault == "warmed-scheduler":
-            broken["cases"][0]["native_scheduler"] = "cached before capture"
+            broken["cases"][0]["baseline_scheduler"] = "cached before capture"
         elif fault == "wrong-geometry":
             broken["cases"][0]["case"]["swa_page_size"] = 64 + 128
         elif fault == "nonproduction-swa":
@@ -1924,8 +2133,8 @@ upstream = load_module(
 
 def test_glm_upstream_decode_matrix_and_labels():
     protocol, modes, matrix = glm.experiment(glm.UPSTREAM_SUITE, "decode")
-    assert protocol == "remnant-glm-upstream-decode-v1"
-    assert modes == ("upstream", "direct")
+    assert protocol == "remnant-glm-upstream-decode-v2"
+    assert modes == ("baseline", "remnant")
     assert len(matrix) == len({c.name for c in matrix}) == 24
     assert {c.heads for c in matrix} == {16}
     assert {c.queries for c in matrix} == {1, 8, 16, 24, 32, 64}
@@ -1936,7 +2145,7 @@ def test_glm_upstream_decode_matrix_and_labels():
         with pytest.raises(ValueError, match="phase decode"):
             glm.experiment(glm.UPSTREAM_SUITE, phase)
     fixture = glm.Fixture.__new__(glm.Fixture)
-    assert fixture.modes == ("native", "direct")
+    assert fixture.modes == ("baseline", "remnant")
     fixture.upstream = True
     assert fixture.modes == modes
 
@@ -2002,6 +2211,7 @@ def test_glm_upstream_compile_artifacts_are_bound(tmp_path):
     cubin.write_bytes(b"independent CPU fixture")
     digest = hashlib.sha256(cubin.read_bytes()).hexdigest()
     compiled = dict(
+        schema_version=upstream.COMPILE_SCHEMA_VERSION,
         source=upstream.identity(),
         cache_files={str(cubin): digest},
         tilelang=[
@@ -2009,6 +2219,7 @@ def test_glm_upstream_compile_artifacts_are_bound(tmp_path):
                 heads=16,
                 inner=i,
                 packed=False,
+                block_i=32,
                 cubin_path=str(cubin),
                 cubin_sha256=digest,
             )
@@ -2053,15 +2264,10 @@ def _glm_upstream_payload():
             changing_input_replay="passed",
             path_geometry={
                 mode: dict(tile_rows=32, inner_iter=inner, partial_groups=66 // inner)
-                for mode in ("upstream", "direct")
+                for mode in glm.MODES
             },
         )
-        case["paths"]["upstream"] = case["paths"].pop("native")
-        case["paired_ratios"]["direct_over_upstream"] = case["paired_ratios"].pop(
-            "direct_over_native"
-        )
-        case["round_orders"] = [["upstream", "direct"], ["direct", "upstream"]] * 15
-    payload["summary"] = glm.weighted_overhead(payload["cases"], baseline="upstream")
+    payload["summary"] = glm.weighted_overhead(payload["cases"])
     return payload
 
 
@@ -2072,7 +2278,7 @@ def test_glm_upstream_result_identity_and_csv(tmp_path):
     glm.validate_timing(payload)
     glm.write_results(payload, tmp_path / "timing")
     csv = (tmp_path / "timing.csv").read_text()
-    assert "direct_over_upstream" in csv and "direct_over_native" not in csv
+    assert "remnant_over_baseline" in csv and "direct_over_upstream" not in csv
     for change in ("scope", "source", "label", "rounds", "ratio"):
         bad = copy.deepcopy(payload)
         if change == "scope":
@@ -2080,14 +2286,167 @@ def test_glm_upstream_result_identity_and_csv(tmp_path):
         elif change == "source":
             bad["source"]["upstream"]["commit"] = "wrong"
         elif change == "label":
-            bad["cases"][0]["paths"]["native"] = bad["cases"][0]["paths"].pop(
-                "upstream"
+            bad["cases"][0]["paths"]["upstream"] = bad["cases"][0]["paths"].pop(
+                "baseline"
             )
         elif change == "rounds":
-            bad["cases"][0]["round_orders"][0] = ["direct", "upstream"]
+            bad["cases"][0]["round_orders"][0] = ["remnant", "baseline"]
         else:
-            bad["cases"][0]["paired_ratios"]["direct_over_upstream"]["samples"][0] = 2
+            bad["cases"][0]["paired_ratios"]["remnant_over_baseline"]["samples"][0] = 2
         with pytest.raises(RuntimeError):
             glm.validate_timing(bad)
     with pytest.raises(RuntimeError, match="identity"):
         glm.resume_prefix(payload, payload["source"], "decode")
+
+
+@pytest.mark.parametrize("count", [64, 128, 192, 256, 320, 384, 448])
+def test_v4_and_glm_cutoff_ties_count_and_bitmap(count):
+    import torch
+
+    import importlib
+
+    load_module("_portable_remnant", ROOT / "python/sglang/srt/remnant/__init__.py")
+    bitmap = importlib.import_module("_portable_remnant.bitmap")
+    reference = importlib.import_module("_portable_remnant.reference")
+    cut = 512 - count
+    equal = torch.ones(512, dtype=torch.bfloat16)
+    mixed = torch.where(torch.arange(512) % 2 == 0, 1, -1).bfloat16()
+    mixed[0] = 2
+    rows = torch.stack((equal, mixed))
+    mask = reference.topmag_keep_mask(rows, count / 512)
+    assert mask[0].nonzero().flatten().tolist() == list(range(cut, 512))
+    assert mask[1].nonzero().flatten().tolist() == [0, *range(cut + 1, 512)]
+    words = [0] * (cut // 64) + [0xFFFFFFFFFFFFFFFF] * (count // 64)
+    crossing = words.copy()
+    crossing[0] = 0x8000000000000000
+    crossing[cut // 64] = 0x7FFFFFFFFFFFFFFF
+    assert bitmap.mask_to_bitmap(mask).view(torch.uint64).tolist() == [words, crossing]
+
+
+@pytest.mark.parametrize("queries", [1, 17], ids=["decode", "prefill"])
+@pytest.mark.parametrize(
+    "family,cache_format,layer_id,ratio,local_heads,rank,expected_heads,remnant",
+    [
+        ("dsv4", "remnant", 0, 4, 8, 3, 8, True),
+        ("dsv4", "remnant", 1, 0, 8, 3, 64, False),
+        ("dsv41", "remnant", 1, 2, 16, 1, 16, True),
+        ("dsv41", "remnant", 3, 2, 8, 5, 8, True),
+        ("dsv41", "baseline", 3, 2, 8, 5, 64, False),
+        ("dsv4", "remnant", 0, 4, 64, 0, 64, True),
+    ],
+)
+def test_deepseek_head_width_reaches_attention(
+    queries, family, cache_format, layer_id, ratio, local_heads, rank, expected_heads,
+    remnant, monkeypatch,
+):
+    import ast
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import torch
+
+    cache = load_module(
+        "_deepseek_width_cache", ROOT / "python/sglang/srt/remnant/config.py"
+    )
+    config = (
+        SimpleNamespace(model_type="deepseek_v4", compress_ratios=[4, 0])
+        if family == "dsv4"
+        else SimpleNamespace(
+            model_type="deepseek_v41", compress_ratios=[1, 2, 1, 2],
+            kv_source_layer_ids=[0, 1],
+        )
+    )
+    profile = cache.resolve_cache_profile(
+        SimpleNamespace(kv_cache_format=cache_format), config
+    )
+    model = SimpleNamespace(remnant_profile=profile)
+    platform = SimpleNamespace(is_sm90=True, is_sm100=False, is_sm120=False)
+    core = Mock()
+    core.c4_sparse_raw_indices = torch.zeros((queries, 64), dtype=torch.int32)
+    core.swa_page_indices = core.c4_sparse_raw_indices
+    core.swa_topk_lengths = torch.full((queries,), 64, dtype=torch.int32)
+    core.sparse_page_indices.return_value = core.swa_page_indices
+    core.sparse_topk_lengths.return_value = core.swa_topk_lengths
+    pool = Mock()
+    pool.get_swa_key_buffer_radix.return_value = torch.zeros((1, 584), dtype=torch.uint8)
+    pool.get_swa_key_page_size.return_value = 1
+    pool.get_swa_key_bytes_per_token.return_value = 584
+    pool.get_extra_key_buffer.return_value = pool.get_swa_key_buffer_radix.return_value
+    pool.get_extra_key_page_size.return_value = 1
+    pool.get_extra_key_bytes_per_token.return_value = 584
+    pool.get_packed_buffers.return_value = (None, None, None)
+    pool.get_packed_freqs.return_value = torch.zeros(1, dtype=torch.complex64)
+    pool.request_window = None
+    backend = SimpleNamespace(
+        token_to_kv_pool=pool,
+        forward_metadata=SimpleNamespace(core_attn_metadata=core, late_layer_tail=None),
+        mtp_enabled=False,
+        trtllm_attn=False,
+        is_dsv41=family == "dsv41",
+        _use_sparse_prefill=lambda *a, **k: queries > 1,
+        _q8kv8_sparse_prefill=False,
+        _forward_prefill_sparse=Mock(),
+        head_dim_v=512,
+        softmax_scale=512**-0.5,
+    )
+    env = {
+        "get_platform": lambda: platform,
+        "get_model": lambda: model,
+        "deepseek_profile_for_layer": cache.deepseek_profile_for_layer,
+        "_is_xpu": False,
+        "_maybe_precompute_flashmla_sched_meta": Mock(),
+        "DSV4AttnMetadata": type(core),
+        "DeepSeekV4TokenToKVPool": type(pool),
+        "torch": torch,
+        "_sg_lr": SimpleNamespace(
+            packed_enabled=lambda: family == "dsv4" and remnant,
+            deepseek_profile_for_layer=cache.deepseek_profile_for_layer,
+        ),
+    }
+    for path, cls, functions in [
+        ("models/deepseek_v4.py", "MqaAttentionBase", ("_kernel_num_heads", "_local_attn_sink")),
+        ("layers/attention/deepseek_v4_backend.py", "DeepseekV4AttnBackend", ("_forward_attention",)),
+    ]:
+        tree = ast.parse((ROOT / "python/sglang/srt" / path).read_text())
+        cls_node = next(node for node in tree.body if getattr(node, "name", None) == cls)
+        for node in cls_node.body:
+            if isinstance(node, ast.FunctionDef) and node.name in functions:
+                exec("from __future__ import annotations\n" + ast.unparse(node), env)
+    layer = SimpleNamespace(
+        layer_id=layer_id,
+        n_heads=64,
+        n_local_heads=local_heads,
+        attn_tp_size=64 // local_heads,
+        attn_tp_rank=rank,
+        attn_sink=torch.arange(64, dtype=torch.float32),
+        _attn_sink_local=None,
+    )
+    heads = env["_kernel_num_heads"](layer, queries)
+    assert heads == expected_heads
+    sink = env["_local_attn_sink"](layer, heads)
+    expected = list(range(rank * local_heads, (rank + 1) * local_heads))
+    assert sink.tolist() == expected + [0] * (heads - local_heads)
+    q = torch.zeros((queries, heads, 512), dtype=torch.bfloat16)
+    run_remnant = Mock(return_value=(q[:, None], None))
+    run_baseline = Mock(return_value=(q[:, None], None))
+    monkeypatch.setitem(
+        sys.modules, "sgl_kernel.flash_mla",
+        SimpleNamespace(remnant_attention=run_remnant, flash_mla_with_kvcache=run_baseline),
+    )
+    monkeypatch.setitem(
+        sys.modules, "sglang.srt.remnant",
+        SimpleNamespace(capture=SimpleNamespace(enabled=lambda: False)),
+    )
+    env["_forward_attention"](
+        backend, q, q, q, layer, SimpleNamespace(), ratio,
+        save_kv_cache=False, attn_sink=sink,
+    )
+    if remnant:
+        run_remnant.assert_called_once()
+        assert run_remnant.call_args.args[0].shape == (queries, 1, heads, 512)
+        assert run_remnant.call_args.args[11] is sink
+    else:
+        run_remnant.assert_not_called()
+        call = (backend._forward_prefill_sparse if queries > 1 else run_baseline).call_args
+        assert call.kwargs["q"].shape == (queries, 1, heads, 512)
+        assert call.kwargs["attn_sink"] is sink

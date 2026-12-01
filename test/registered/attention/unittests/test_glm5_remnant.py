@@ -4,8 +4,8 @@ Author: Winston Cai.
 
 Run via scripts/modal/kernels.py --model-family glm53. No weights.
 Focused partial-graph tests consume REMNANT_GLM_COMPILE_MANIFEST from
-python -m sglang.benchmark.remnant.glm_artifacts; no parent metadata is needed. The Native
-reference reads independently expanded codes with stock FP8 TileLang arithmetic.
+python -m sglang.benchmark.remnant.glm_artifacts. The reconstructed reference
+reads independently expanded codes with stock FP8 TileLang arithmetic.
 """
 
 import functools
@@ -13,13 +13,19 @@ import gc
 import hashlib
 import json
 import os
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 import torch
 
-from sglang.benchmark.remnant.glm_artifacts import ATTENTION_SCALE, packed_loader_probe
+from sglang.benchmark.remnant.glm_artifacts import (
+    ATTENTION_SCALE,
+    packed_loader_probe,
+    partial_variant_key,
+    validate_compile_manifest,
+)
 from sglang.kernels.ops.attention.dsa.tilelang_kernel import tilelang_sparse_fwd
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.remnant.glm import (
@@ -144,7 +150,7 @@ def test_variable_count_attention(keep_count):
         )
 
 
-def test_native_fp8_conversion():
+def test_store_fp8_conversion():
     with get_context().override_server_args(device="cuda"):
         raw, norm, cache = fixture()
         norm.weight.data.fill_(1024)
@@ -215,7 +221,7 @@ def test_partial_outputs():
             norm(raw.masked_fill(~mask, 0)).to(torch.float8_e4m3fn).view(torch.uint8)
         )
         dense.masked_fill_(~mask, 0)
-        native = dense.view(torch.float8_e4m3fn).unsqueeze(0).unsqueeze(2)
+        reconstructed = dense.view(torch.float8_e4m3fn).unsqueeze(0).unsqueeze(2)
         packed = cache.values.view(torch.float8_e4m3fn).unsqueeze(0).unsqueeze(2)
         for heads in (8, 64):
             for batch, inner in ((1, 1), (8, 2), (128, 33)):
@@ -234,7 +240,7 @@ def test_partial_outputs():
                     heads, 512, 0, 2112, **params
                 )
                 remnant = remnant_partial(heads, 2112, keep_count=256, **params)
-                outputs = [baseline(q, native, indices), remnant(q, packed, cache.bitmaps, indices)]
+                outputs = [baseline(q, reconstructed, indices), remnant(q, packed, cache.bitmaps, indices)]
                 for actual, reference in zip(outputs[1], outputs[0]):
                     torch.testing.assert_close(actual, reference, atol=0.02, rtol=0.02)
                 inactive = outputs[0][1] == -(2**30)
@@ -297,7 +303,7 @@ def test_changing_input_graph():
             torch.testing.assert_close(actual, reference, atol=0, rtol=0)
 
 
-def make_pool(size, implementation="native", layers=11, mamba=None, keep_counts=None):
+def make_pool(size, implementation="baseline", layers=11, mamba=None, keep_counts=None):
     from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool, HybridLinearKVPool
     from sglang.srt.remnant.glm_pool import GLMPackedTokenToKVPool
 
@@ -321,7 +327,7 @@ def make_pool(size, implementation="native", layers=11, mamba=None, keep_counts=
         max_running_requests=33,  # req_to_token.shape[0], including its dummy row
         full_kv_pool_class=(
             DSATokenToKVPool
-            if implementation == "native"
+            if implementation == "baseline"
             else functools.partial(
                 GLMPackedTokenToKVPool, keep_counts=keep_counts if keep_counts is not None else (256,) * layers
             )
@@ -333,7 +339,7 @@ def test_pool_lifecycle():
     with get_context().override_server_args(
         device="cuda", _kv_cache_model_family="glm53"
     ):
-        pool = make_pool(768, "direct", layers=1)
+        pool = make_pool(768, "remnant", layers=1)
         raw, norm, _ = fixture()
         pool.normalize_and_store_glm(
             3, raw, norm, torch.arange(len(raw), device="cuda")
@@ -386,7 +392,7 @@ def test_mixed_pool_allocation_and_relocation():
     with get_context().override_server_args(
         device="cuda", _kv_cache_model_family="glm53"
     ):
-        pool = make_pool(768, "direct", layers=2, keep_counts=(64, 448))
+        pool = make_pool(768, "remnant", layers=2, keep_counts=(64, 448))
         raw, norm, _ = fixture(rows=256)
         src = torch.arange(256, 512, device="cuda")
         dst = torch.arange(512, 768, device="cuda")
@@ -405,7 +411,7 @@ def test_mixed_pool_allocation_and_relocation():
 def test_production_backend_constructor():
     # Keep the established qualification node while covering both serving phases.
     for phase in ("prefill", "decode"):
-        _check_production_producer_and_attention_dispatch("direct", phase)
+        _check_production_producer_and_attention_dispatch("remnant", phase)
 
 
 def _check_production_producer_and_attention_dispatch(implementation, phase):
@@ -524,7 +530,7 @@ def _check_production_producer_and_attention_dispatch(implementation, phase):
         forward = (
             backend.forward_extend if phase == "prefill" else backend.forward_decode
         )
-        # A duplicate Native store would call the Packed pool's raising setter.
+        # A duplicate baseline store would call the Packed pool's raising setter.
         with forward_context(context):
             out = forward(
                 q,
@@ -589,13 +595,13 @@ def test_allocator_accounting():
             for layer in range(45)
         )
         resolved = CacheProfile("glm53", owners, (256,) * len(owners))
-        for mode, cell in (("native", 5995), ("direct", 3883)):
+        for mode, cell in (("baseline", 5995), ("remnant", 3883)):
             with get_context().override_server_args(
                 device="cuda",
                 tp_size=8,
                 dsa_prefill_backend="tilelang",
                 dsa_decode_backend="tilelang",
-                kv_cache_format="baseline" if mode == "native" else "remnant",
+                kv_cache_format=mode,
                 _kv_cache_model_family="glm53",
                 _remnant_cache_profile=resolved,
             ):
@@ -661,16 +667,16 @@ def test_real_gpu_allocations(tmp_path):
         dsa_prefill_backend="tilelang",
         dsa_decode_backend="tilelang",
     ):
-        for mode in ("native", "direct"):
+        for mode in ("baseline", "remnant"):
             with get_context().override_server_args(
                 device="cuda",
                 tp_size=8,
                 dsa_prefill_backend="tilelang",
                 dsa_decode_backend="tilelang",
                 _kv_cache_model_family="glm53",
-                kv_cache_format="baseline" if mode == "native" else "remnant",
+                kv_cache_format=mode,
             ):
-                row_bytes = 512 if mode == "native" else 320
+                row_bytes = 512 if mode == "baseline" else 320
                 for size in (0, 1, 255, 256, 257, 131072):
                     torch.cuda.synchronize()
                     mamba = None
@@ -794,6 +800,7 @@ def _benchmark_bank_graph(
 
     raw, norm, cache = fixture()
     f = Fixture.__new__(Fixture)
+    f.upstream = False
     f.case = Case(phase, heads, queries, 3, "independent", "rotating")
     f.packed_prefill_tile = 32
     f.deadline = time.monotonic() + 1200
@@ -802,7 +809,7 @@ def _benchmark_bank_graph(
         int(torch.cuda.get_device_properties(0).total_memory * 0.7),
     )
     f.q = torch.randn(queries, heads, 512, dtype=torch.bfloat16, device="cuda")
-    f.native, f.packed, f.ids, f.graphs, f.outputs = [], [], [], {}, {}
+    f.baseline, f.packed, f.ids, f.graphs, f.outputs = [], [], [], {}, {}
     inner = _pick_inner_iter(
         queries, 66, torch.cuda.get_device_properties(0).multi_processor_count, 1
     )
@@ -810,11 +817,12 @@ def _benchmark_bank_graph(
         "inner_iter": inner,
         "path_geometry": {
             mode: {
+                "heads": heads,
                 "tile_rows": 32,
                 "inner_iter": inner,
                 "partial_groups": 66 // inner,
             }
-            for mode in ("native", "direct")
+            for mode in ("baseline", "remnant")
         },
     }
     for bank in range(banks):
@@ -826,9 +834,9 @@ def _benchmark_bank_graph(
         normalize_and_store(
             changed, norm, torch.arange(len(raw), device="cuda"), values, bitmaps
         )
-        native = torch.zeros(len(values), 512, dtype=torch.uint8, device="cuda")
-        native[: len(raw)] = norm(changed).to(torch.float8_e4m3fn).view(torch.uint8)
-        f.native.append(native)
+        baseline = torch.zeros(len(values), 512, dtype=torch.uint8, device="cuda")
+        baseline[: len(raw)] = norm(changed).to(torch.float8_e4m3fn).view(torch.uint8)
+        f.baseline.append(baseline)
         f.packed.append(PackedCache(values, bitmaps))
         f.ids.append(selection(queries, bank % 4))
     if reference_device is None:
@@ -837,7 +845,7 @@ def _benchmark_bank_graph(
         from sglang.benchmark.remnant.glm_attention import attention_reference
 
         sample = min(8, queries)
-        args = (f.q[:sample], f.native[0], f.ids[0][:sample, 0])
+        args = (f.q[:sample], f.baseline[0], f.ids[0][:sample, 0])
         torch.testing.assert_close(
             attention_reference(*args),
             attention_reference(*args, device="cpu"),
@@ -855,26 +863,90 @@ def _benchmark_bank_graph(
         ids[1] = -1
     f.validate_replay(reference_device=reference_device)
     f.validate(reference_device=reference_device)
-    assert f.identity["native_graph_bytes"] > 0
-    assert f.identity["direct_graph_bytes"] > 0
+    assert f.identity["baseline_graph_bytes"] > 0
+    assert f.identity["remnant_graph_bytes"] > 0
     return f.identity
+
+
+@contextmanager
+def _observe_attention_geometry(baseline, remnant):
+    """Record actual partial and combine factory arguments for each path."""
+    partial_calls = {mode: set() for mode in ("baseline", "remnant")}
+    combine_calls = {mode: set() for mode in partial_calls}
+
+    def partial_wrapper(factory, calls, topk_arg):
+        def call(*args, **kwargs):
+            calls.add((args[0], args[topk_arg], kwargs["block_I"], kwargs["inner_iter"]))
+            return factory(*args, **kwargs)
+
+        return call
+
+    def combine_wrapper(factory, calls):
+        def call(heads, dim, columns, **kwargs):
+            calls.add((heads, dim, columns, kwargs["block_I"]))
+            return factory(heads, dim, columns, **kwargs)
+
+        return call
+
+    geometry = {}
+    with (
+        patch.object(
+            baseline,
+            "sparse_mla_fwd_decode_partial_fp8",
+            partial_wrapper(
+                baseline.sparse_mla_fwd_decode_partial_fp8, partial_calls["baseline"], 3
+            ),
+        ),
+        patch.object(
+            remnant,
+            "remnant_partial",
+            partial_wrapper(remnant.remnant_partial, partial_calls["remnant"], 1),
+        ),
+        patch.object(
+            baseline,
+            "sparse_mla_fwd_decode_combine",
+            combine_wrapper(
+                baseline.sparse_mla_fwd_decode_combine, combine_calls["baseline"]
+            ),
+        ),
+        patch.object(
+            remnant,
+            "sparse_mla_fwd_decode_combine",
+            combine_wrapper(
+                remnant.sparse_mla_fwd_decode_combine, combine_calls["remnant"]
+            ),
+        ),
+    ):
+        yield geometry
+    for mode, calls in partial_calls.items():
+        assert len(calls) == 1, (mode, calls)
+        ((heads, topk, tile, inner),) = calls
+        groups = (topk + tile * inner - 1) // (tile * inner)
+        assert combine_calls[mode] == {(heads, 512, groups * tile, tile)}, (
+            mode,
+            combine_calls[mode],
+        )
+        geometry[mode] = dict(
+            heads=heads, tile_rows=tile, inner_iter=inner, partial_groups=groups
+        )
 
 
 @pytest.mark.parametrize("heads,banks,queries,inner", [(8, 2, 2, 33), (16, 4, 2, 66)])
 def test_benchmark_sanitizer_bank_graph(heads, banks, queries, inner, record_property):
     """Instrument identical compiled variants at explicit representative grids.
 
-    Full Q128/Q512 ownership/dispatch smoke remains separate. Runtime query count
-    changes the launch grid, not the compiled partial/combine specialization.
-    This probe does not qualify full-size allocation/grid sanitizer coverage.
+    Full Q128/Q512 ownership and dispatch smoke covers the larger launch grids.
     """
-    target = "sglang.kernels.ops.attention.dsa.tilelang_kernel._pick_inner_iter"
-    with patch(target, return_value=inner) as dispatch:
+    from sglang.kernels.ops.attention.dsa import remnant, tilelang_kernel
+
+    with (
+        patch.object(tilelang_kernel, "_pick_inner_iter", return_value=inner),
+        _observe_attention_geometry(tilelang_kernel, remnant) as observed,
+    ):
         identity = _benchmark_bank_graph(
             heads, banks, queries, warmup_calls=1, reference_device="cpu"
         )
-        assert identity["inner_iter"] == inner
-        assert dispatch.call_count > 1
+    assert observed == identity["path_geometry"]
     record_property(
         "probe_geometry",
         json.dumps(
@@ -888,6 +960,7 @@ def test_benchmark_sanitizer_bank_graph(heads, banks, queries, inner, record_pro
                 actual_warmup_calls_per_mode=banks,
                 reference_device="cpu",
                 measured_warmup_calls=10,
+                path_geometry=observed,
             )
         ),
     )
@@ -896,8 +969,25 @@ def test_benchmark_sanitizer_bank_graph(heads, banks, queries, inner, record_pro
 @pytest.mark.parametrize("inner", [1, 2])
 @pytest.mark.parametrize("heads", [8, 16])
 def test_decode_bank_graph(heads, inner, record_property):
-    """Focused decode loader, arithmetic, alternating-bank and changing-input replay."""
-    target = "sglang.kernels.ops.attention.dsa.tilelang_kernel._pick_inner_iter"
+    """Focused loader, arithmetic, alternating banks, and changing-input replay."""
+    from sglang.kernels.ops.attention.dsa import remnant, tilelang_kernel
+
+    owner = torch.cuda.current_stream()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(owner)
+    try:
+        with (
+            torch.cuda.stream(stream),
+            patch.object(tilelang_kernel, "_pick_inner_iter", return_value=inner),
+            _observe_attention_geometry(tilelang_kernel, remnant) as observed,
+        ):
+            identity = _benchmark_bank_graph(
+                heads, 4, 2, warmup_calls=1, reference_device="cpu", phase="decode"
+            )
+        assert observed == identity["path_geometry"]
+    finally:
+        owner.wait_stream(stream)
+        stream.synchronize()
     record_property(
         "decode_geometry",
         json.dumps(
@@ -908,21 +998,10 @@ def test_decode_bank_graph(heads, inner, record_property):
                 queries=2,
                 tails=[0, 1, 2, 3],
                 nondefault_stream=True,
+                path_geometry=observed,
             )
         ),
     )
-    owner = torch.cuda.current_stream()
-    stream = torch.cuda.Stream()
-    stream.wait_stream(owner)
-    try:
-        with torch.cuda.stream(stream), patch(target, return_value=inner):
-            identity = _benchmark_bank_graph(
-                heads, 4, 2, warmup_calls=1, reference_device="cpu", phase="decode"
-            )
-            assert identity["inner_iter"] == inner
-    finally:
-        owner.wait_stream(stream)
-        stream.synchronize()
 
 
 def test_packed_loader_bytes():
@@ -1060,7 +1139,7 @@ def test_decode_partial_graph(heads, inner, record_property):
 
     Fixture creation, reconstruction, finiteness and comparisons run on CPU.
     The instrumented GPU work is only the changed partial kernel, with stock
-    Native on independently reconstructed Packed rows as its control. The full
+    stock attention on independently reconstructed Remnant rows as its control. The full
     66/33-partition attention and combine path has a separate uninstrumented gate.
     """
     _check_cached_partial_graph(heads, inner, record_property, packed_tile=32)
@@ -1087,18 +1166,14 @@ def _check_cached_partial_graph(heads, inner, record_property, *, packed_tile):
             "python -m sglang.benchmark.remnant.glm_artifacts before focused tests"
         )
     compiled = json.loads(Path(manifest).read_text())
+    validate_compile_manifest(compiled)
+    by_key = {partial_variant_key(variant): variant for variant in compiled["tilelang"]}
     variants = {}
     for packed in (False, True):
         tile = packed_tile if packed else 32
-        expected = (heads, (inner * 32 + tile - 1) // tile, packed, tile)
-        matches = [
-            v
-            for v in compiled["tilelang"]
-            if (v["heads"], v["inner"], v["packed"], v.get("block_i", 32)) == expected
-            and v.get("keep_count", 256) == 256
-        ]
-        assert len(matches) == 1, f"Expected one cached GLM partial for {expected}"
-        variants[packed] = matches[0]
+        key = (heads, (inner * 32 + tile - 1) // tile, tile, 256 if packed else None)
+        assert key in by_key, f"Missing cached GLM partial for {key}"
+        variants[packed] = by_key[key]
     record_property(
         "decode_geometry",
         json.dumps(
@@ -1170,15 +1245,15 @@ def _check_cached_partial_graph(heads, inner, record_property, *, packed_tile):
                         1, 1, 66 // inner, heads, dtype=torch.float32, device="cuda"
                     ),
                 )
-                native_ids = ids.copy()
-                native_ids[
-                    native_ids >= slots
-                ] = -1  # Stock Native guards negative IDs only.
+                baseline_ids = ids.copy()
+                baseline_ids[
+                    baseline_ids >= slots
+                ] = -1  # Stock attention guards negative IDs only.
                 banks.append(
                     {
                         False: dict(
                             common,
-                            indices=torch.from_numpy(native_ids).cuda(),
+                            indices=torch.from_numpy(baseline_ids).cuda(),
                             kv_fp8=torch.from_numpy(dense).cuda(),
                             bitmap=torch.zeros(1, 1, dtype=torch.uint64, device="cuda"),
                         ),

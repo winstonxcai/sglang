@@ -8,21 +8,24 @@ source-matched CPU build. DeepSeek decode and post-compressor store accept
 V4.1 baseline uses upstream's 584-byte H100 global-cache path. Remnant uses
 FlashMLA to store or read packed pages. The V4 prefill suite compares complete
 calls for baseline and the 192- and 256-coordinate Remnant profiles on
-identical inputs. Each profile uses its own numerical reference.
+identical inputs. Each profile uses its own numerical reference. New prefill
+records identify FlashMLA as the Remnant backend. Pass the CPU-built baseline
+store binary with `--baseline-store-library` or set
+`REMNANT_BASELINE_STORE_LIBRARY`.
 
 From this SGLang checkout run `python -m pytest -q test/registered/unit/test_glm5_mla_cache_format.py`
 before compiling. Existing timing receipts retain their recorded mode names
 and protocols. Git history at parent SGLang pin `6ba5517e` contains their
 commands and matrices.
 
-## GLM Native FP8 versus Packed Direct
+## GLM baseline and Remnant
 
 `--model-family glm53 --suite glm-attention` selects protocol
-`remnant-glm-attention-v1`, independent of the DeepSeek defaults above. Only
-`native,direct` is accepted. Native retains all 512 FP8 coordinates; Direct reads
-256 FP8 values plus eight bitmap words. Both calls include query conversion,
-partial attention and combine. No store, indexer, metadata preparation, Adapter,
-weights, KDA state, or TP communication is timed.
+`remnant-glm-attention-v2`. Both GLM suites use `--modes baseline,remnant`. The
+baseline retains all 512 FP8 coordinates. Remnant reads 256 FP8 values plus
+eight bitmap words. Both calls include query conversion, partial attention,
+and combine. The `glm-upstream-decode` suite records the verified upstream
+baseline source in its report.
 
 The full matrix has 128 cases: heads16 then8; decode B1/8/16/24/32/64 then
 prefill Q128/512/1536/4096/8192; tail phases0/3; warm/rotating buffers; independent
@@ -42,7 +45,7 @@ Results are conditional synthetic measurements, not a model workload distributio
 CPU contracts live in the existing `test_microbench.py`; small GPU graph-owner
 regressions live in the existing GLM integration tests. The dedicated GLM module
 owns numerical fixtures/references, and `timing.py` is shared with DeepSeek.
-The parent `benchmarks/microbench/glm53-packed/README.md` owns authorization,
+The parent `benchmarks/microbench/glm53-flash-packed/README.md` owns authorization,
 aggregate cost, gate identities and the canonical experiment ledger.
 
 ```bash
@@ -50,7 +53,7 @@ python benchmark/remnant/microbench.py --model-family glm53 --suite glm-attentio
   --output /path/to/unique-run/timing --max-seconds 850
 ```
 
-Direct CLI timing is diagnostic unless paired with the parent's sanitizer
+Standalone CLI timing is diagnostic unless paired with the parent's sanitizer
 qualification evidence. The maintained Modal entry point requires explicit
 `--qualification-runs` covering all three sanitizer tools with matching runtime,
 compiled kernels and dependencies. A per-tool validation run never represents
@@ -60,7 +63,7 @@ checkpointed. Missing coverage is incomplete; there is no required speedup.
 
 GLM fixture initialization `selected-physical-union-v1` keeps full-size zeroed
 backing banks and populates every distinct valid selected physical row once.
-Native and Packed share those raw latents; all written Packed bytes are checked.
+Baseline and Remnant share those raw latents. The fixture checks every written Remnant byte.
 This changes setup cost and fixture hashes, not rotation footprints or timed calls.
 `--resume <prior-timing.json>` accepts only a valid ordered prefix with identical
 source/artifact identity, seed, rounds and per-case coverage. It discards only an
@@ -75,8 +78,9 @@ modules. Derived case/aggregate statistics are recomputed from the raw samples.
 
 
 Focused sanitizer bank probes use Q2/Q8, banks2/4, heads8/16 and explicitly
-force inner33/66. These are the same compiled partial/combine specializations
-with representative launch grids. JUnit records exact geometry and actual 2/4
+force splits 33 and 66. These use the same compiled partial and combine
+specializations with representative launch grids. JUnit records the factory
+arguments observed on each path and the actual two or four
 warmup calls per mode. They retain every bank, independent references, alternating
 and changing-input replay. Full Q128/Q512 numerical/ownership smoke stays intact;
 the probes do not establish sanitizer coverage for those full allocation/grid
@@ -97,16 +101,16 @@ its GPU oracle. JUnit records reference device and exact representative geometry
 The serving startup contract requires resolved DSA prefill/decode dispatch with
 TileLang implementations and BF16 model activations after dtype resolution
 (including `auto`). Explicit dense attention overrides and resolved non-BF16
-Packed activations are rejected before pool allocation; Native is unchanged.
-Adapter reconstruction widens physical indices to int64 before byte offsets;
-its large-address regression covers the 2 GiB boundary, duplicates and invalids.
-Direct's loader and attention arithmetic are unchanged by these review fixes.
+Remnant activations are rejected before pool allocation.
 
 `python/sglang/benchmark/remnant/glm_artifacts.py` owns the SM90 factory, byte
 probe and complete compile manifest, including verified generated source/host
-hashes, cubin identity, launch ABI and shared-memory requirements. The parent
-build runner and focused GPU tests consume that interface; GPU test fixtures no
-longer own compilation. Inside the maintained Linux CUDA build environment:
+hashes, cubin identity, launch ABI and shared-memory requirements. Manifest
+schema 2 covers the 112 production Remnant partials and 16 baseline partials
+at tile width 32, seven producer widths, and the existing wider-tile benchmark
+cases. The upstream GLM control separately records hashes of its verified
+source and TileLang artifacts. Inside the maintained Linux CUDA build
+environment:
 
 ```bash
 export TILELANG_CACHE_DIR=/cache/glm/tilelang
@@ -120,17 +124,17 @@ and pinned toolchain. Importing the artifact module itself needs no CUDA stack.
 Focused partial-graph tests read the resulting manifest directly; no parent-side
 metadata enrichment or imports from the parent repository are required.
 
-CPU regression command (no weights or GPU):
+CPU regression commands
 
 ```bash
-PYTHONPATH=python python -m pytest -q test/registered/unit/test_glm5_mla_cache_format.py benchmark/remnant/test_microbench.py
+python -m pytest -q test/registered/unit/test_glm5_mla_cache_format.py
+python -m pytest -q benchmark/remnant/test_microbench.py -k 'not test_gpu'
 ```
 
-The Adapter boundary regression passed at the source recorded in the parent
-ledger. The expanded production integration test exercises the actual model
-producer, hybrid pool, and public prefill/decode methods for both readers; that
-expanded test still requires H100 validation. Historical Native/Direct results
-retain their recorded source identities and do not qualify subsequent commits.
+The production integration test exercises the model producer, hybrid pool,
+and prefill/decode methods. Its current revision requires H100 validation.
+Historical Native/Direct results retain their protocol labels and source
+identities. The v2 benchmark requires a v2 checkpoint to resume.
 
 
 ### Serving interface
