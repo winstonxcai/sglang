@@ -2351,7 +2351,15 @@ class KVCacheConfigurator:
         if glm_packed_enabled():
             from sglang.srt.remnant.glm_pool import GLMPackedTokenToKVPool
 
-            full_pool_class = GLMPackedTokenToKVPool
+            from functools import partial
+
+            profile = get_model().remnant_profile
+            full_pool_class = partial(
+                GLMPackedTokenToKVPool,
+                keep_counts=tuple(
+                    profile.count_for(layer) for layer in full_attention_layer_ids
+                ),
+            )
 
         from sglang.srt.layers.attention.qsa.config import (
             parse_qsa_profile,

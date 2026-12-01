@@ -16,18 +16,18 @@ import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-PROTOCOL = "remnant-three-modes-v1"
-PREFILL_PROTOCOL = "remnant-prefill-read-v1"
-FP4_DECODE_PROTOCOL = "remnant-v41-fp4-decode-v5"
-FP4_DECODE_MODES = ("native", "dense_fp4", "kernel")
-UPSTREAM_FLASHMLA_SHA = "6fbbf3a61285d4078b8ac0f2874e99b7b0b11866"
+PROTOCOL = "remnant-shared-cache-v1"
+PREFILL_PROTOCOL = "remnant-packed-prefill-v1"
+FP4_DECODE_PROTOCOL = "remnant-v41-shared-cache-v1"
+FP4_DECODE_MODES = ("baseline", "remnant")
+UPSTREAM_FLASHMLA_SHA = "3620b63fc4ebe33950c50e1b7701b6607f44150e"
 SEED = 20260919
-MODES = ("native", "triton", "kernel")
+MODES = ("baseline", "remnant")
 DEFAULT_DECODE_BATCHES = (8, 16, 24, 28, 32)
 DEFAULT_PREFILL_QUERY_CHUNKS = (128, 512, 1536, 4096, 8192)
 KEEP_COUNTS = tuple(range(64, 512, 64))
-PREFILL_VARIANTS = ("native", "packed192", "packed256")
-PREFILL_STAGES = ("reconstruction", "attention", "complete")
+PREFILL_VARIANTS = ("baseline", "packed192", "packed256")
+PREFILL_STAGES = ("complete",)
 PREFILL_POLICIES = ("warm", "rotating")
 
 
@@ -224,15 +224,7 @@ def benchmark_modes(keep_count: int = 256, modes: str | None = None) -> tuple[st
     """Resolve supported paths before allocating or capturing GPU buffers."""
     if type(keep_count) is not int or keep_count not in KEEP_COUNTS:
         raise ValueError(f"--keep-count must be one of {KEEP_COUNTS}; 512 is invalid")
-    result = (
-        parse_modes(modes)
-        if modes is not None
-        else (MODES if keep_count == 256 else ("native", "triton"))
-    )
-    if keep_count != 256 and "kernel" in result:
-        raise ValueError(
-            "Kernel requires --keep-count 256; use native,triton otherwise"
-        )
+    result = parse_modes(modes) if modes is not None else MODES
     return result
 
 
@@ -251,13 +243,9 @@ paired_ratio_summary = _timing.paired_ratio_summary
 def paired_ratios(samples: dict[str, list[float]]) -> dict:
     result = {}
     for numerator, denominator in (
-        ("triton", "native"),
-        ("kernel", "native"),
-        ("kernel", "triton"),
-        ("dense_fp4", "native"),
-        ("kernel", "dense_fp4"),
-        ("packed192", "native"),
-        ("packed256", "native"),
+        ("remnant", "baseline"),
+        ("packed192", "baseline"),
+        ("packed256", "baseline"),
         ("packed192", "packed256"),
     ):
         if numerator in samples and denominator in samples:
@@ -331,14 +319,14 @@ def write_results(payload: dict, base: Path) -> None:
                                 "record_bytes",
                                 (
                                     584
-                                    if mode == "native"
+                                    if mode == "baseline"
                                     else case.get("packed_record_bytes", 328)
                                 ),
                             )
                         ),
                         execution=case["execution"],
                         prefill_reader=(
-                            case.get("prefill_reader", "split")
+                            case.get("prefill_reader", "direct")
                             if case["suite"] == "prefill-read"
                             else ""
                         ),
@@ -365,7 +353,7 @@ def parser() -> argparse.ArgumentParser:
         choices=("all", "decode", "store", "prefill-read", "v41-fp4-decode"),
         default="all",
     )
-    p.add_argument("--modes", help="Default: all modes at 256, native,triton otherwise")
+    p.add_argument("--modes", help="Default: baseline,remnant")
     p.add_argument(
         "--keep-count",
         type=int,
@@ -384,9 +372,9 @@ def parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--prefill-reader",
-        choices=("split", "fused"),
-        default="split",
-        help="Opt-in Packed unpack/RoPE candidate; only for --suite prefill-read",
+        choices=("direct",),
+        default="direct",
+        help="Packed FlashMLA prefill reads cache pages directly",
     )
     p.add_argument("--seed", type=int, default=SEED)
     p.add_argument("--warmup", type=int, default=10)
@@ -416,8 +404,6 @@ def selected_cases(args) -> list:
             )
     elif args.profile_path:
         raise ValueError("--profile-path requires --suite prefill-read")
-    if args.suite != "prefill-read" and args.prefill_reader != "split":
-        raise ValueError("--prefill-reader fused requires --suite prefill-read")
     if args.profile_replay_id and not args.profile_path:
         raise ValueError("--profile-replay-id requires a prefill --profile-path")
     modes = (
@@ -448,7 +434,7 @@ def selected_cases(args) -> list:
     if args.suite == "v41-fp4-decode":
         if (
             args.modes not in (None, ",".join(FP4_DECODE_MODES))
-            or args.keep_count != 256
+            or args.keep_count not in KEEP_COUNTS
         ):
             raise ValueError(
                 "V4.1 compares upstream Native, custom dense FP4 and Packed Direct keep256"
@@ -508,7 +494,7 @@ def validate_timing(
     keep_count: int = 256,
     modes: str | None = None,
     suite: str = "all",
-    prefill_reader: str = "split",
+    prefill_reader: str = "direct",
 ) -> None:
     """Require the full default matrix and all measured rounds before promotion."""
     if suite == "v41-fp4-decode":
@@ -530,8 +516,8 @@ def validate_timing(
                 or record.get("case") != definitions[record["name"]]
                 or record.get("execution") != "cuda_graph"
                 or record.get("repeats") != 100
-                or set(record.get("paths", {})) != {"native", "dense_fp4", "kernel"}
-                or record.get("baseline") != "upstream H100 auto FP8/BF16; synchronization corrected"
+                or set(record.get("paths", {})) != set(FP4_DECODE_MODES)
+                or record.get("baseline") != "upstream H100 auto FP8/BF16"
                 or record.get("native_scheduler")
                 != "first use per ratio; regenerated inside graph"
                 or record.get("native_control", {}).get("source_commit")
@@ -549,20 +535,15 @@ def validate_timing(
                 )
                 or record.get("path_layouts")
                 != {
-                    "native": {
+                    "baseline": {
                         "implementation": "Upstream H100 auto FP8/BF16",
                         "record_bytes": 584,
                         "packed_keep_count": 512,
                     },
-                    "dense_fp4": {
-                        "implementation": "Custom dense FP4 Direct",
-                        "record_bytes": 288,
-                        "packed_keep_count": 512,
-                    },
-                    "kernel": {
+                    "remnant": {
                         "implementation": "Packed FP4 Direct",
-                        "record_bytes": 224,
-                        "packed_keep_count": 256,
+                        "record_bytes": keep_count // 2 + 96,
+                        "packed_keep_count": keep_count,
                     },
                 }
             ):
@@ -574,10 +555,8 @@ def validate_timing(
         return
     if suite not in ("all", "prefill-read"):
         raise ValueError(f"unsupported timing judge suite: {suite}")
-    if prefill_reader not in ("split", "fused") or (
-        suite != "prefill-read" and prefill_reader != "split"
-    ):
-        raise ValueError("prefill_reader fused requires suite prefill-read")
+    if suite == "prefill-read" and prefill_reader != "direct":
+        raise ValueError("The v0.5.22 packed prefill reader is direct")
     args = parser().parse_args([])
     args.suite = suite
     requested_modes = (
@@ -599,7 +578,7 @@ def validate_timing(
         or payload.get("config", {}).get("keep_count", 256) != keep_count
         or (
             suite == "prefill-read"
-            and payload.get("config", {}).get("prefill_reader", "split")
+            and payload.get("config", {}).get("prefill_reader", "direct")
             != prefill_reader
         )
     ):
@@ -626,7 +605,7 @@ def validate_timing(
         ):
             raise RuntimeError(f"Wrong prefill variant layouts: {case['name']}")
         if suite == "prefill-read":
-            if case.get("prefill_reader", "split") != prefill_reader:
+            if case.get("prefill_reader", "direct") != prefill_reader:
                 raise RuntimeError(f"Prefill reader mismatch: {case['name']}")
             definition = definitions[case["name"]]
             digest = case.get("common_inputs_sha256", "")
@@ -658,18 +637,18 @@ def case_suite(case: DecodeCase | StoreCase | PrefillReadCase) -> str:
 
 def prefill_path_layouts() -> dict:
     return {
-        "native": {
-            "implementation": "native",
+        "baseline": {
+            "implementation": "baseline",
             "packed_keep_count": None,
             "record_bytes": 584,
         },
         "packed192": {
-            "implementation": "triton",
+            "implementation": "remnant",
             "packed_keep_count": 192,
             "record_bytes": 264,
         },
         "packed256": {
-            "implementation": "triton",
+            "implementation": "remnant",
             "packed_keep_count": 256,
             "record_bytes": 328,
         },

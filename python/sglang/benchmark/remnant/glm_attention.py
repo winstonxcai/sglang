@@ -238,13 +238,13 @@ def parser() -> argparse.ArgumentParser:
     return p
 
 
-def packed_reference(raw, norm):
+def packed_reference(raw, norm, keep_count=KEEP):
     """Independent Torch byte/bitmap reference; MSB-first words, ascending values."""
     import torch
 
     from sglang.srt.remnant.reference import topmag_keep_mask
 
-    keep = topmag_keep_mask(raw, 0.5)
+    keep = topmag_keep_mask(raw, keep_count / DIM)
     codes = norm(raw.masked_fill(~keep, 0)).to(torch.float8_e4m3fn).view(torch.uint8)
     bits = torch.tensor(
         [-(1 << 63)] + [1 << i for i in range(62, -1, -1)],
@@ -253,7 +253,7 @@ def packed_reference(raw, norm):
     )
     words = (keep.reshape(-1, 8, 64).to(torch.int64) * bits).sum(-1)
     dense = torch.where(keep, codes, 0)
-    return keep, codes[keep].reshape(-1, KEEP), words, dense
+    return keep, codes[keep].reshape(-1, keep_count), words, dense
 
 
 def attention_reference(q, dense, indices, *, device=None):
@@ -292,14 +292,15 @@ def selected_packed_reference(values, bitmaps, selected):
     """
     import torch
 
-    unique, inverse = torch.unique(selected[selected >= 0], return_inverse=True)
+    valid = (selected >= 0) & (selected < len(values))
+    unique, inverse = torch.unique(selected[valid], return_inverse=True)
     words = bitmaps.view(torch.int64)[unique.long()]
     coords = torch.arange(DIM, device=selected.device)
     keep = ((words[:, coords // 64] >> (63 - coords % 64)) & 1).bool()
     dense = torch.zeros(len(unique), DIM, dtype=torch.uint8, device=selected.device)
     dense[keep] = values[unique.long()].flatten()
     local = torch.full_like(selected, -1)
-    local[selected >= 0] = inverse.to(local.dtype)
+    local[valid] = inverse.to(local.dtype)
     return dense, local
 
 
@@ -455,7 +456,7 @@ class Fixture:
                 del raw, loc, mask, expected_values, words, dense
             self.ids.append(ids)
             self.native.append(native)
-            self.packed.append(PackedCache(values, bitmap, None, "direct"))
+            self.packed.append(PackedCache(values, bitmap))
             _hash_tensor(self.digest, ids)
         del selections, locations_by_bank, norm
         self.identity = dict(
@@ -524,14 +525,15 @@ class Fixture:
         cache = self.packed[bank]
         if self.packed_prefill_tile == 32:
             return attention(self.q, cache, self.ids[bank], SCALE)
-        return tilelang_sparse_fwd(
+        from sglang.kernels.ops.attention.dsa.remnant import remnant_attention
+
+        return remnant_attention(
             self.q,
-            cache.values.view(torch.float8_e4m3fn).unsqueeze(1),
+            cache.values,
+            cache.bitmaps,
             self.ids[bank],
             SCALE,
-            DIM,
-            packed_bitmap=cache.bitmaps,
-            packed_prefill_tile=self.packed_prefill_tile,
+            block_i=self.packed_prefill_tile,
         )
 
     def validate(self, *, reference_device=None) -> None:
@@ -718,6 +720,8 @@ def runtime_hashes(root: Path) -> dict[str, str]:
     paths = (
         "kernels/ops/attention/dsa/tilelang_kernel.py",
         "kernels/jit/include/sgl_kernel/glm_packed_decode.cuh",
+        "kernels/jit/include/sgl_kernel/glm_remnant_store.cuh",
+        "kernels/ops/attention/dsa/remnant.py",
         "srt/remnant/glm.py",
         "srt/remnant/glm_pool.py",
         "srt/remnant/reference.py",
@@ -758,7 +762,6 @@ def source_manifest() -> dict:
         device=torch.cuda.get_device_name(),
         torch=torch.__version__,
         cuda=torch.version.cuda,
-        triton=importlib.metadata.version("triton"),
         tilelang=importlib.metadata.version("tilelang"),
     )
 
@@ -775,17 +778,17 @@ def verify_resume_artifacts(source: dict) -> None:
         or not build.get("binaries")
         or not compiled.get("cache_files")
         or compiled.get("attention_scale") != SCALE
-        or len(compiled.get("triton", [])) != 2
+        or set(compiled.get("tilelang_producers", {})) != {str(c) for c in range(64, 449, 64)}
         or not variants
     ):
         raise RuntimeError(
             "GLM --resume requires REMNANT_BUILD_MANIFEST_PATH pointing to a "
             "complete GLM build manifest with source identity, binaries and "
-            "Triton/TileLang artifacts. Prepare it through the maintained GLM "
+            "TileLang artifacts. Prepare it through the maintained GLM "
             "CPU workflow in scripts/modal/kernels.py, or start a fresh "
             "diagnostic run without --resume."
         )
-    for key in ("torch", "cuda", "triton", "tilelang"):
+    for key in ("torch", "cuda", "tilelang"):
         if not source.get(key) or build.get(key) != source[key]:
             raise RuntimeError(f"GLM resume build/runtime {key} identity mismatch")
     for variant in variants:
@@ -1079,13 +1082,13 @@ def main() -> None:
         )
     if args.check_imports:
         from sglang.kernels.ops.attention.dsa.tilelang_kernel import tilelang_sparse_fwd
-        from sglang.srt.remnant.glm import compile_kernels
+        from sglang.kernels.ops.attention.dsa.remnant import remnant_store
 
         if upstream:
             from sglang.benchmark.remnant.glm_upstream import load_baseline
 
             tilelang_sparse_fwd = load_baseline().tilelang_sparse_fwd
-        assert callable(tilelang_sparse_fwd) and callable(compile_kernels)
+        assert callable(tilelang_sparse_fwd) and callable(remnant_store)
         print(json.dumps(dict(protocol=protocol, cases=len(matrix), modes=modes)))
         return
     limit = 2400 if args.phase == "prefill" else 1200

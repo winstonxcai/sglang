@@ -244,20 +244,26 @@ class ServerArgs:
         """Leave construction unresolved; launchers and publishers call ``resolve_once``."""
 
     def _configure_cache_format(self) -> None:
-        from sglang.srt import remnant
-        from sglang.srt.arg_groups.overrides import declare_resolution
-        from sglang.srt.remnant.config import resolve_model_family
+        from sglang.srt.remnant.config import (
+            resolve_cache_profile,
+            validate_remnant_dispatch,
+            validate_requested_backends,
+            validate_v41_cache_args,
+        )
 
-        hf_config = model_config_of(self).hf_config
-        self._kv_cache_model_family = resolve_model_family(hf_config)
         cfg = resolving_view(self)
-        if cfg.kv_cache_format == "direct" and self._kv_cache_model_family == "unknown":
-            raise ValueError("--kv-cache-format direct requires a supported model")
-        remnant.configure_from_args(cfg, publish=False)
+        if cfg.kv_cache_format == "baseline":
+            return
+        hf_config = model_config_of(self).hf_config
+        self._remnant_cache_profile = resolve_cache_profile(cfg, hf_config)
+        self._kv_cache_model_family = self._remnant_cache_profile.family
+        validate_requested_backends(self, self._remnant_cache_profile)
+        validate_remnant_dispatch(
+            cfg, self._remnant_cache_profile, is_sm90=get_platform().is_sm90
+        )
+        validate_v41_cache_args(cfg)
         if self._kv_cache_model_family == "dsv41":
-            from sglang.srt.runtime_context import get_platform
-
-            hf_config = model_config_of(self).hf_config
+            hf_config = getattr(hf_config, "text_config", hf_config)
             ratios = getattr(hf_config, "compress_ratios", ())
             if not any(r in (1, 2) for r in ratios) or not getattr(
                 hf_config, "kv_source_layer_ids", None
@@ -271,24 +277,9 @@ class ServerArgs:
                 )
             if "DSpark" in str(getattr(hf_config, "architectures", ())):
                 raise ValueError("Explicit V4.1 FP4 does not support DSpark")
-            if not get_platform().is_sm90:
-                raise ValueError("Explicit V4.1 FP4 currently requires H100/SM90")
-        if self._kv_cache_model_family != "dsv4" or cfg.kv_cache_format != "direct":
+        if self._kv_cache_model_family != "dsv4":
             return
 
-        from sglang.srt.configs.model_config import is_deepseek_v4
-
-        hf_config = model_config_of(self).hf_config
-        if not is_deepseek_v4(hf_config):
-            raise ValueError("--kv-cache-format direct requires a DeepSeek V4 model")
-        ratios = getattr(hf_config, "compress_ratios", None)
-        if ratios is None and (
-            getattr(self, "dsv4_c4_cache_keep_count", 256) != 256
-            or getattr(self, "dsv4_c4_cache_layer_keep_counts", None) is not None
-        ):
-            raise ValueError("Packed layer counts require model compress_ratios")
-        # The tuple travels with ServerArgs when spawned workers restore configuration.
-        remnant.configure_from_args(cfg, compression_ratios=ratios, publish=False)
         incompatible = []
         if cfg.enable_hisparse:
             incompatible.append("--enable-hisparse")
@@ -298,34 +289,13 @@ class ServerArgs:
             incompatible.append("--cpu-offload-gb")
         if cfg.disaggregation_decode_enable_offload_kvcache:
             incompatible.append("decode KV offload")
-        if cfg.enable_hierarchical_cache and cfg.hicache_storage_backend is not None:
-            incompatible.append("HiCache L3 storage (--hicache-storage-backend)")
-        if (
-            cfg.enable_hierarchical_cache
-            and cfg.hicache_storage_backend is None
-            and cfg.hicache_mem_layout != "layer_first"
-        ):
-            logger.warning(
-                "Remnant HiCache L2 currently requires layer_first layout; "
-                "switching hicache_mem_layout from %s to layer_first.",
-                cfg.hicache_mem_layout,
-            )
-            declare_resolution(
-                self,
-                "_configure_cache_format",
-                hicache_mem_layout="layer_first",
-            )
         if cfg.enable_prefill_cp:
             incompatible.append("--enable-prefill-cp")
         if incompatible:
             raise ValueError(
-                "--kv-cache-format direct is incompatible with "
+                "--kv-cache-format remnant is incompatible with "
                 + ", ".join(incompatible)
             )
-
-        self._dsv4_c4_cache_compression_ratios = (
-            None if ratios is None else tuple(ratios)
-        )
 
     def resolve_once(self) -> None:
         """Resolve once, preserving declarations across pickling to child processes.

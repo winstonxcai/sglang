@@ -287,9 +287,6 @@ class CompressedGather:
     # chunk-invariant per request; subsequent layers only overwrite that prefix.
     combined_indices: Optional[torch.Tensor] = None
     combined_lens: Optional[torch.Tensor] = None
-    # Author: Winston Cai. Request-local raw C4 positions, never physical slots.
-    raw_positions: Optional[torch.Tensor] = None
-    packed_length: Optional[torch.Tensor] = None
 
 
 @dataclass
@@ -582,7 +579,6 @@ class SparsePrefillChunkCache:
             flat_token_ids=flat_ids,
             compressed_base=compressed_base,
             swa_base=swa_base,
-            raw_positions=positions,
         )
         self.compressed[compress_ratio] = gather
         return gather

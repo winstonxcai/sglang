@@ -85,7 +85,6 @@ def test_real_gpu_allocations(tmp_path):
     REMNANT_ALLOCATION_REPORT optionally retains incremental measurements outside
     pytest's temporary directory. Allocator reservation is diagnostic, not storage.
     """
-    from sglang.srt.remnant import NativeWorkspace
     from sglang.srt.runtime_context import get_context
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
@@ -114,7 +113,6 @@ def test_real_gpu_allocations(tmp_path):
         "c4_layers": 21,
         "edge_cases": [],
         "modes": [],
-        "workspaces": [],
     }
 
     def save():
@@ -133,9 +131,6 @@ def test_real_gpu_allocations(tmp_path):
     ):
         for rows in (0, 1, 63, 64, 65, 130, 32768):
             for count in (None, 64, 128, 192, 256, 320, 384, 448):
-                remnant.configure_cache_format(
-                    "native" if count is None else "remnant", "triton"
-                )
                 cls = (
                     pool_module.DeepSeekV4SingleKVPool
                     if count is None
@@ -201,22 +196,19 @@ def test_real_gpu_allocations(tmp_path):
                 clean()
 
     previous = None
-    for mode in ("native", "triton", "kernel"):
+    for mode in ("baseline", "remnant"):
         with get_context().override_server_args(
             device="cuda",
             dsv4_attn_backend="flashmla",
             max_running_requests=32,
             chunked_prefill_size=8192,
             page_size=256,
-            kv_cache_format="native" if mode == "native" else "direct",
+            kv_cache_format=mode,
             _kv_cache_model_family="dsv4",
-            _dsv4_c4_cache_compression_ratios=ratios,
+            _remnant_cache_profile=config.resolve_cache_profile(
+                SimpleNamespace(kv_cache_format=mode), SimpleNamespace(**model)
+            ),
         ):
-            remnant.configure_cache_format(
-                "native" if mode == "native" else "remnant",
-                "triton" if mode == "triton" else "kernel",
-                compression_ratios=ratios,
-            )
             hf = SimpleNamespace(**model, kv_source_layer_ids=())
             metadata = SimpleNamespace(
                 qk_nope_head_dim=448,
@@ -291,7 +283,7 @@ def test_real_gpu_allocations(tmp_path):
             assert ownership == _gpu_storages(pool), "unaccounted pool-owned storage"
             actual = {name: sum(storages.values()) for name, storages in groups.items()}
             c4_pages = math.ceil((sizes.c4_max_total_num_tokens + 256) / 64)
-            expected_c4 = c4_pages * 64 * 21 * (585 if mode == "native" else 328)
+            expected_c4 = c4_pages * 64 * 21 * (585 if mode == "baseline" else 328)
             assert actual["c4"] == expected_c4
             assert actual["swa"] == _native_pool_bytes(
                 sizes.swa_max_total_num_tokens, 256, 256, layers
@@ -329,50 +321,6 @@ def test_real_gpu_allocations(tmp_path):
             save()
             del pool, groups, ownership
             clean()
-            for batch in (8, 24, 32):
-                with get_context().override_server_args(
-                    kv_cache_format="native" if mode == "native" else "direct",
-                    _kv_cache_model_family="dsv4",
-                ):
-                    remnant.configure_cache_format(
-                        "native" if mode == "native" else "remnant",
-                        "triton" if mode == "triton" else "kernel",
-                    )
-                    workspace = (
-                        None
-                        if mode == "native"
-                        else NativeWorkspace.allocate(batch, 512, 64, "cuda")
-                    )
-                tensors = (
-                    ()
-                    if workspace is None
-                    else (
-                        workspace.native_bytes,
-                        workspace.temporary_indices,
-                        workspace.dense_bf16,
-                    )
-                )
-                measured = sum(_gpu_storages(tensors).values())
-                expected = (
-                    0
-                    if mode == "native"
-                    else batch * 512 // 64 * 37440
-                    + batch * 512 * 4
-                    + (batch * 512 * 512 * 2 if mode == "triton" else 0)
-                )
-                assert measured == expected
-                report["workspaces"].append(
-                    {
-                        "mode": mode,
-                        "batch": batch,
-                        "selected_k": 512,
-                        "storage_bytes": measured,
-                        "owner": "one backend, reused across layers",
-                    }
-                )
-                save()
-                del workspace, tensors
-                clean()
     report["status"] = "passed"
     save()
 
@@ -395,9 +343,6 @@ class TestRemnantPool(CustomTestCase):
         )
         layout.start()
         self.addCleanup(layout.stop)
-
-    def tearDown(self):
-        remnant.configure_cache_format("native")
 
     def _pool(self, counts):
         pool = object.__new__(RemnantPackedKVPool)
@@ -440,13 +385,20 @@ class TestRemnantPool(CustomTestCase):
 
     def test_stage_pool_uses_absolute_model_layer_layouts(self):
         ratios = (0, 4, 128, 4, 128, 4, 4)
-        remnant.configure_cache_format(
-            "remnant",
-            "triton",
-            keep_count=128,
-            layer_keep_counts='{"3":192,"5":320}',
-            compression_ratios=ratios,
+        profile = config.resolve_cache_profile(
+            SimpleNamespace(
+                kv_cache_format="remnant",
+                kv_cache_keep_count=128,
+                kv_cache_layer_keep_counts={3: 192, 5: 320},
+            ),
+            SimpleNamespace(model_type="deepseek_v4", compress_ratios=ratios),
         )
+        patcher = mock.patch(
+            "sglang.srt.runtime_context.get_model",
+            return_value=SimpleNamespace(remnant_profile=profile),
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
         stage = SimpleNamespace(
             compression_ratios=ratios,
             _stage_start=3,

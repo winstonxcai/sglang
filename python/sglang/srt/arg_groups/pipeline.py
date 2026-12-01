@@ -102,9 +102,9 @@ def run_resolution_pipeline(server_args: Any) -> None:
 
     run_hook(validate_prefill_cp_platform, server_args)
     run_hook(handle_hardware_runtime_validation, server_args)
-    from sglang.srt import remnant
+    from sglang.srt.remnant.config import validate_serving_options
 
-    remnant.configure_from_args(server_args, publish=False)
+    validate_serving_options(server_args)
     if cfg.model_path.lower() in ["none", "dummy"]:
         from sglang.srt.arg_groups.boundary_reduction import resolve_boundary_reduction
 
@@ -361,8 +361,8 @@ def run_resolution_pipeline(server_args: Any) -> None:
     from sglang.srt.arg_groups.model_override_base import model_config_of
     from sglang.srt.remnant.glm_config import validate as validate_glm_packed
 
-    model_config = model_config_of(server_args)
-    if server_args._kv_cache_model_family == "glm53":
+    if getattr(server_args, "_kv_cache_model_family", None) == "glm53":
+        model_config = model_config_of(server_args)
         validate_glm_packed(
             resolving_view(server_args),
             model_config.hf_config,

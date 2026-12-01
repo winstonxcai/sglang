@@ -26,7 +26,6 @@ from sglang.srt.remnant.glm import (
     PackedCache,
     attention,
     normalize_and_store,
-    reconstruct,
 )
 from sglang.srt.remnant.reference import topmag_keep_mask
 from sglang.srt.runtime_context import get_context
@@ -56,33 +55,27 @@ def model_free_rank_context():
 
 
 def test_compiled_launch_contract():
-    from sglang.srt.remnant import glm
-
-    calls = []
-
-    class Kernel:
-        def __getitem__(self, grid):
-            assert len(grid) == 3
-
-            def launch(*args):
-                calls.append((grid, args))
-
-            return launch
+    from sglang.kernels.ops.attention.dsa import remnant
 
     raw = torch.ones(4, 512, dtype=torch.bfloat16)
-    values = torch.zeros(8, 256, dtype=torch.uint8)
+    values = torch.zeros(8, 128, dtype=torch.uint8)
     bitmap = torch.zeros(8, 8, dtype=torch.uint64)
-    indices = torch.arange(4, dtype=torch.int32)
-    output = torch.empty(4, 512, dtype=torch.uint8)
-    with pytest.MonkeyPatch.context() as patcher:
-        patcher.setattr(glm, "compile_kernels", lambda: (Kernel(), Kernel()))
-        glm.normalize_and_store(raw, lambda x: x, indices.long(), values, bitmap)
-        glm.reconstruct(PackedCache(values, bitmap, None, "direct"), indices, output)
-    assert [grid for grid, _ in calls] == [(4, 1, 1), (4, 1, 1)]
-    assert [len(args) for _, args in calls] == [6, 5]
+    loc = torch.arange(4, dtype=torch.int64)
+    from types import SimpleNamespace
+
+    norm = SimpleNamespace(weight=raw[0], variance_epsilon=1e-5)
+    with patch.object(remnant, "remnant_store") as factory:
+        factory.return_value.return_value = raw
+        assert normalize_and_store(raw, norm, loc, values, bitmap) is raw
+        factory.assert_called_once_with(128)
+        called = factory.return_value.call_args.args
+        assert [t.data_ptr() for t in called[:5]] == [
+            t.data_ptr() for t in (raw, norm.weight, loc, values, bitmap)
+        ]
+        assert called[5:] == (1e-5, 0)
 
 
-def fixture(rows=513, implementation="direct"):
+def fixture(rows=513, keep_count=256):
     torch.manual_seed(20261024)
     raw = torch.randn(rows, 512, device="cuda", dtype=torch.bfloat16)
     raw[0] = 0
@@ -91,21 +84,16 @@ def fixture(rows=513, implementation="direct"):
     raw[3] = torch.arange(512, device="cuda").to(torch.bfloat16)
     norm = RMSNorm(512, eps=1e-5).cuda().to(torch.bfloat16)
     norm.weight.data.copy_(torch.linspace(0.5, 1.5, 512, device="cuda"))
-    values = torch.zeros(rows + 256, 256, dtype=torch.uint8, device="cuda")
+    values = torch.zeros(rows + 256, keep_count, dtype=torch.uint8, device="cuda")
     bitmap = torch.zeros(rows + 256, 8, dtype=torch.uint64, device="cuda")
-    workspace = (
-        torch.empty(128 * 2112, 512, dtype=torch.uint8, device="cuda")
-        if implementation == "adapter"
-        else None
-    )
-    cache = PackedCache(values, bitmap, workspace, implementation)
+    cache = PackedCache(values, bitmap)
     return raw, norm, cache
 
 
-def expected(raw, norm):
+def expected(raw, norm, keep_count=256):
     from sglang.benchmark.remnant.glm_attention import packed_reference
 
-    mask, values, words, dense = packed_reference(raw, norm)
+    mask, values, words, dense = packed_reference(raw, norm, keep_count)
     return mask, values, words.cpu(), dense
 
 
@@ -117,16 +105,6 @@ def test_producer_reconstruction():
         normalize_and_store(raw, norm, loc, cache.values, cache.bitmaps)
         assert torch.equal(cache.values[: len(raw)], values)
         assert torch.equal(cache.bitmaps[: len(raw)].cpu().view(torch.int64), words)
-        selected = torch.tensor(
-            [-1, 0, 1, 63, 64, 255, 256, 512, 512, 9000],
-            device="cuda",
-            dtype=torch.int32,
-        )
-        out = torch.empty(len(selected), 512, device="cuda", dtype=torch.uint8)
-        reconstruct(cache, selected, out)
-        ref = torch.zeros_like(out)
-        ref[1:-1] = dense[selected[1:-1].long()]
-        assert torch.equal(out, ref)
         # Invalid writes must leave BOTH planes unchanged.
         before_v, before_b = cache.values.clone(), cache.bitmaps.clone()
         normalize_and_store(
@@ -138,6 +116,32 @@ def test_producer_reconstruction():
         )
         assert torch.equal(cache.values, before_v)
         assert torch.equal(cache.bitmaps.view(torch.int64), before_b.view(torch.int64))
+
+
+@pytest.mark.parametrize("keep_count", range(64, 449, 64))
+def test_variable_count_attention(keep_count):
+    # Eight heads, one query exercises the prebuilt single-tile split for every width.
+    with get_context().override_server_args(device="cuda"):
+        raw, norm, cache = fixture(keep_count=keep_count)
+        mask, values, words, dense = expected(raw, norm, keep_count)
+        loc = torch.arange(len(raw), device="cuda")
+        normalized = normalize_and_store(raw, norm, loc, cache.values, cache.bitmaps)
+        torch.testing.assert_close(
+            normalized, norm(raw.masked_fill(~mask, 0)), rtol=0, atol=0
+        )
+        assert torch.equal(cache.values[: len(raw)], values)
+        assert torch.equal(cache.bitmaps[: len(raw)].view(torch.int64).cpu(), words)
+        indices = selection(1, 3)
+        q = torch.randn(1, 8, 512, dtype=torch.bfloat16, device="cuda")
+        reference = tilelang_sparse_fwd(
+            q, dense.view(torch.float8_e4m3fn).unsqueeze(1), indices, ATTENTION_SCALE
+        )
+        torch.testing.assert_close(
+            attention(q, cache, indices, ATTENTION_SCALE),
+            reference,
+            atol=0.02,
+            rtol=0.02,
+        )
 
 
 def test_native_fp8_conversion():
@@ -154,7 +158,7 @@ def test_native_fp8_conversion():
 
 def test_invalid_attention():
     with get_context().override_server_args(device="cuda"):
-        raw, norm, cache = fixture(implementation="adapter")
+        raw, norm, cache = fixture()
         normalize_and_store(
             raw,
             norm,
@@ -175,14 +179,8 @@ def test_invalid_attention():
         ref = tilelang_sparse_fwd(
             q, dense.view(torch.float8_e4m3fn).unsqueeze(1), valid, ATTENTION_SCALE
         )
-        for impl in ("adapter", "direct"):
-            actual = attention(
-                q,
-                PackedCache(cache.values, cache.bitmaps, cache.workspace, impl),
-                indices,
-                ATTENTION_SCALE,
-            )
-            torch.testing.assert_close(actual, ref, atol=0.02, rtol=0.02)
+        actual = attention(q, cache, indices, ATTENTION_SCALE)
+        torch.testing.assert_close(actual, ref, atol=0.02, rtol=0.02)
 
 
 def selection(batch, tails):
@@ -219,7 +217,6 @@ def test_partial_outputs():
         dense.masked_fill_(~mask, 0)
         native = dense.view(torch.float8_e4m3fn).unsqueeze(0).unsqueeze(2)
         packed = cache.values.view(torch.float8_e4m3fn).unsqueeze(0).unsqueeze(2)
-        dummy = dense.view(torch.uint64).reshape(-1)[:1].reshape(1, 1)
         for heads in (8, 64):
             for batch, inner in ((1, 1), (8, 2), (128, 33)):
                 q = (
@@ -228,31 +225,20 @@ def test_partial_outputs():
                     .unsqueeze(0)
                 )
                 indices = selection(batch, 3).unsqueeze(0)
-                outputs = []
-                for mode, kv, bitmap in (
-                    (False, native, dummy),
-                    (True, packed, cache.bitmaps),
-                ):
-                    kernel = sparse_mla_fwd_decode_partial_fp8(
-                        heads,
-                        512,
-                        0,
-                        2112,
-                        packed=mode,
-                        sm_scale=ATTENTION_SCALE,
-                        block_I=32,
-                        inner_iter=inner,
-                        threads=128,
-                    )
-                    outputs.append(kernel(q, kv, bitmap, indices))
+                from sglang.kernels.ops.attention.dsa.remnant import remnant_partial
+
+                params = dict(
+                    sm_scale=ATTENTION_SCALE, block_I=32, inner_iter=inner, threads=128
+                )
+                baseline = sparse_mla_fwd_decode_partial_fp8(
+                    heads, 512, 0, 2112, **params
+                )
+                remnant = remnant_partial(heads, 2112, keep_count=256, **params)
+                outputs = [baseline(q, native, indices), remnant(q, packed, cache.bitmaps, indices)]
                 for actual, reference in zip(outputs[1], outputs[0]):
                     torch.testing.assert_close(actual, reference, atol=0.02, rtol=0.02)
                 inactive = outputs[0][1] == -(2**30)
                 assert torch.equal(outputs[1][1][inactive], outputs[0][1][inactive])
-
-
-def test_adapter_chunk_boundary():
-    test_attention(8, 129, 3)
 
 
 @pytest.mark.parametrize("heads", [8, 16, 32, 64])
@@ -260,7 +246,7 @@ def test_adapter_chunk_boundary():
 @pytest.mark.parametrize("tails", [0, 1, 2, 3])
 def test_attention(heads, batch, tails):
     with get_context().override_server_args(device="cuda"):
-        raw, norm, cache = fixture(implementation="adapter")
+        raw, norm, cache = fixture()
         normalize_and_store(
             raw,
             norm,
@@ -277,18 +263,13 @@ def test_attention(heads, batch, tails):
         indices = selection(batch, tails)
         q = torch.randn(batch, heads, 512, dtype=torch.bfloat16, device="cuda")
         reference = tilelang_sparse_fwd(q, dense, indices, ATTENTION_SCALE)
-        for implementation in ("adapter", "direct"):
-            candidate = PackedCache(
-                cache.values, cache.bitmaps, cache.workspace, implementation
-            )
-            out = attention(q, candidate, indices, ATTENTION_SCALE)
-            torch.testing.assert_close(out, reference, atol=0.02, rtol=0.02)
+        out = attention(q, cache, indices, ATTENTION_SCALE)
+        torch.testing.assert_close(out, reference, atol=0.02, rtol=0.02)
 
 
-@pytest.mark.parametrize("implementation", ["adapter", "direct"])
-def test_changing_input_graph(implementation):
+def test_changing_input_graph():
     with get_context().override_server_args(device="cuda"):
-        raw, norm, cache = fixture(implementation=implementation)
+        raw, norm, cache = fixture()
         loc = torch.arange(len(raw), device="cuda")
         indices = selection(8, 3)
         q = torch.randn(8, 8, 512, dtype=torch.bfloat16, device="cuda")
@@ -316,7 +297,7 @@ def test_changing_input_graph(implementation):
             torch.testing.assert_close(actual, reference, atol=0, rtol=0)
 
 
-def make_pool(size, implementation="native", layers=11, mamba=None):
+def make_pool(size, implementation="native", layers=11, mamba=None, keep_counts=None):
     from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool, HybridLinearKVPool
     from sglang.srt.remnant.glm_pool import GLMPackedTokenToKVPool
 
@@ -342,7 +323,7 @@ def make_pool(size, implementation="native", layers=11, mamba=None):
             DSATokenToKVPool
             if implementation == "native"
             else functools.partial(
-                GLMPackedTokenToKVPool, implementation=implementation
+                GLMPackedTokenToKVPool, keep_counts=keep_counts if keep_counts is not None else (256,) * layers
             )
         ),
     )
@@ -401,11 +382,30 @@ def test_pool_lifecycle():
         pool.full_kv_pool._clear_buffers()
 
 
+def test_mixed_pool_allocation_and_relocation():
+    with get_context().override_server_args(
+        device="cuda", _kv_cache_model_family="glm53"
+    ):
+        pool = make_pool(768, "direct", layers=2, keep_counts=(64, 448))
+        raw, norm, _ = fixture(rows=256)
+        src = torch.arange(256, 512, device="cuda")
+        dst = torch.arange(512, 768, device="cuda")
+        for layer, count in ((3, 64), (7, 448)):
+            cache = pool.get_glm_packed_buffer(layer)
+            assert cache.values.nbytes + cache.bitmaps.nbytes == 1024 * (count + 64)
+            pool.normalize_and_store_glm(layer, raw, norm, src)
+        pool.full_kv_pool.move_kv_cache(dst, src)
+        for layer, count in ((3, 64), (7, 448)):
+            _, values, words, _ = expected(raw, norm, count)
+            cache = pool.get_glm_packed_buffer(layer)
+            assert torch.equal(cache.values[dst], values)
+            assert torch.equal(cache.bitmaps.view(torch.int64)[dst].cpu(), words)
+
+
 def test_production_backend_constructor():
     # Keep the established qualification node while covering both serving phases.
-    for implementation in ("adapter", "direct"):
-        for phase in ("prefill", "decode"):
-            _check_production_producer_and_attention_dispatch(implementation, phase)
+    for phase in ("prefill", "decode"):
+        _check_production_producer_and_attention_dispatch("direct", phase)
 
 
 def _check_production_producer_and_attention_dispatch(implementation, phase):
@@ -437,7 +437,7 @@ def _check_production_producer_and_attention_dispatch(implementation, phase):
             dsa_prefill_backend="tilelang",
             dsa_decode_backend="tilelang",
             dsa_topk_backend="sgl-kernel",
-            kv_cache_format="direct",
+            kv_cache_format="remnant",
             _kv_cache_model_family="glm53",
         ),
         envs.SGLANG_DSA_FUSE_TOPK.override(True),
@@ -582,18 +582,25 @@ def test_allocator_accounting():
         dsa_prefill_backend="tilelang",
         dsa_decode_backend="tilelang",
     ):
-        for mode, cell in (("native", 5995), ("adapter", 3883), ("direct", 3883)):
+        from sglang.srt.remnant.config import CacheProfile
+
+        owners = tuple(
+            layer if layer in kvc.mambaish_config.full_attention_layer_ids else -1
+            for layer in range(45)
+        )
+        resolved = CacheProfile("glm53", owners, (256,) * len(owners))
+        for mode, cell in (("native", 5995), ("direct", 3883)):
             with get_context().override_server_args(
                 device="cuda",
                 tp_size=8,
                 dsa_prefill_backend="tilelang",
                 dsa_decode_backend="tilelang",
-                kv_cache_format="native" if mode == "native" else "direct",
+                kv_cache_format="baseline" if mode == "native" else "remnant",
                 _kv_cache_model_family="glm53",
+                _remnant_cache_profile=resolved,
             ):
-                kvc.glm_cache_implementation = mode
                 profile = DefaultPoolConfigurator(kvc)
-                overhead = 128 * 2112 * 512 if mode == "adapter" else 0
+                overhead = 0
                 assert profile._cell_size == cell, (mode, profile._cell_size, cell)
                 assert profile._fixed_overhead_bytes == overhead
                 assert (
@@ -654,14 +661,14 @@ def test_real_gpu_allocations(tmp_path):
         dsa_prefill_backend="tilelang",
         dsa_decode_backend="tilelang",
     ):
-        for mode in ("native", "adapter", "direct"):
+        for mode in ("native", "direct"):
             with get_context().override_server_args(
                 device="cuda",
                 tp_size=8,
                 dsa_prefill_backend="tilelang",
                 dsa_decode_backend="tilelang",
                 _kv_cache_model_family="glm53",
-                kv_cache_format="native" if mode == "native" else "direct",
+                kv_cache_format="baseline" if mode == "native" else "remnant",
             ):
                 row_bytes = 512 if mode == "native" else 320
                 for size in (0, 1, 255, 256, 257, 131072):
@@ -719,7 +726,7 @@ def test_real_gpu_allocations(tmp_path):
                         "Some pool backing blocks were not reconciled"
                     )
                     physical_bytes = sum(blocks.values())
-                    workspace = 128 * 2112 * 512 if mode == "adapter" else 0
+                    workspace = 0
                     latent = 11 * (size + 256) * row_bytes
                     indexer = 11 * ((size + 257) // 256) * 64 * 132
                     tails = 11 * 2 * 34 * 4 * 128 * 2
@@ -822,7 +829,7 @@ def _benchmark_bank_graph(
         native = torch.zeros(len(values), 512, dtype=torch.uint8, device="cuda")
         native[: len(raw)] = norm(changed).to(torch.float8_e4m3fn).view(torch.uint8)
         f.native.append(native)
-        f.packed.append(PackedCache(values, bitmaps, None, "direct"))
+        f.packed.append(PackedCache(values, bitmaps))
         f.ids.append(selection(queries, bank % 4))
     if reference_device is None:
         # Unprofiled full-size smoke establishes CPU/GPU oracle parity on actual
@@ -1088,6 +1095,7 @@ def _check_cached_partial_graph(heads, inner, record_property, *, packed_tile):
             v
             for v in compiled["tilelang"]
             if (v["heads"], v["inner"], v["packed"], v.get("block_i", 32)) == expected
+            and v.get("keep_count", 256) == 256
         ]
         assert len(matches) == 1, f"Expected one cached GLM partial for {expected}"
         variants[packed] = matches[0]
@@ -1240,30 +1248,17 @@ def _check_cached_partial_graph(heads, inner, record_property, *, packed_tile):
         owner.wait_stream(stream)
 
 
-def test_adapter_reconstruction_above_2gib():
-    """Valid int32 locations must retain 64-bit offsets into the value plane."""
+def test_store_above_2gib():
+    """Store at a valid int64 location whose payload offset crosses 2 GiB."""
     slots = 8388610
-    rows = [8388607, 8388608, 8388609]
-    values = torch.empty((slots, 256), dtype=torch.uint8, device="cuda")
-    bitmap = torch.empty((slots, 8), dtype=torch.uint64, device="cuda")
-    try:
-        codes = torch.arange(256, dtype=torch.int32, device="cuda").to(torch.uint8)
-        for i, row in enumerate(rows):
-            values[row] = codes.roll(i)
-            bitmap[row] = torch.tensor(
-                [2**64 - 1] * 4 + [0] * 4, dtype=torch.uint64, device="cuda"
-            )
-        ids = torch.tensor(
-            [-1, *rows, rows[1], slots], dtype=torch.int32, device="cuda"
-        )
-        output = torch.empty((len(ids), 512), dtype=torch.uint8, device="cuda")
-        reconstruct(PackedCache(values, bitmap, None, "adapter"), ids, output)
-        expected = torch.zeros_like(output)
-        for i in range(3):
-            expected[i + 1, :256] = codes.roll(i)
-        expected[4, :256] = codes.roll(1)
-        assert torch.equal(output, expected)
-    finally:
-        torch.cuda.synchronize()
-        del values, bitmap
-        torch.cuda.empty_cache()
+    raw, norm, _ = fixture(rows=4)
+    loc = torch.tensor(
+        [8388607, 8388608, 8388609, -1], dtype=torch.int64, device="cuda"
+    )
+    values = torch.empty(slots, 256, dtype=torch.uint8, device="cuda")
+    bitmap = torch.empty(slots, 8, dtype=torch.uint64, device="cuda")
+    with get_context().override_server_args(device="cuda"):
+        _, expected_values, expected_words, _ = expected(raw, norm)
+        normalize_and_store(raw, norm, loc, values, bitmap)
+        assert torch.equal(values[loc[:3]], expected_values[:3])
+        assert torch.equal(bitmap.view(torch.int64)[loc[:3]].cpu(), expected_words[:3])

@@ -1,5 +1,5 @@
 // Author: Winston Cai.
-// Device-only raw FP8 expansion for GLM's 256-byte payload + 64-byte bitmap.
+// Device-only raw FP8 expansion for GLM's variable-width payload + 64-byte bitmap.
 #pragma once
 #include <stdint.h>
 
@@ -24,15 +24,15 @@ __device__ __forceinline__ uint32_t glm_expand4(uint32_t a, uint32_t b, uint32_t
   asm("prmt.b32 %0, %1, %2, 0xba98;" : "=r"(bytes) : "r"(signs), "r"(0u));
   return __byte_perm(a, b, selectors) & bytes;
 }
-template <bool Prefill>
+template <bool Prefill, int Keep>
 __device__ __forceinline__ uint2 glm_expand8(const uint8_t* row, int rank, uint32_t mask) {
   // Sixteen zero padding bytes make the aligned window reads safe even for
-  // empty/malformed bitmaps. Clamp also preserves zero for rank >= 256.
-  rank = min(rank, 256);
+  // empty/malformed bitmaps. Clamp also preserves zero for rank >= Keep.
+  rank = min(rank, Keep);
   uint32_t w0, w1, w2;
   if constexpr (Prefill) {
     // An eight-byte window starting within a four-byte word spans at most
-    // three words. At rank 256 the reads land entirely in the zero padding.
+    // three words. At rank Keep the reads land entirely in the zero padding.
     const uint32_t* words = reinterpret_cast<const uint32_t*>(row + (rank & ~3));
     w0 = words[0];
     w1 = words[1];
@@ -66,7 +66,7 @@ __device__ __forceinline__ uint2 glm_expand8(const uint8_t* row, int rank, uint3
   return uint2{glm_expand4<Prefill>(lo, hi, selectors >> 16, mask >> 4), glm_expand4<Prefill>(lo, hi, selectors & 0xffff, mask & 15)};
 }
 
-template <bool Prefill = false, bool GlobalIndices = false>
+template <bool Prefill = false, bool GlobalIndices = false, int Keep = 256>
 __device__ __forceinline__ int remnant_glm_expand_tile(
     const void* values_raw,
     const uint64_t* bitmap,
@@ -88,16 +88,16 @@ __device__ __forceinline__ int remnant_glm_expand_tile(
   const bool valid = Prefill
       ? static_cast<uint64_t>(static_cast<int64_t>(index)) < static_cast<uint64_t>(slots)
       : index >= 0 && static_cast<int64_t>(index) < slots;
-  uint8_t* scratch = static_cast<uint8_t*>(scratch_raw) + row * 272;
+  uint8_t* scratch = static_cast<uint8_t*>(scratch_raw) + row * (Keep + 16);
   uint64_t word0 = 0, word1 = 0;
   // Address multiplication must be 64-bit: B64 histories exceed 2 GiB.
   if (valid) {
-    const uint8_t* src = static_cast<const uint8_t*>(values_raw) + static_cast<int64_t>(index) * 256;
+    const uint8_t* src = static_cast<const uint8_t*>(values_raw) + static_cast<int64_t>(index) * Keep;
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < Keep / 64; ++i) {
       // Adjacent lanes stage adjacent vectors. Expansion still reads the
       // same ascending-coordinate payload from the same scratch addresses.
-      const int vector = Prefill ? 4 * i + part : 4 * part + i;
+      const int vector = Prefill ? 4 * i + part : (Keep / 64) * part + i;
       reinterpret_cast<uint4*>(scratch)[vector] =
           __ldg(reinterpret_cast<const uint4*>(src) + vector);
     }
@@ -107,12 +107,12 @@ __device__ __forceinline__ int remnant_glm_expand_tile(
     word1 = words.y;
   } else {
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      const int vector = Prefill ? 4 * i + part : 4 * part + i;
+    for (int i = 0; i < Keep / 64; ++i) {
+      const int vector = Prefill ? 4 * i + part : (Keep / 64) * part + i;
       reinterpret_cast<uint4*>(scratch)[vector] = uint4{0, 0, 0, 0};
     }
   }
-  if (part == 0) *reinterpret_cast<uint4*>(scratch + 256) = uint4{0, 0, 0, 0};
+  if (part == 0) *reinterpret_cast<uint4*>(scratch + Keep) = uint4{0, 0, 0, 0};
   const int count0 = __popcll(word0);
   int count = count0 + __popcll(word1);
   // All lanes participate, including invalid rows. Four-lane groups never
@@ -152,9 +152,9 @@ __device__ __forceinline__ int remnant_glm_expand_tile(
       rank += __popcll(word >> (64 - offset));
     }
     const uint32_t bits = static_cast<uint32_t>(word >> (48 - offset)) & 0xffff;
-    const uint2 a = glm_expand8<Prefill>(scratch, rank, bits >> 8);
+    const uint2 a = glm_expand8<Prefill, Keep>(scratch, rank, bits >> 8);
     const int second_rank = rank + __popc(bits >> 8);
-    const uint2 b = glm_expand8<Prefill>(scratch, second_rank, bits & 255);
+    const uint2 b = glm_expand8<Prefill, Keep>(scratch, second_rank, bits & 255);
     const int j = fragment * 16;
     // Native's inferred 128-byte-row XOR layout; explicitly annotated in TIR.
     *reinterpret_cast<uint4*>(tile + row * 128 + (j ^ ((row & 7) << 4))) = uint4{a.x, a.y, b.x, b.y};
@@ -164,7 +164,7 @@ __device__ __forceinline__ int remnant_glm_expand_tile(
 
 
 // Rows are staged in 32-row waves. The swizzle repeats every eight rows.
-template <int Rows, bool GlobalIndices = false>
+template <int Rows, bool GlobalIndices = false, int Keep = 256>
 __device__ __forceinline__ int remnant_glm_expand_wide_tile(
     const void* values,
     const uint64_t* bitmap,
@@ -180,7 +180,7 @@ __device__ __forceinline__ int remnant_glm_expand_wide_tile(
   for (int first = 0; first < Rows; first += 32) {
     if (first != 0) __syncwarp();
     const int offset = first * 128;
-    remnant_glm_expand_tile<true, GlobalIndices>(
+    remnant_glm_expand_tile<true, GlobalIndices, Keep>(
         values, bitmap, indices + index_offset + first, scratch,
         static_cast<uint8_t*>(tile0) + offset,
         static_cast<uint8_t*>(tile1) + offset,

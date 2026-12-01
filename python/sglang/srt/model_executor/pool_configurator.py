@@ -252,25 +252,6 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         # Logical-page KV sharding reserves a fixed double-buffered assembly
         # scratch next to the pool; charge it before token sizing.
         self._fixed_overhead_bytes = compute_page_shard_scratch_bytes(kvc)
-        # Author: Winston Cai. Adapter scratch is shared by all MLA layers,
-        # so charge it once before token sizing rather than per cache row.
-        from sglang.srt.remnant.glm_config import enabled as glm_packed_enabled
-
-        if (
-            glm_packed_enabled()
-            and num_layers
-            and getattr(kvc, "glm_cache_implementation", "direct") == "adapter"
-        ):
-            from sglang.srt.remnant.glm_config import (
-                LATENT_DIM,
-                MAX_QUERY_CHUNK,
-                SELECTION_COLUMNS,
-            )
-
-            self._fixed_overhead_bytes += (
-                MAX_QUERY_CHUNK * SELECTION_COLUMNS * LATENT_DIM
-            )
-
         # EAGLE/STANDALONE: assumes the draft shares the target's per-layer KV size,
         # which holds for EAGLE/MTP drafts that reuse the target's attention config.
         if (
@@ -400,11 +381,15 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 * kv_size
             )
             # Author: Winston Cai. Indexer accounting below remains unchanged.
-            from sglang.srt.remnant.glm_config import ROW_BYTES
             from sglang.srt.remnant.glm_config import enabled as glm_packed_enabled
 
             if glm_packed_enabled():
-                cell_size = ROW_BYTES * effective_num_layers
+                profile = get_model().remnant_profile
+                cell_size = sum(
+                    profile.row_bytes(layer)
+                    for layer in mambaish_config(model_config).full_attention_layer_ids
+                    if kvc.layer_info.start_layer <= layer < kvc.layer_info.end_layer
+                )
             if is_float4_e2m1fn_x2(kv_cache_dtype):
                 # kv_scale_buffer
                 scale_block_size = 16
@@ -1344,6 +1329,16 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
                 if self.packed_c4_layouts
                 else 0
             )
+        if compress_ratio in (1, 2) and get_model().kv_cache_format == "remnant":
+            owners = self.stage_owner_layers.get(compress_ratio, ())
+            page_size = self.page_size // compress_ratio
+            profile = get_model().remnant_profile
+            return (
+                sum(profile.page_bytes(owner, page_size) for owner in owners)
+                / (len(owners) * page_size)
+                if owners
+                else 0
+            )
         # Unified rings, the NPU pool and the trtllm uniform-FP8 pool do not go
         # through DeepSeekV4SingleKVPool.create_buffer, so they carry no page pad.
         if self._unified or _is_npu or get_exec().kernel.dsv4_attn_backend == "trtllm":
@@ -1384,9 +1379,10 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         """Compressed KV (+ indexer) bytes one full token adds per layer of `ratio`;
         compress state is priced per SWA slot (c4) or as fixed bytes (c128, ratio 2)."""
         if ratio in (1, 2):
-            return (
-                self._get_paged_kv_bytes_per_token(ratio) + self.low_ratio_index_bytes
-            ) / ratio
+            kv_bytes = self.kv_bytes
+            if get_model().kv_cache_format == "remnant":
+                kv_bytes = self._get_paged_kv_bytes_per_token(ratio)
+            return (kv_bytes + self.low_ratio_index_bytes) / ratio
         if ratio == 4:
             c4_frac = 1 / (4 * self.c4_shrink_factor)
             return (
@@ -1476,7 +1472,7 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         full-page prefix plus their own physical page. SWA reserves its own
         logical page. Workspaces/activations are budgeted by the caller.
         """
-        if get_model().cache_model_family != "dsv41":
+        if get_model().cache_model_family != "dsv41" or get_model().kv_cache_format != "remnant":
             return 0
         from sglang.srt.mem_cache.deepseek_v4_memory_pool import DSV41_INDEX_PAGE_SIZE
 

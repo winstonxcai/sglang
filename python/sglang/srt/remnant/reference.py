@@ -64,6 +64,23 @@ def _ue8m0_quantize(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return quantized.reshape(-1, config.HEAD_DIM), scale_codes
 
 
+def _c4_inverse_rms(masked: torch.Tensor, eps: float) -> torch.Tensor:
+    """FP32 producer rounding, including the reduction order at BF16 midpoints."""
+    even, odd = masked[:, 0::2], masked[:, 1::2]
+    # A separately rounded odd square and a fused multiply-add for the even
+    # coordinate match C4's specified pair rounding. Reduce the 32 pair sums
+    # in each 64-coordinate tile before adding the eight tile totals.
+    pairs = torch.addcmul(odd.square(), even, even).reshape(masked.size(0), 8, 32)
+    while pairs.size(-1) > 1:
+        lo, hi = pairs.chunk(2, dim=-1)
+        pairs = lo + hi
+    totals = pairs.squeeze(-1)
+    while totals.size(-1) > 1:
+        lo, hi = totals.chunk(2, dim=-1)
+        totals = lo + hi
+    return torch.rsqrt(totals / config.HEAD_DIM + eps)
+
+
 def pack_rows_ref(
     latent: torch.Tensor,
     keep_mask: torch.Tensor,
@@ -83,7 +100,7 @@ def pack_rows_ref(
             f"every packed row must retain exactly {keep_count} coordinates"
         )
     masked = latent.float().masked_fill(~keep_mask, 0.0)
-    inv_rms = torch.rsqrt(masked.square().mean(-1, keepdim=True) + norm_eps)
+    inv_rms = _c4_inverse_rms(masked, norm_eps)
     normalized = (masked * inv_rms * norm_weight.float()).to(torch.bfloat16)
     quantized, scales = _ue8m0_quantize(normalized)
     columns = torch.nonzero(keep_mask, as_tuple=False)[:, 1].reshape(

@@ -3,8 +3,6 @@
 Author: Winston Cai.
 """
 
-from unittest import mock
-
 import pytest
 import torch
 
@@ -13,9 +11,8 @@ from sglang.kernels.ops.attention.dsv4.compress import (
     CompressorDecodePlan,
     CompressorPrefillPlan,
 )
-from sglang.srt import remnant
-from sglang.srt.remnant.packed import PackedBuffers, pack_rows, pack_rows_fused
-from sglang.srt.remnant.reference import topmag_keep_mask
+from sgl_kernel.flash_mla import remnant_store_c4
+from sglang.srt.remnant.reference import pack_rows_ref
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(
@@ -26,13 +23,6 @@ register_cuda_ci(
 )
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-
-
-@pytest.fixture(autouse=True)
-def cache_format():
-    remnant.configure_cache_format("remnant")
-    yield
-    remnant.configure_cache_format("native")
 
 
 def plan_and_locations(rows, phase, layout, device):
@@ -62,12 +52,38 @@ def plan_and_locations(rows, phase, layout, device):
     return plan, locations
 
 
-def sentinel(rows, device):
-    return PackedBuffers(
-        torch.full((rows + 7, 256), 165, dtype=torch.uint8, device=device),
-        torch.full((rows + 7, 8), 0x123456789ABCDEF, dtype=torch.uint64, device=device),
-        torch.full((rows + 7, 8), 165, dtype=torch.uint8, device=device),
+def sentinel(rows, device, count):
+    return (
+        torch.full((1, rows + 7, count), 165, dtype=torch.uint8, device=device),
+        torch.full(
+            (1, rows + 7, 8), 0x123456789ABCDEF, dtype=torch.uint64, device=device
+        ),
+        torch.full((1, rows + 7, 8), 165, dtype=torch.uint8, device=device),
     )
+
+
+def store(x, w, eps, plan, loc, actual):
+    remnant_store_c4(x, w, eps, plan[1].view(torch.int32), loc, plan.is_decode, actual)
+
+
+def reference(x, weight, eps, plan, loc, expected):
+    count = expected[0].size(-1)
+    mask = torch.ones_like(x, dtype=torch.bool)
+    discarded = torch.argsort(x.abs(), stable=True)[:, : 512 - count]
+    mask.scatter_(1, discarded, False)
+    rows = pack_rows_ref(x, mask, weight, eps, keep_count=count)
+    words = plan[1].view(torch.int32)
+    if plan.is_decode:
+        valid = (words[:, 0] >= 0) & (words[:, 0] % 4 == 0)
+        dest = loc.long()
+    else:
+        offsets = words[:, 1].long() & 65535
+        valid = (words[:, 0] >= 0) & (offsets < loc.numel())
+        dest = loc[offsets.clamp(max=loc.numel() - 1)].long()
+    valid &= (dest >= 0) & (dest < expected[0].size(1))
+    for out, source in zip(expected, rows):
+        # GPU advanced indexing supports byte views for all three planes.
+        out.view(torch.uint8)[0, dest[valid]] = source.view(torch.uint8)[valid]
 
 
 def fixture(name):
@@ -98,28 +114,15 @@ def fixture(name):
     return x
 
 
-def assert_bytes(x, phase, layout, eps=1e-6):
+def assert_bytes(x, phase, layout, count=256, eps=1e-6):
     rows = len(x)
     plan, loc = plan_and_locations(rows, phase, layout, x.device)
     weight = torch.linspace(0.5, 1.5, 512, device=x.device, dtype=torch.float32)
-    mask = topmag_keep_mask(x, 0.5)
-    expected, actual = sentinel(rows, x.device), sentinel(rows, x.device)
-    pack_rows(x, mask, weight, eps, plan, loc, expected)
-    pack_rows_fused(x, weight, eps, plan, loc, actual)
+    expected, actual = sentinel(rows, x.device, count), sentinel(rows, x.device, count)
+    reference(x, weight, eps, plan, loc, expected)
+    store(x, weight, eps, plan, loc, actual)
     for a, b in zip(actual, expected):
         assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
-    words = plan[1].view(torch.int32)
-    eligible = ((words[:, 0] % 4 == 0) if phase == "decode" else (words[:, 0] >= 0)) & (
-        loc >= 0
-    )
-    if bool(eligible.any()):
-        kept = actual.bitmaps.view(torch.int64)[loc[eligible].long()]
-        # The production byte comparison above covers empty/invalid rows too.
-        # Independent selection is exact; Torch attention references elsewhere
-        # use numerical tolerances rather than bitwise FP32 reduction parity.
-        from sglang.srt.remnant.bitmap import bitmap_to_mask
-
-        assert torch.equal(bitmap_to_mask(kept), mask[eligible])
 
 
 @pytest.mark.parametrize(
@@ -140,8 +143,9 @@ def assert_bytes(x, phase, layout, eps=1e-6):
     "phase,layout",
     [("decode", "all_valid"), ("decode", "staggered"), ("prefill", "padded")],
 )
-def test_adversarial_masks_and_bytes(name, phase, layout):
-    assert_bytes(fixture(name), phase, layout)
+@pytest.mark.parametrize("count", [64, 256, 448])
+def test_adversarial_masks_and_bytes(name, phase, layout, count):
+    assert_bytes(fixture(name), phase, layout, count)
 
 
 COVERAGE = [(c.phase, c.rows, c.layout) for c in store_cases()]
@@ -157,11 +161,11 @@ def test_graph_replay_with_changed_inputs_and_plans(phase):
     x = torch.randn((32, 512), device="cuda")
     w = torch.ones(512, device="cuda")
     plan, loc = plan_and_locations(32, phase, "all_valid", x.device)
-    actual, expected = sentinel(32, x.device), sentinel(32, x.device)
-    pack_rows_fused(x, w, 1e-5, plan, loc, actual)
+    actual, expected = sentinel(32, x.device, 256), sentinel(32, x.device, 256)
+    store(x, w, 1e-5, plan, loc, actual)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        pack_rows_fused(x, w, 1e-5, plan, loc, actual)
+        store(x, w, 1e-5, plan, loc, actual)
     for iteration in range(2):
         x.normal_()
         loc.copy_(
@@ -173,54 +177,10 @@ def test_graph_replay_with_changed_inputs_and_plans(phase):
         for a, b in zip(actual, expected):
             a.copy_(b)
         graph.replay()
-        pack_rows(x, topmag_keep_mask(x, 0.5), w, 1e-5, plan, loc, expected)
+        reference(x, w, 1e-5, plan, loc, expected)
         torch.cuda.synchronize()
         for a, b in zip(actual, expected):
             assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
-
-
-@pytest.mark.parametrize(
-    "kind", ["bf16", "strided_latent", "strided_weight", "other_arch"]
-)
-def test_fallback_preserves_original_selection(kind):
-    x = torch.randn((32, 1024 if kind == "strided_latent" else 512), device="cuda")
-    if kind == "strided_latent":
-        x = x[:, ::2]
-    if kind == "bf16":
-        x = x.bfloat16()
-    w = torch.ones(1024 if kind == "strided_weight" else 512, device="cuda")
-    if kind == "strided_weight":
-        w = w[::2]
-    plan, loc = plan_and_locations(32, "decode", "all_valid", x.device)
-    actual, expected = sentinel(32, x.device), sentinel(32, x.device)
-    pack_rows(
-        x.contiguous(),
-        topmag_keep_mask(x, 0.5),
-        w.contiguous(),
-        1e-6,
-        plan,
-        loc,
-        expected,
-    )
-    with mock.patch(
-        "torch.cuda.get_device_capability",
-        return_value=(8, 0) if kind == "other_arch" else (9, 0),
-    ):
-        pack_rows_fused(x, w, 1e-6, plan, loc, actual)
-    for a, b in zip(actual, expected):
-        assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
-
-
-def test_empty_does_not_select_or_launch():
-    x = torch.empty((0, 512), device="cuda")
-    plan, loc = plan_and_locations(0, "prefill", "all_valid", x.device)
-    with mock.patch(
-        "sglang.srt.remnant.reference.topmag_keep_mask",
-        side_effect=AssertionError("selection on empty"),
-    ):
-        pack_rows_fused(
-            x, torch.ones(512, device="cuda"), 1e-6, plan, loc, sentinel(0, x.device)
-        )
 
 
 @pytest.mark.parametrize(
@@ -241,12 +201,29 @@ def test_nonuniform_fp32_weights_preserve_production_pair_rounding(
     weight = torch.linspace(0.5, 1.5, 512, device="cuda", dtype=torch.float32)
     plan, locations = plan_and_locations(rows, "prefill", "all_valid", x.device)
     locations = locations.to(torch.int64)
-    actual, expected = sentinel(rows, x.device), sentinel(rows, x.device)
-    pack_rows_fused(x, weight, 1e-6, plan, locations, actual)
-    pack_rows(x, topmag_keep_mask(x, 0.5), weight, 1e-6, plan, locations, expected)
+    actual, expected = sentinel(rows, x.device, 256), sentinel(rows, x.device, 256)
+    store(x, weight, 1e-6, plan, locations, actual)
+    reference(x, weight, 1e-6, plan, locations, expected)
     for a, b in zip(actual, expected):
         assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
 
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+def test_pair_rounding_at_fp8_midpoint():
+    latent = torch.zeros((1, 512), dtype=torch.float32, device="cuda")
+    latent[0, :2] = torch.tensor([2.95278263092041, 2.0462028980255127], device="cuda")
+    weight = torch.zeros(512, device="cuda")
+    weight[0] = 0.0573401115834713
+    plan, loc = plan_and_locations(1, "prefill", "all_valid", latent.device)
+    actual = sentinel(1, latent.device, 256)
+    expected = sentinel(1, latent.device, 256)
+    reference(latent, weight, 1e-6, plan, loc, expected)
+    store(latent, weight, 1e-6, plan, loc, actual)
+    # The fused pair sum rounds the BF16 first coordinate above the E4M3
+    # midpoint, to code 0x79 (288 * 2^-8); separate squares yield 0x78.
+    assert expected[0][0, 0, 0].item() == 0x79
+    for result, ref in zip(actual, expected):
+        assert torch.equal(result.view(torch.uint8), ref.view(torch.uint8))

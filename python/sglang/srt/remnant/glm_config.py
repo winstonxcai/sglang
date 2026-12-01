@@ -20,7 +20,7 @@ def enabled() -> bool:
 
     return (
         get_model().cache_model_family == "glm53"
-        and get_model().kv_cache_format == "direct"
+        and get_model().kv_cache_format == "remnant"
     )
 
 
@@ -31,7 +31,7 @@ def validate(args: Any, hf_config: Any, *, model_dtype: Any) -> None:
     Accept its canonical string form too, keeping this contract CPU-testable
     without importing the serving stack or duplicating dtype resolution.
     """
-    if args.kv_cache_format == "native":
+    if args.kv_cache_format == "baseline":
         return
     text = getattr(hf_config, "text_config", hf_config)
     if getattr(text, "model_type", None) != "glm5_next_text":
@@ -124,3 +124,27 @@ def validate(args: Any, hf_config: Any, *, model_dtype: Any) -> None:
         raise ValueError(
             "GLM Packed unsupported configuration: " + ", ".join(unsupported)
         )
+
+
+def remnant_defaults(args: Any, hf_config: Any) -> dict[str, str]:
+    """Resolve only unspecified GLM cache options before upstream DSA defaults."""
+    text = getattr(hf_config, "text_config", hf_config)
+    if (
+        args.kv_cache_format != "remnant"
+        or getattr(text, "model_type", None) != "glm5_next_text"
+    ):
+        return {}
+    defaults = {}
+    if args.kv_cache_dtype == "auto":
+        defaults["kv_cache_dtype"] = "fp8_e4m3"
+    elif args.kv_cache_dtype != "fp8_e4m3":
+        raise ValueError("GLM Remnant requires --kv-cache-dtype fp8_e4m3")
+    for field in ("dsa_prefill_backend", "dsa_decode_backend"):
+        requested = getattr(args, field)
+        if requested is None:
+            defaults[field] = "tilelang"
+        elif requested != "tilelang":
+            raise ValueError(
+                f"GLM Remnant requires --{field.replace('_', '-')} tilelang"
+            )
+    return defaults

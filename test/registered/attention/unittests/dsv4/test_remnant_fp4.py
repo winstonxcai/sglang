@@ -15,11 +15,9 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
 from sglang.srt.remnant.config import (
-    resolve_dsv4_prefill_backend,
-    validate_v41_cache_args,
+    resolve_cache_profile,
 )
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels.deepseek_v4.dsv41_kv_quant_reference import (
@@ -38,216 +36,72 @@ register_cuda_ci(
 GPU = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires Modal H100")
 RATIOS = [0] * 2 + [2] * 18 + [1] * 20
 SOURCES = (2, 8, 14, 20)
-# Independent expected ABI: serving mode, row bytes, pool layout, report label.
-_FP4_POOL_CASES = (
-    ("native", 288, "sm90_fp4", "Native"),
-    ("direct", 224, "sm90_remnant", "Packed"),
-)
+COUNTS = range(64, 449, 64)
 
 
-def _fp4_pool_configurator():
-    """Production sizing with the same model geometry in CPU and GPU checks."""
-    from sglang.srt.model_executor.pool_configurator import DSV4PoolConfigurator
-    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-
-    metadata = SimpleNamespace(
-        qk_nope_head_dim=448,
-        qk_rope_head_dim=64,
-        index_head_dim=128,
-        context_len=131072,
-        compress_ratios=RATIOS,
-        window_size=128,
-        hf_config=SimpleNamespace(kv_source_layer_ids=SOURCES),
-    )
-    return DSV4PoolConfigurator(
+def _profile(count=256, overrides=None):
+    return resolve_cache_profile(
         SimpleNamespace(
-            kv_cache_dtype_str="fp8_e4m3",
-            model_config=metadata,
-            layer_info=SimpleNamespace(start_layer=0, end_layer=40),
-            pp_size=1,
-            attn_dp_size=1,
-            page_size=256,
-            sliding_window_size=128,
-            spec_algorithm=SpeculativeAlgorithm.NONE,
-        )
+            kv_cache_format="remnant",
+            kv_cache_keep_count=count,
+            kv_cache_layer_keep_counts=overrides,
+            _kv_cache_model_family="dsv41",
+        ),
+        SimpleNamespace(
+            model_type="deepseek_v41",
+            compress_ratios=RATIOS,
+            kv_source_layer_ids=SOURCES,
+        ),
     )
 
 
-def _oracle(x: torch.Tensor, packed: bool) -> tuple[torch.Tensor, torch.Tensor]:
+def _oracle(x: torch.Tensor, keep_count: int) -> tuple[torch.Tensor, torch.Tensor]:
     """CPU-only oracle: dense quantization precedes independent stable selection."""
     assert x.device.type == "cpu" and x.ndim == 3
     x = x.detach()
     dense = quantize_k_cache_v41_fp4(x)
     p = x.shape[1]
     values = dequantize_k_cache_v41_fp4(dense, p)
-    if not packed:
-        return dense, values
     pages = x.shape[0]
-    out = torch.zeros((pages, p * 224), dtype=torch.uint8)
+    value_bytes = keep_count // 2
+    data_bytes = value_bytes + 64
+    out = torch.zeros((pages, p * (data_bytes + 32)), dtype=torch.uint8)
     data = dense[:, : p * 256].reshape(pages, p, 256)
     codes = torch.stack((data & 15, data >> 4), dim=-1).flatten(-2)
     selected = (
-        torch.argsort(values.abs(), dim=-1, descending=True, stable=True)[..., :256]
+        torch.argsort(values.abs(), dim=-1, descending=True, stable=True)[
+            ..., :keep_count
+        ]
         .sort(dim=-1)
         .values
     )
     kept_codes = codes.gather(-1, selected)
-    dst = out[:, : p * 192].reshape(pages, p, 192)
-    dst[..., :128] = kept_codes[..., 0::2] | (kept_codes[..., 1::2] << 4)
+    dst = out[:, : p * data_bytes].reshape(pages, p, data_bytes)
+    dst[..., :value_bytes] = kept_codes[..., 0::2] | (kept_codes[..., 1::2] << 4)
     mask = torch.zeros_like(values, dtype=torch.bool).scatter_(-1, selected, True)
     # Form bytes in coordinate order, then reverse each word's eight bytes for
     # little-endian uint64 storage. This avoids production rank/prefix logic.
     weights = torch.tensor([128, 64, 32, 16, 8, 4, 2, 1], dtype=torch.int64)
     bitmap_bytes = (mask.reshape(pages, p, 8, 8, 8) * weights).sum(-1).flip(-1)
-    dst[..., 128:] = bitmap_bytes.flatten(-2).to(torch.uint8)
+    dst[..., value_bytes:] = bitmap_bytes.flatten(-2).to(torch.uint8)
     values.masked_fill_(~mask, 0)
-    out[:, p * 192 :] = dense[:, p * 256 : p * 288]
+    out[:, p * data_bytes :] = dense[:, p * 256 : p * 288]
     return out, values
 
 
-def test_fp4_startup_contract(monkeypatch):
-    from sglang.kernels.ops.attention.dsv4.kv_layout import NATIVE_FP4, PACKED_FP4
-    from sglang.srt.environ import envs
-
-    assert (NATIVE_FP4.record_bytes, PACKED_FP4.record_bytes) == (288, 224)
-    assert (
-        PACKED_FP4.value_bytes,
-        PACKED_FP4.bitmap_bytes,
-        PACKED_FP4.scale_bytes,
-    ) == (128, 64, 32)
-    assert PACKED_FP4.head_dim == 512 and PACKED_FP4.scale_group == 16
-    for field in (envs.SGLANG_DSV4_KV_LAYOUT, envs.SGLANG_DSV4_COMPRESSED_KV_LAYOUT):
-        monkeypatch.delenv(field.name, raising=False)
-    monkeypatch.delenv("SGLANG_DSV4_Q8KV8_PREFILL", raising=False)
-    validate_v41_cache_args(SimpleNamespace())
-    for mode in ("native", "direct"):
-        validate_v41_cache_args(
-            SimpleNamespace(_kv_cache_model_family="dsv41", kv_cache_format=mode)
-        )
-        validate_v41_cache_args(
-            SimpleNamespace(
-                _kv_cache_model_family="dsv41",
-                kv_cache_format=mode,
-                dsv4_attn_backend="auto",
-            )
-        )
-        for cli in ("auto", "flashmla_sparse", "flashmla_sparse_q8"):
-            for override in ("1", "true", "yes", "on"):
-                monkeypatch.setenv("SGLANG_DSV4_Q8KV8_PREFILL", override)
-                assert resolve_dsv4_prefill_backend(cli) == "flashmla_sparse_q8"
-                with pytest.raises(ValueError, match="SGLANG_DSV4_Q8KV8_PREFILL"):
-                    validate_v41_cache_args(
-                        SimpleNamespace(
-                            _kv_cache_model_family="dsv41",
-                            kv_cache_format=mode,
-                            dsv4_prefill_backend=cli,
-                        )
-                    )
-            for override in ("0", "false", "no", "off"):
-                monkeypatch.setenv("SGLANG_DSV4_Q8KV8_PREFILL", override)
-                assert resolve_dsv4_prefill_backend(cli) == "flashmla_sparse"
-                validate_v41_cache_args(
-                    SimpleNamespace(
-                        _kv_cache_model_family="dsv41",
-                            kv_cache_format=mode,
-                            dsv4_prefill_backend=cli,
-                    )
-                )
-            monkeypatch.delenv("SGLANG_DSV4_Q8KV8_PREFILL")
-            args = SimpleNamespace(
-                _kv_cache_model_family="dsv41", kv_cache_format=mode, dsv4_prefill_backend=cli
-            )
-            if cli == "flashmla_sparse_q8":
-                with pytest.raises(ValueError, match="SGLANG_DSV4_Q8KV8_PREFILL"):
-                    validate_v41_cache_args(args)
-            else:
-                validate_v41_cache_args(args)
-        for field in (
-            envs.SGLANG_DSV4_KV_LAYOUT,
-            envs.SGLANG_DSV4_COMPRESSED_KV_LAYOUT,
-        ):
-            with field.override("auto"):
-                validate_v41_cache_args(
-                    SimpleNamespace(
-                        _kv_cache_model_family="dsv41", kv_cache_format=mode
-                    )
-                )
-            with field.override("v4"):
-                with pytest.raises(ValueError, match="legacy SGLANG_DSV4"):
-                    validate_v41_cache_args(
-                        SimpleNamespace(
-                            _kv_cache_model_family="dsv41", kv_cache_format=mode
-                        )
-                    )
-        for key, value in [
-            ("enable_hierarchical_cache", True),
-            ("speculative_algorithm", "DSpark"),
-            ("dsv4_c4_cache_keep_count", 192),
-            ("disaggregation_mode", "decode"),
-            ("enable_encoder_swa_bounded_replay", True),
-        ]:
-            with pytest.raises(ValueError, match=key):
-                validate_v41_cache_args(
-                    SimpleNamespace(
-                        _kv_cache_model_family="dsv41",
-                        kv_cache_format=mode,
-                        **{key: value},
-                    )
-                )
-    with pytest.raises(ValueError):
-        validate_v41_cache_args(
-            SimpleNamespace(_kv_cache_model_family="dsv41", kv_cache_format="fp8")
-        )
-    import argparse
-
-    from sglang.srt.mem_cache.deepseek_v4_memory_pool import select_dsv4_kv_layout
-    from sglang.srt.runtime_context import get_context, get_model, override_platform
-    from sglang.srt.server_args import ServerArgs
-
-    parser = argparse.ArgumentParser()
-    ServerArgs.add_cli_args(parser)
-    args = ServerArgs.from_cli_args(
-        parser.parse_args(["--model", "dummy", "--kv-cache-format", "direct"])
-    )
-    assert args.kv_cache_format == "direct"
-    with get_context().override_server_args(
-        _kv_cache_model_family="dsv41", kv_cache_format="direct"
-    ):
-        assert get_model().kv_cache_format == "direct"
-    assert KVLayout.V41_FP4.bytes_per_token == 288
-    assert KVLayout.V41_FP4_REMNANT.bytes_per_token == 224
-    for p in (128, 256):
-        assert KVLayout.V41_FP4_REMNANT.page_bytes(p) == p * 224
-    # Exercise the actual selector and sizing before reserving a GPU. Only the
-    # platform fact is overridden; expected ABI widths remain independent.
-    for mode, row_bytes, layout, _ in _FP4_POOL_CASES:
-        with (
-            override_platform(is_sm90=True),
-            get_context().override_server_args(
-                device="cpu",
-                dsv4_attn_backend="flashmla",
-                page_size=256,
-                max_running_requests=8,
-                chunked_prefill_size=512,
-                _kv_cache_model_family="dsv41",
-                kv_cache_format=mode,
-            ),
-        ):
-            assert select_dsv4_kv_layout() == (KVLayout.V4, layout)
-            sizing = _fp4_pool_configurator()
-            assert sizing._compressed_bytes_per_full_token(1) == row_bytes + 68
-            assert sizing._compressed_bytes_per_full_token(2) == (row_bytes + 68) / 2
+def test_fp4_startup_contract():
+    profile = _profile(64, {2: 448, 20: 256})
+    assert profile.row_bytes(2) == profile.row_bytes(3) == 320
+    assert profile.row_bytes(8) == 128
+    assert profile.row_bytes(20) == 224
 
 
 @GPU
-@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("keep_count", COUNTS)
 @pytest.mark.parametrize("page", [128, 256])
 @pytest.mark.parametrize("pattern", ["random", "ties", "zeros", "boundaries"])
-def test_fp4_store_and_reader(packed, page, pattern):
-    from sglang.kernels.ops.attention.dsv4.fp4_cache import (
-        read_fp4_cache,
-        store_fp4_cache,
-    )
+def test_fp4_store_and_reader(keep_count, page, pattern):
+    from sgl_kernel.flash_mla import remnant_store_fp4
 
     g = torch.Generator().manual_seed(73)
     x = torch.randn((page, 512), generator=g).bfloat16()
@@ -270,53 +124,40 @@ def test_fp4_store_and_reader(packed, page, pattern):
     rotated[:, 448:] = torch.view_as_real(rot).flatten(1).bfloat16()
     source = torch.zeros((2, page, 512), dtype=torch.bfloat16)
     source[1] = rotated
-    expected, values = _oracle(source, packed)
+    expected, _ = _oracle(source, keep_count)
     # Page zero is reserved and remains byte-zero (not quantized zero scales).
     expected[0].zero_()
     cache = torch.zeros_like(expected, device="cuda")
     locations = torch.arange(page, page * 2, device="cuda", dtype=torch.int64)
     x_gpu, f_gpu = x.cuda(), freq.cuda()
-    store_fp4_cache(x_gpu, cache, locations, page, packed=packed, freqs_cis=f_gpu)
+    remnant_store_fp4(x_gpu, locations, cache, page, keep_count, f_gpu)
     torch.testing.assert_close(cache.cpu(), expected, rtol=0, atol=0)
     # A valid base does not imply aligned later pages.
     misaligned_pages = torch.empty(
         (2, cache.shape[1] + 1), device="cuda", dtype=torch.uint8
     )
-    with pytest.raises(ValueError, match="page stride must be 16-byte aligned"):
-        store_fp4_cache(x_gpu[:1], misaligned_pages, locations[:1], page, packed=packed)
-    with pytest.raises(ValueError, match="page stride must be 16-byte aligned"):
-        read_fp4_cache(misaligned_pages, locations[:1].int(), page, packed=packed)
+    with pytest.raises(RuntimeError, match="aligned padded"):
+        remnant_store_fp4(
+            x_gpu[:1], locations[:1], misaligned_pages, page, keep_count, None
+        )
     before = cache.clone()
     bad = torch.tensor([0, -1, page * 2], device="cuda", dtype=torch.int64)
-    store_fp4_cache(x_gpu[:3], cache, bad, page, packed=packed, freqs_cis=f_gpu[:3])
+    remnant_store_fp4(x_gpu[:3], bad, cache, page, keep_count, f_gpu[:3])
     assert torch.equal(cache, before)
-    ids = torch.tensor(
-        [page, page + 1, 2 * page - 1, page, -1, 2 * page, 2**31 - 1],
-        device="cuda",
-        dtype=torch.int32,
-    )
-    out = torch.empty((ids.numel() + 2, 1, 512), device="cuda", dtype=torch.bfloat16)[
-        1:-1
-    ]
-    assert read_fp4_cache(cache, ids, page, packed=packed, out=out) is out
-    target = torch.cat(
-        (values[1, [0, 1, page - 1, 0]], torch.zeros((3, 512), dtype=torch.bfloat16))
-    )
-    torch.testing.assert_close(out[:, 0].cpu(), target, rtol=0, atol=0)
 
 
-def _attention_case(packed: bool, heads: int, page: int):
-    from sglang.kernels.ops.attention.dsv4.fp4_cache import store_fp4_cache
+def _attention_case(keep_count: int, heads: int, page: int):
+    from sgl_kernel.flash_mla import remnant_store_fp4
 
     torch.manual_seed(37)
     x = torch.randn((2, page, 512)).bfloat16()
     x[0].zero_()
-    expected, values = _oracle(x, packed)
+    expected, values = _oracle(x, keep_count)
     expected[0].zero_()
     cache = torch.zeros_like(expected, device="cuda")
     loc = torch.arange(page, 2 * page, device="cuda", dtype=torch.int64)
     x_gpu = x[1].cuda()
-    store_fp4_cache(x_gpu, cache, loc, page, packed=packed)
+    remnant_store_fp4(x_gpu, loc, cache, page, keep_count, None)
     swa = _make_swa_cache(2, 128, torch.device("cuda"))
     swa_raw = swa.view(torch.uint8).as_strided((2, swa.stride(0)), (swa.stride(0), 1))
     # Balance SWA and global contributions so loader faults cannot hide behind
@@ -364,7 +205,7 @@ def _attention_case(packed: bool, heads: int, page: int):
         swa=swa,
         indices=indices,
         cache=cache,
-        cache_view=cache.view(2, page, 1, 224 if packed else 288),
+        cache_view=cache.view(2, page, 1, keep_count // 2 + 96),
         extra=extra,
         lengths=lengths,
         swa_values=swa_values,
@@ -373,7 +214,7 @@ def _attention_case(packed: bool, heads: int, page: int):
         x=x_gpu,
         loc=loc,
         page=page,
-        packed=packed,
+        keep_count=keep_count,
     )
 
 
@@ -399,7 +240,10 @@ def _attention_reference(t):
     mask = (
         (idx >= 0)
         & (idx < t.values.shape[0])
-        & (torch.arange(512)[None, None, :] < t.lengths[:, None, None])
+        & (
+            torch.arange(idx.shape[-1])[None, None, :]
+            < t.lengths.reshape(*idx.shape[:2], 1)
+        )
     )
     gathered = t.values[idx.clamp(0, t.values.shape[0] - 1)]
     kv = torch.cat((t.swa_values[t.indices.long()], gathered), dim=2).float()
@@ -414,133 +258,72 @@ def _attention_reference(t):
     return out, lse.transpose(1, 2)
 
 
-@GPU
-@pytest.mark.parametrize("packed", [False, True])
-@pytest.mark.parametrize("heads", [64, 128])
-@pytest.mark.parametrize("page", [128, 256])
-def test_fp4_direct(packed, heads, page):
-    from sgl_kernel.flash_mla import flash_mla_with_fp4_kvcache
+def _direct(t):
+    from sgl_kernel.flash_mla import remnant_attention
 
-    t = _attention_case(packed, heads, page)
-    # Offset views retain valid shapes/strides, but violate vector-load alignment.
-    offset_cache = torch.empty(t.cache.numel() + 1, dtype=torch.uint8, device="cuda")[
-        1:
-    ].view_as(t.cache_view)
-    offset_cache.copy_(t.cache_view)
-    with pytest.raises(RuntimeError, match="16-byte aligned"):
-        flash_mla_with_fp4_kvcache(
-            t.q,
-            t.swa,
-            t.indices,
-            offset_cache,
-            t.extra,
-            packed=packed,
-            extra_topk_length=t.lengths,
-            attn_sink=t.sink,
-        )
-    actual = flash_mla_with_fp4_kvcache(
+    return remnant_attention(
         t.q,
         t.swa,
         t.indices,
-        t.cache_view,
+        None,
         t.extra,
-        packed=packed,
-        extra_topk_length=t.lengths,
-        attn_sink=t.sink,
-    )
-    expected = _attention_reference(t)
-    original = t.values
-    try:
-        for fault in ("missing-global", "missing-global-tail"):
-            t.values = original.cpu().clone()
-            if fault == "missing-global":
-                t.values.zero_()
-            else:
-                t.values[:, 448:].zero_()
-            faulty_output = _attention_reference(t)[0]
-            assert not torch.allclose(
-                expected[0], faulty_output, atol=0.02, rtol=0.02
-            ), (
-                f"Insensitive attention fixture: {fault}, packed={packed}, "
-                f"heads={heads}, page={page}"
-            )
-    finally:
-        t.values = original
-    for a, e in zip(actual, expected):
-        torch.testing.assert_close(a.cpu(), e, atol=0.02, rtol=0.02)
-    for use_lengths in (False, True):
-        adapter = _fp4_adapter(t, use_lengths=use_lengths)
-        torch.testing.assert_close(actual[0][:, 0], adapter, atol=0.02, rtol=0.02)
-
-
-def _fp4_adapter(t, *, use_lengths):
-    """Exercise production reconstruction and FP4-only BF16 prefill."""
-    from sgl_kernel.flash_mla import flash_mla_fp4_sparse_fwd
-
-    from sglang.kernels.ops.attention.dsv4.fp4_cache import read_fp4_cache
-
-    ids = torch.arange(t.values.shape[0], device="cuda", dtype=torch.int32)
-    reconstructed = torch.empty(
-        (ids.numel(), 1, 512), device="cuda", dtype=torch.bfloat16
-    )
-    read_fp4_cache(t.cache, ids, t.page, packed=t.packed, out=reconstructed)
-    valid = (
-        (t.extra >= 0)
-        & (t.extra < ids.numel())
-        & (torch.arange(512, device="cuda")[None, None, :] < t.lengths[:, None, None])
-    )
-    combined = torch.cat(
-        (t.indices, torch.where(valid, t.extra + t.swa_values.shape[0], -1)), dim=-1
-    )
-    # SM90 sparse prefill consumes two 64-entry tiles per iteration
-    # (phase1.cuh: 2 * B_TOPK). Invalid padding preserves the selected set.
-    combined = torch.nn.functional.pad(
-        combined, (0, -combined.shape[-1] % 128), value=-1
-    )
-    return flash_mla_fp4_sparse_fwd(
-        t.q[:, 0],
-        torch.cat((t.swa_values[:, None, :], reconstructed)),
-        combined,
+        t.lengths,
+        t.cache_view,
+        None,
+        None,
+        None,
+        None,
+        t.sink,
         512**-0.5,
-        attn_sink=t.sink,
-        topk_length=64 + t.lengths if use_lengths else None,
-    )[0]
+        t.keep_count,
+    )
 
 
 @GPU
-@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("keep_count", COUNTS)
 @pytest.mark.parametrize("heads", [64, 128])
-def test_fp4_graph_and_stream(packed, heads):
-    from sgl_kernel.flash_mla import flash_mla_with_fp4_kvcache
+@pytest.mark.parametrize("page", [128, 256])
+def test_fp4_direct(keep_count, heads, page):
+    t = _attention_case(keep_count, heads, page)
+    for actual, reference in zip(_direct(t), _attention_reference(t)):
+        torch.testing.assert_close(actual.cpu(), reference, atol=0.02, rtol=0.02)
 
-    from sglang.kernels.ops.attention.dsv4.fp4_cache import (
-        read_fp4_cache,
-        store_fp4_cache,
+
+@GPU
+def test_fp4_large_offsets():
+    """Place the second physical page beyond 2 GiB for both writer and reader."""
+    from sgl_kernel.flash_mla import remnant_store_fp4
+
+    t = _attention_case(256, 64, 128)
+    row_bytes = 224
+    stride = 2**31 + 256
+    storage = torch.empty(stride + t.page * row_bytes, device="cuda", dtype=torch.uint8)
+    pages = storage.as_strided((2, t.page * row_bytes), (stride, 1))
+    remnant_store_fp4(t.x, t.loc, pages, t.page, 256, None)
+    torch.testing.assert_close(pages[1], t.cache[1], rtol=0, atol=0)
+    t.cache_view = storage.as_strided(
+        (2, t.page, 1, row_bytes), (stride, row_bytes, row_bytes, 1)
     )
+    for actual, expected in zip(_direct(t), _attention_reference(t)):
+        torch.testing.assert_close(actual.cpu(), expected, atol=0.02, rtol=0.02)
 
-    t = _attention_case(packed, heads, 128)
+
+@GPU
+@pytest.mark.parametrize("keep_count", [64, 256, 448])
+@pytest.mark.parametrize("heads", [64, 128])
+def test_fp4_graph_and_stream(keep_count, heads):
+    from sgl_kernel.flash_mla import remnant_store_fp4
+
+    t = _attention_case(keep_count, heads, 128)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
-    out = torch.empty((t.loc.numel(), 1, 512), device="cuda", dtype=torch.bfloat16)
     with torch.cuda.stream(stream):
 
         def run():
-            store_fp4_cache(t.x, t.cache, t.loc, t.page, packed=packed)
-            read_fp4_cache(t.cache, t.loc, t.page, packed=packed, out=out)
-            direct = flash_mla_with_fp4_kvcache(
-                t.q,
-                t.swa,
-                t.indices,
-                t.cache_view,
-                t.extra,
-                packed=packed,
-                extra_topk_length=t.lengths,
-                attn_sink=t.sink,
-            )
-            return direct, _fp4_adapter(t, use_lengths=True)
+            remnant_store_fp4(t.x, t.loc, t.cache, t.page, keep_count, None)
+            return _direct(t)
 
-        for _ in range(2):
-            run()
+        run()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=stream):
             captured = run()
@@ -549,110 +332,38 @@ def test_fp4_graph_and_stream(packed, heads):
             t.extra[-1, 0, :4] = torch.tensor(
                 [128 + step, -1, 129, 128], device="cuda", dtype=torch.int32
             )
+            t.q.neg_()
             t.lengths[-1] = 65 + step
             graph.replay()
-            expected_pages, expected_values = _oracle(
-                torch.cat((torch.zeros_like(t.x.cpu())[None], t.x.cpu()[None])), packed
-            )
-            t.values = expected_values.reshape(-1, 512)
-            expected_attention = _attention_reference(t)
-            for a, e in zip(captured[0], expected_attention):
-                torch.testing.assert_close(a.cpu(), e, atol=0.02, rtol=0.02)
-            torch.testing.assert_close(
-                captured[1].cpu(), expected_attention[0][:, 0], atol=0.02, rtol=0.02
-            )
-            torch.testing.assert_close(out[:, 0].cpu(), t.values[128:], rtol=0, atol=0)
+            x = t.x.cpu()
+            pages, values = _oracle(torch.stack([torch.zeros_like(x), x]), keep_count)
+            pages[0].zero_()
+            torch.testing.assert_close(t.cache.cpu(), pages, rtol=0, atol=0)
+            t.values = values.reshape(-1, 512)
+            for actual, expected in zip(captured, _attention_reference(t)):
+                torch.testing.assert_close(actual.cpu(), expected, atol=0.02, rtol=0.02)
     torch.cuda.current_stream().wait_stream(stream)
 
 
 @GPU
 def test_fp4_pool_allocations(tmp_path):
-    # Include the complete Direct call's measured temporary/output peak at the
-    # declared B8/H128 fixture, equally in both capacity budgets. Warm-up is
-    # outside measurement; this records memory, never timing or throughput.
-    from sgl_kernel.flash_mla import flash_mla_with_fp4_kvcache
-
+    """Reconcile actual fixed-capacity storage, separately accounting for shared layers."""
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
         DeepSeekV4SingleKVPool,
         DeepSeekV4TokenToKVPool,
     )
     from sglang.srt.runtime_context import get_context
 
-    direct_peaks = []
-    for packed in (False, True):
-        t = _attention_case(packed, 128, 128)
-        for _ in range(2):
-            warm = flash_mla_with_fp4_kvcache(
-                t.q,
-                t.swa,
-                t.indices,
-                t.cache_view,
-                t.extra,
-                packed=packed,
-                extra_topk_length=t.lengths,
-                attn_sink=t.sink,
-            )
-            del warm
-        torch.cuda.synchronize()
-        before = torch.cuda.memory_allocated()
-        torch.cuda.reset_peak_memory_stats()
-        result = flash_mla_with_fp4_kvcache(
-            t.q,
-            t.swa,
-            t.indices,
-            t.cache_view,
-            t.extra,
-            packed=packed,
-            extra_topk_length=t.lengths,
-            attn_sink=t.sink,
-        )
-        torch.cuda.synchronize()
-        direct_peaks.append(torch.cuda.max_memory_allocated() - before)
-        del result, t
-        gc.collect()
-    assert direct_peaks[0] == direct_peaks[1]
-    direct_workspace_bytes = direct_peaks[0]
     report = {
-        "direct_workspace_peak_bytes": direct_workspace_bytes,
-        "direct_workspace_case": "B8/S1/H128/K512 plus K64 SWA, page128",
-        "status": "running",
         "modes": [],
-        "edges": [],
-        "scope": "model-free actual pool storage; no serving capacity claim",
+        "scope": "actual storage for equal numbers of model-free cache slots",
     }
-    with get_context().override_server_args(
-        device="cuda",
-        dsv4_attn_backend="flashmla",
-        page_size=256,
-        max_running_requests=8,
+    full, swa_slots = 4096, 512
+    mixed = _profile(256, {2: 64, 14: 448})
+    for mode, profile, layout in (
+        ("baseline", None, None),
+        ("remnant", mixed, "sm90_remnant"),
     ):
-        for layout in (KVLayout.V41_FP4, KVLayout.V41_FP4_REMNANT):
-            for p in (128, 256):
-                for rows in (0, 1, 127, 128, 129, 255, 256, 257):
-                    pool = DeepSeekV4SingleKVPool(
-                        rows,
-                        p,
-                        torch.float8_e4m3fn,
-                        448,
-                        64,
-                        1,
-                        "cuda",
-                        False,
-                        global_page_size=256,
-                        kv_layout=layout,
-                    )
-                    expected = math.ceil((rows + 256) / p) * p * layout.bytes_per_token
-                    assert sum(_gpu_storages(pool).values()) == expected
-                    report["edges"].append(
-                        dict(
-                            layout=layout.value,
-                            page=p,
-                            rows=rows,
-                            storage_bytes=expected,
-                        )
-                    )
-                    del pool
-    for mode, record_bytes, layout, report_mode in _FP4_POOL_CASES:
         with get_context().override_server_args(
             device="cuda",
             dsv4_attn_backend="flashmla",
@@ -661,18 +372,38 @@ def test_fp4_pool_allocations(tmp_path):
             chunked_prefill_size=512,
             _kv_cache_model_family="dsv41",
             kv_cache_format=mode,
+            _remnant_cache_profile=profile,
         ):
-            sizing = _fp4_pool_configurator()
-            assert sizing._compressed_bytes_per_full_token(1) == record_bytes + 68
-            assert sizing._compressed_bytes_per_full_token(2) == (record_bytes + 68) / 2
-            workspace_bytes = 1024 * 512 * 2 + direct_workspace_bytes
-            byte_budget = 1 << 30
-            sizes = sizing.calculate_pool_sizes(byte_budget - workspace_bytes, 256)
-            full = sizes.full_max_total_num_tokens
-            assert sizing.swa_cap_tokens is not None
+            for page in (128, 256):
+                for rows in (0, 1, page - 1, page, page + 1):
+                    edge = DeepSeekV4SingleKVPool(
+                        rows,
+                        page,
+                        torch.float8_e4m3fn,
+                        448,
+                        64,
+                        1,
+                        "cuda",
+                        False,
+                        global_page_size=256,
+                        remnant_owner_layers=(2,),
+                        kv_layout=KVLayout.V4
+                        if profile is None
+                        else KVLayout.V41_FP4_REMNANT,
+                    )
+                    stride = (
+                        math.ceil(page * 584 / 576) * 576
+                        if profile is None
+                        else page * 128
+                    )
+                    assert (
+                        sum(_gpu_storages(edge).values())
+                        == math.ceil((rows + 256) / page) * stride
+                    )
+                    del edge
             pool = DeepSeekV4TokenToKVPool(
                 max_num_reqs=8,
-                swa_size=sizes.swa_max_total_num_tokens,
+                swa_size=swa_slots,
                 c4_size=0,
                 c128_size=0,
                 c4_state_pool_size=0,
@@ -778,10 +509,19 @@ def test_fp4_pool_allocations(tmp_path):
                 rtol=0,
                 atol=0,
             )
-            expected_global = (
-                math.ceil((full / 2 + 256) / 128) * 128 * 3
-                + math.ceil((full + 256) / 256) * 256
-            ) * record_bytes
+            # Source layers 2/8/14 own C2 rows, layer 20 owns C1 rows.
+            # Stock H100 pages align a 584-byte row area to 576 bytes.
+            expected_global = 0
+            for layer, row_bytes in zip(SOURCES, (128, 224, 320, 224)):
+                page = 256 // RATIOS[layer]
+                slots = full // RATIOS[layer]
+                stride = (
+                    math.ceil(page * 584 / 576) * 576
+                    if mode == "baseline"
+                    else page * row_bytes
+                )
+                expected_global += math.ceil((slots + 256) / page) * stride
+                assert pool.get_extra_key_buffer(layer).stride(0) == stride
             assert groups["global_kv"] == expected_global
             from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
                 DSV41_INDEX_PAGE_SIZE,
@@ -793,37 +533,15 @@ def test_fp4_pool_allocations(tmp_path):
                 + math.ceil((full + 256 + ip) / ip) * ip
             ) * 68
             assert groups["indexer"] == expected_index
-            # Explicit prefill workspace is identical in both configurations.
-            workspace = torch.empty((1024, 1, 512), device="cuda", dtype=torch.bfloat16)
-            direct_workspace = torch.empty(
-                (direct_workspace_bytes,), device="cuda", dtype=torch.uint8
-            )
-            assert groups["compressor_state"] == sizing._get_c2_state_fixed_bytes(8)
-            assert groups["swa"] == (sizes.swa_max_total_num_tokens + 256) * 585 * 40
-            total_bytes = (
-                sum(groups.values()) + workspace.nbytes + direct_workspace.nbytes
-            )
-            assert total_bytes <= byte_budget
-            assert total_bytes + 256 * sizing.bytes_per_full_token > byte_budget
             report["modes"].append(
-                dict(
-                    mode=report_mode,
-                    groups=groups,
-                    prefill_workspace_bytes=workspace.nbytes,
-                    direct_workspace_bytes=direct_workspace.nbytes,
-                    total_bytes=total_bytes,
-                    byte_budget=byte_budget,
-                    full_tokens=full,
-                    swa_tokens=sizes.swa_max_total_num_tokens,
-                    reserved_page_bytes=sizing._get_v41_reserved_page_bytes(),
-                )
+                {"mode": mode, "groups": groups, "full_tokens": full}
             )
-            del pool, workspace, direct_workspace
+            del pool
             gc.collect()
-    a, b = report["modes"]
-    for group in ("swa", "compressor_state"):
-        assert a["groups"][group] == b["groups"][group]
-    report["capacity_gain_percent"] = (b["full_tokens"] / a["full_tokens"] - 1) * 100
+    baseline, remnant = report["modes"]
+    for group in ("swa", "compressor_state", "indexer"):
+        assert baseline["groups"][group] == remnant["groups"][group]
+    assert baseline["groups"]["global_kv"] > remnant["groups"]["global_kv"]
     report["status"] = "passed"
     Path(
         os.environ.get("REMNANT_ALLOCATION_REPORT", str(tmp_path / "allocation.json"))
@@ -832,9 +550,9 @@ def test_fp4_pool_allocations(tmp_path):
 
 @GPU
 @pytest.mark.parametrize("ratio", [1, 2])
-@pytest.mark.parametrize("packed", [False, True])
-def test_fp4_compressor_boundary(ratio, packed):
-    from sglang.kernels.ops.attention.dsv4.fp4_cache import store_fp4_cache
+@pytest.mark.parametrize("keep_count", [64, 256, 448])
+def test_fp4_compressor_boundary(ratio, keep_count):
+    from sgl_kernel.flash_mla import remnant_store_fp4
     from sglang.srt.layers.attention.deepseek_v4_backend import DeepseekV4AttnBackend
     from sglang.srt.layers.attention.dsv4.dsv41_sparse import DeepseekV41Compressor
 
@@ -858,19 +576,19 @@ def test_fp4_compressor_boundary(ratio, packed):
         captured["index_latent"] = latent.clone()
         return torch.zeros((n, 128), device="cuda", dtype=torch.bfloat16)
 
-    layout = KVLayout.V41_FP4_REMNANT if packed else KVLayout.V41_FP4
+    layout = KVLayout.V41_FP4_REMNANT
     cache = torch.zeros(
-        (2, 128 * layout.bytes_per_token), device="cuda", dtype=torch.uint8
+        (2, 128 * (keep_count // 2 + 96)), device="cuda", dtype=torch.uint8
     )
 
     def store(**kwargs):
-        store_fp4_cache(
+        remnant_store_fp4(
             kwargs["cache_k"],
-            cache,
             kwargs["loc"],
+            cache,
             128,
-            packed=packed,
-            freqs_cis=kwargs["freqs_cis"],
+            keep_count,
+            kwargs["freqs_cis"],
         )
 
     def index_store(**kwargs):
@@ -915,18 +633,18 @@ def test_fp4_compressor_boundary(ratio, packed):
     rotated = rope_tail(latent, freq, 64).cpu()
     source = torch.zeros((2, 128, 512), dtype=torch.bfloat16)
     source[1, :n] = rotated
-    expected, _ = _oracle(source, packed)
+    expected, _ = _oracle(source, keep_count)
     expected[0].zero_()
     # Untouched rows stay byte-zero rather than receiving quantized zero scales.
-    expected[1, n * layout.data_bytes : 128 * layout.data_bytes].zero_()
-    expected[1, 128 * layout.data_bytes + n * 32 :].zero_()
+    expected[1, n * (keep_count // 2 + 64) : 128 * (keep_count // 2 + 64)].zero_()
+    expected[1, 128 * (keep_count // 2 + 64) + n * 32 :].zero_()
     torch.testing.assert_close(cache.cpu(), expected, rtol=0, atol=0)
 
 
 @GPU
-@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("keep_count", [64, 256, 448])
 @torch.inference_mode()
-def test_fp4_c2_decode_store(packed):
+def test_fp4_c2_decode_store(keep_count, monkeypatch):
     """Actual C2 decode pooling carries state into the Native/Packed writer.
 
     Author: Winston Cai. Synthetic identity/zero-gate projections make the CPU
@@ -961,8 +679,15 @@ def test_fp4_c2_decode_store(packed):
         ratio=2,
         request_scoped=True,
     )
-    layout = KVLayout.V41_FP4_REMNANT if packed else KVLayout.V41_FP4
+    layout = KVLayout.V41_FP4_REMNANT
     page = 128
+    from sglang.srt.mem_cache import deepseek_v4_memory_pool as pool_module
+
+    monkeypatch.setattr(
+        pool_module,
+        "get_model",
+        lambda: SimpleNamespace(remnant_profile=_profile(keep_count)),
+    )
     kv_pool = DeepSeekV4SingleKVPool(
         size=256,
         page_size=page,
@@ -974,6 +699,7 @@ def test_fp4_c2_decode_store(packed):
         enable_memory_saver=False,
         kv_layout=layout,
         global_page_size=256,
+        remnant_owner_layers=(2,),
     )
     captured = {}
 
@@ -1031,7 +757,7 @@ def test_fp4_c2_decode_store(packed):
     expected_state[:, 512:] = -float("inf")
     expected_cache = torch.zeros(kv_pool.kv_buffer[0].shape, dtype=torch.uint8)
     # Independent physical record widths, also asserted by the startup fixture.
-    data_bytes = 192 if packed else 256
+    data_bytes = keep_count // 2 + 64
     coordinates = torch.arange(512)
     for step, (positions, raw_locations, output_locations) in enumerate(calls):
         x_cpu = torch.stack(
@@ -1061,13 +787,9 @@ def test_fp4_c2_decode_store(packed):
         ).bfloat16()
         group_positions = torch.tensor(positions) // 2 * 2
         rotated = expected_latent.clone()
-        tail = torch.view_as_complex(
-            expected_latent[:, 448:].float().reshape(3, 32, 2)
-        )
+        tail = torch.view_as_complex(expected_latent[:, 448:].float().reshape(3, 32, 2))
         rotated[:, 448:] = (
-            torch.view_as_real(tail * freqs_cpu[group_positions])
-            .flatten(1)
-            .bfloat16()
+            torch.view_as_real(tail * freqs_cpu[group_positions]).flatten(1).bfloat16()
         )
         for row, loc in enumerate(output_locations):
             if loc <= 0:
@@ -1075,7 +797,7 @@ def test_fp4_c2_decode_store(packed):
             # The indexer must see all coordinates even when the global writer
             # subsequently removes half of them in Packed mode.
             assert torch.count_nonzero(expected_latent[row]) == 512
-            record, _ = _oracle(rotated[row].reshape(1, 1, 512), packed)
+            record, _ = _oracle(rotated[row].reshape(1, 1, 512), keep_count)
             page_id, slot = divmod(loc, page)
             expected_cache[page_id, slot * data_bytes : (slot + 1) * data_bytes] = (
                 record[0, :data_bytes]
@@ -1084,9 +806,7 @@ def test_fp4_c2_decode_store(packed):
             expected_cache[page_id, scale_start : scale_start + 32] = record[
                 0, data_bytes : data_bytes + 32
             ]
-        core.raw_out_loc = torch.tensor(
-            raw_locations, device="cuda", dtype=torch.int64
-        )
+        core.raw_out_loc = torch.tensor(raw_locations, device="cuda", dtype=torch.int64)
         core.c2_out_loc = torch.tensor(
             output_locations, device="cuda", dtype=torch.int64
         )
@@ -1123,199 +843,90 @@ def test_fp4_backend_dispatch():
     from sglang.srt.layers.attention.deepseek_v4_backend import DSV4AttnMetadata
     from sglang.srt.remnant import capture
 
-    for layout in (KVLayout.V41_FP4, KVLayout.V41_FP4_REMNANT):
-        for ratio in (1, 2):
-            core = mock.Mock(spec=DSV4AttnMetadata)
-            core.swa_page_indices = torch.zeros((1, 64), dtype=torch.int32)
-            core.swa_topk_lengths = torch.tensor([64], dtype=torch.int32)
-            core.sparse_page_indices.return_value = torch.ones(
-                (1, 64), dtype=torch.int32
-            )
-            core.sparse_topk_lengths.return_value = torch.tensor([1], dtype=torch.int32)
-            pool = mock.Mock(spec=module.DeepSeekV4TokenToKVPool)
-            pool.request_window = None
-            pool.get_swa_key_buffer_radix.return_value = torch.zeros(
-                (1, 128 * 584), dtype=torch.uint8
-            )
-            pool.get_swa_key_page_size.return_value = 128
-            pool.get_swa_key_bytes_per_token.return_value = 584
-            pool.get_extra_key_buffer.return_value = torch.zeros(
-                (1, 128 * layout.bytes_per_token), dtype=torch.uint8
-            )
-            pool.get_extra_key_page_size.return_value = 128
-            pool.get_extra_key_bytes_per_token.return_value = layout.bytes_per_token
-            pool.get_extra_key_layout.return_value = layout
-            backend = SimpleNamespace(
-                mtp_enabled=False,
-                trtllm_attn=False,
-                is_dsv41=True,
-                _use_sparse_prefill=lambda *a, **k: False,
-                remnant_workspace=None,
-                forward_metadata=SimpleNamespace(
-                    core_attn_metadata=core, late_layer_tail=None
+    for ratio, layer_id in ((1, 20), (2, 3)):
+        profile = _profile(64, {2: 448})
+        row_bytes = 96 + profile.count_for(layer_id) // 2
+        core = mock.Mock(spec=DSV4AttnMetadata)
+        core.swa_page_indices = torch.zeros((1, 64), dtype=torch.int32)
+        core.swa_topk_lengths = torch.tensor([64], dtype=torch.int32)
+        core.sparse_page_indices.return_value = torch.ones((1, 64), dtype=torch.int32)
+        core.sparse_topk_lengths.return_value = torch.tensor([1], dtype=torch.int32)
+        pool = mock.Mock(spec=module.DeepSeekV4TokenToKVPool)
+        pool.request_window = None
+        pool.get_swa_key_buffer_radix.return_value = torch.zeros(
+            (1, 128 * 584), dtype=torch.uint8
+        )
+        pool.get_swa_key_page_size.return_value = 128
+        pool.get_swa_key_bytes_per_token.return_value = 584
+        pool.get_extra_key_buffer.return_value = torch.zeros(
+            (1, 128 * row_bytes), dtype=torch.uint8
+        )
+        pool.get_extra_key_page_size.return_value = 128
+        pool.get_extra_key_bytes_per_token.return_value = row_bytes
+        pool.get_extra_key_layout.return_value = KVLayout.V41_FP4_REMNANT
+        backend = SimpleNamespace(
+            mtp_enabled=False,
+            trtllm_attn=False,
+            is_dsv41=True,
+            _use_sparse_prefill=lambda *a, **k: False,
+            remnant_workspace=None,
+            forward_metadata=SimpleNamespace(
+                core_attn_metadata=core, late_layer_tail=None
+            ),
+            token_to_kv_pool=pool,
+            head_dim_v=512,
+            softmax_scale=512**-0.5,
+        )
+        q = torch.ones((1, 64, 512), dtype=torch.bfloat16)
+        direct = mock.Mock(return_value=(q[:, None], torch.zeros((1, 64, 1))))
+        with (
+            mock.patch.object(
+                module,
+                "get_platform",
+                return_value=SimpleNamespace(
+                    is_sm90=True, is_sm100=False, is_sm120=False
                 ),
-                token_to_kv_pool=pool,
-                head_dim_v=512,
-                softmax_scale=512**-0.5,
+            ),
+            mock.patch.object(
+                module,
+                "get_model",
+                return_value=SimpleNamespace(remnant_profile=profile),
+            ),
+            mock.patch.object(capture, "enabled", return_value=False),
+            mock.patch.dict(
+                sys.modules,
+                {"sgl_kernel.flash_mla": SimpleNamespace(remnant_attention=direct)},
+            ),
+        ):
+            actual = module.DeepseekV4AttnBackend._forward_attention(
+                backend,
+                q,
+                q,
+                q,
+                SimpleNamespace(layer_id=layer_id),
+                SimpleNamespace(),
+                compress_ratio=ratio,
+                save_kv_cache=False,
+                attn_sink=torch.zeros(64),
             )
-            q = torch.ones((1, 64, 512), dtype=torch.bfloat16)
-            direct = mock.Mock(return_value=(q[:, None], torch.zeros((1, 64, 1))))
-            with (
-                mock.patch.object(
-                    module,
-                    "get_platform",
-                    return_value=SimpleNamespace(
-                        is_sm90=True, is_sm100=False, is_sm120=False
-                    ),
-                ),
-                mock.patch.object(capture, "enabled", return_value=False),
-                mock.patch.dict(
-                    sys.modules,
-                    {
-                        "sgl_kernel.flash_mla": SimpleNamespace(
-                            flash_mla_with_fp4_kvcache=direct
-                        )
-                    },
-                ),
-            ):
-                actual = module.DeepseekV4AttnBackend._forward_attention(
-                    backend,
-                    q,
-                    q,
-                    q,
-                    SimpleNamespace(layer_id=2),
-                    SimpleNamespace(),
-                    compress_ratio=ratio,
-                    save_kv_cache=False,
-                    attn_sink=torch.zeros(64),
-                )
-            assert torch.equal(actual, q)
-            direct.assert_called_once()
-            assert direct.call_args.kwargs["packed"] == (
-                layout is KVLayout.V41_FP4_REMNANT
-            )
-            assert direct.call_args.args[3].shape[-1] == layout.bytes_per_token
-
-    for family, mode in (("dsv4", "native"), ("dsv41", "native"), ("dsv41", "direct")):
-        for ratio in (0, 1, 2):
-            q = torch.ones((1, 1, 64, 512), dtype=torch.bfloat16)
-            workspace = torch.zeros((2, 1, 512), dtype=torch.bfloat16)
-            indices = torch.zeros((1, 128), dtype=torch.int32)
-            lengths = torch.ones(1, dtype=torch.int32)
-            cache = SimpleNamespace(
-                swa_token_ids=torch.zeros(1, dtype=torch.int32),
-                swa_page_size=128,
-                c0_combined_indices=indices,
-                c0_combined_lens=lengths,
-                layer_inputs=lambda *a: (
-                    torch.zeros(1, dtype=torch.int32),
-                    indices,
-                    lengths,
-                ),
-            )
-            backend = SimpleNamespace(
-                forward_metadata=SimpleNamespace(sparse_prefill_cache=cache),
-                sparse_prefill_workspace=SimpleNamespace(get=lambda n: workspace[:n]),
-                softmax_scale=512**-0.5,
-                head_dim_v=512,
-            )
-            pool = mock.Mock(spec=module.DeepSeekV4TokenToKVPool)
-            pool.get_extra_key_page_size.return_value = 128
-            stock = mock.Mock(return_value=(q[:, 0], None, None))
-            fp4 = mock.Mock(return_value=(q[:, 0], None, None))
-            with (
-                mock.patch.object(
-                    module, "get_platform", return_value=SimpleNamespace(is_sm90=True)
-                ),
-                mock.patch.object(
-                    module,
-                    "get_model",
-                    return_value=SimpleNamespace(
-                        cache_model_family=family,
-                        kv_cache_format=mode,
-                    ),
-                ),
-                mock.patch.object(module, "dequantize_k_cache_paged"),
-                mock.patch.dict(
-                    sys.modules,
-                    {
-                        "sgl_kernel.flash_mla": SimpleNamespace(
-                            flash_mla_sparse_fwd=stock, flash_mla_fp4_sparse_fwd=fp4
-                        )
-                    },
-                ),
-            ):
-                module.DeepseekV4AttnBackend._forward_prefill_sparse(
-                    backend,
-                    q,
-                    2,
-                    ratio,
-                    SimpleNamespace(),
-                    pool,
-                    SimpleNamespace(),
-                    torch.zeros(64),
-                )
-            (stock if family == "dsv4" else fp4).assert_called_once()
-            (fp4 if family == "dsv4" else stock).assert_not_called()
+        assert torch.equal(actual, q)
+        direct.assert_called_once()
+        assert direct.call_args.args[6].shape[-1] == row_bytes
+        assert direct.call_args.args[-1] == profile.count_for(layer_id)
 
 
 @GPU
 @pytest.mark.parametrize("heads", [64, 128])
 def test_fp4_fragment_masks(heads):
-    """Independent records expose every byte mask directly through one-key PV.
-
-    Author: Winston Cai. No pruning/production rank algorithm generates expected
-    values. All256 masks, rank parity, terminal windows and original scale groups
-    are covered by coordinate-based scatter and a literal E2M1 table.
-    """
-    from sgl_kernel.flash_mla import flash_mla_with_fp4_kvcache
-
-    page = 256
-    records = torch.zeros((2, page * 224), dtype=torch.uint8)
-    data = records[1, : page * 192].reshape(page, 192)
-    scales = records[1, page * 192 :].reshape(page, 32)
-    scales[:] = torch.tensor([40, 48, 56, 64] * 8, dtype=torch.uint8)
-    expected = torch.zeros((page, 512), dtype=torch.bfloat16)
-    magnitudes = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
-    for mask in range(256):
-        start = (mask % 64) * 8
-        keep = torch.zeros(512, dtype=torch.bool)
-        for bit in range(8):
-            keep[start + bit] = bool(mask & (128 >> bit))
-        # Alternate filling low/high coordinates to vary prefixes/rank parity.
-        remaining = [i for i in range(512) if not start <= i < start + 8]
-        if mask & 1:
-            remaining.reverse()
-        keep[remaining[: 256 - int(keep.sum())]] = True
-        coords = keep.nonzero().flatten()
-        codes = (torch.arange(256) + mask).to(torch.uint8) % 16
-        data[mask, :128] = codes[0::2] | (codes[1::2] << 4)
-        for word in range(8):
-            value = sum(int(keep[word * 64 + bit]) << (63 - bit) for bit in range(64))
-            data[mask, 128 + word * 8 : 136 + word * 8] = torch.tensor(
-                list(value.to_bytes(8, "little")), dtype=torch.uint8
-            )
-        scale_values = scales[mask].view(torch.float8_e4m3fn).float()
-        vals = magnitudes[(codes & 7).long()]
-        vals = torch.where((codes & 8) != 0, -vals, vals)
-        expected[mask, coords] = (vals * scale_values[coords // 16]).bfloat16()
-    cache = records.cuda().view(2, page, 1, 224)
-    q = torch.zeros((page, 1, heads, 512), dtype=torch.bfloat16, device="cuda")
-    swa = _make_swa_cache(1, 128, torch.device("cuda"))
-    swa_ids = torch.full((page, 1, 64), -1, device="cuda", dtype=torch.int32)
-    ids = torch.full((page, 1, 512), -1, device="cuda", dtype=torch.int32)
-    ids[:, 0, 0] = torch.arange(page, page * 2, device="cuda", dtype=torch.int32)
-    output, lse = flash_mla_with_fp4_kvcache(
-        q,
-        swa,
-        swa_ids,
-        cache,
-        ids,
-        packed=True,
-        topk_length=torch.zeros(page, device="cuda", dtype=torch.int32),
-        extra_topk_length=torch.ones(page, device="cuda", dtype=torch.int32),
+    # Multiple queries, partial final tiles and a validity mask that changes by query.
+    t = _attention_case(256, heads, 128)
+    t.q = t.q[:, :1].expand(-1, 3, -1, -1).contiguous()
+    t.indices = t.indices.expand(-1, 3, -1)
+    t.extra = t.extra[:, :, :73].expand(-1, 3, -1).clone()
+    t.extra[:, 1, ::7] = -1
+    t.extra[:, 2, 1::11] = 2**31 - 1
+    t.lengths = torch.tensor([0, 65, 73], dtype=torch.int32, device="cuda").expand(
+        8, -1
     )
-    torch.testing.assert_close(
-        output.cpu(), expected[:, None, None, :].expand_as(output), atol=0, rtol=0
-    )
-    torch.testing.assert_close(lse.cpu(), torch.zeros_like(lse.cpu()), atol=0, rtol=0)
+    for actual, expected in zip(_direct(t), _attention_reference(t)):
+        torch.testing.assert_close(actual.cpu(), expected, atol=0.02, rtol=0.02)

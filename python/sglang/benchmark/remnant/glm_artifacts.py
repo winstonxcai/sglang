@@ -2,7 +2,7 @@
 
 Author: Winston Cai.
 
-Run with explicit TRITON_CACHE_DIR, TILELANG_CACHE_DIR and
+Run with explicit TILELANG_CACHE_DIR and
 REMNANT_GLM_COMPILE_MANIFEST paths:
     python -m sglang.benchmark.remnant.glm_artifacts
 No CUDA tensors or device context are created. The resulting manifest includes
@@ -31,6 +31,7 @@ class PartialVariant(TypedDict):
     heads: int
     inner: int
     packed: bool
+    keep_count: NotRequired[int]
     block_i: NotRequired[int]
     source_sha256: str
     cubin_path: NotRequired[str]
@@ -43,7 +44,7 @@ class PartialVariant(TypedDict):
 class CompileManifest(TypedDict):
     attention_scale: float
     precompile_workers: int
-    triton: list[str]
+    tilelang_producers: dict[str, str]
     tilelang: list[PartialVariant]
     cache_files: dict[str, str]
 
@@ -122,31 +123,35 @@ def compile_sm90_variant(case: tuple[int, int, int]) -> list[PartialVariant]:
         sparse_mla_fwd_decode_partial_fp8,
     )
 
+    from sglang.kernels.ops.attention.dsa.remnant import remnant_partial
+
     heads, inner, block_i = case
     variants = []
-    for packed in ((False, True) if block_i == 32 else (True,)):
-        kernel = sparse_mla_fwd_decode_partial_fp8(
-            heads,
-            512,
-            0,
-            2112,
-            packed=packed,
-            sm_scale=ATTENTION_SCALE,
-            block_I=block_i,
-            inner_iter=inner,
-            threads=128,
+    params = dict(
+        sm_scale=ATTENTION_SCALE, block_I=block_i, inner_iter=inner, threads=128
+    )
+    counts = range(64, 449, 64) if case == (8, 1, 32) else (256,)
+    kernels = [
+        (count, remnant_partial(heads, 2112, keep_count=count, **params))
+        for count in counts
+    ]
+    if block_i == 32:
+        kernels.append(
+            (None, sparse_mla_fwd_decode_partial_fp8(heads, 512, 0, 2112, **params))
         )
-        variants.append(
-            dict(
-                heads=heads,
-                inner=inner,
-                packed=packed,
-                block_i=block_i,
-                source_sha256=hashlib.sha256(
-                    kernel.get_kernel_source().encode()
-                ).hexdigest(),
-            )
+    for count, kernel in kernels:
+        variant = PartialVariant(
+            heads=heads,
+            inner=inner,
+            packed=count is not None,
+            block_i=block_i,
+            source_sha256=hashlib.sha256(
+                kernel.get_kernel_source().encode()
+            ).hexdigest(),
         )
+        if count is not None:
+            variant["keep_count"] = count
+        variants.append(variant)
     sparse_mla_fwd_decode_combine(
         heads, 512, ((2112 + block_i * inner - 1) // (block_i * inner)) * block_i,
         head_per_block=4, block_I=block_i, threads=128,
@@ -157,7 +162,6 @@ def compile_sm90_variant(case: tuple[int, int, int]) -> list[PartialVariant]:
 def precompile_sm90() -> None:
     """Build exact CPU artifacts without allocating a CUDA tensor or context."""
     required = (
-        "TRITON_CACHE_DIR",
         "TILELANG_CACHE_DIR",
         "REMNANT_GLM_COMPILE_MANIFEST",
     )
@@ -172,13 +176,16 @@ def precompile_sm90() -> None:
     import multiprocessing
     from concurrent.futures import ProcessPoolExecutor
 
-    from sglang.srt.remnant.glm import compile_kernels
-
-    store, unpack = compile_kernels()
+    from sglang.kernels.ops.attention.dsa.remnant import remnant_store
     artifacts: CompileManifest = {
         "attention_scale": ATTENTION_SCALE,
         "precompile_workers": 4,
-        "triton": [store.hash, unpack.hash],
+        "tilelang_producers": {
+            str(count): hashlib.sha256(
+                remnant_store(count).get_kernel_source().encode()
+            ).hexdigest()
+            for count in range(64, 449, 64)
+        },
         "tilelang": [],
     }
     cases = [(heads, inner, 32) for heads in (8, 16, 32, 64) for inner in (1, 2, 33, 66)]
@@ -198,11 +205,7 @@ def precompile_sm90() -> None:
     packed_loader_probe()(8388610)
     artifacts["cache_files"] = {
         str(path): hashlib.sha256(path.read_bytes()).hexdigest()
-        for root in (
-            Path(os.environ["TRITON_CACHE_DIR"]),
-            Path(os.environ["TILELANG_CACHE_DIR"]),
-        )
-        for path in sorted(root.rglob("*"))
+        for path in sorted(Path(os.environ["TILELANG_CACHE_DIR"]).rglob("*"))
         if path.is_file()
     }
     bind_partial_launch_metadata(artifacts)

@@ -10,30 +10,25 @@ import torch
 from sglang.srt.mem_cache.memory_pool import (
     GPU_MEMORY_TYPE_KV_CACHE,
     DSATokenToKVPool,
-    MLATokenToKVPool,
 )
 
 from .glm import PackedCache, normalize_and_store
-from .glm_config import (
-    BITMAP_WORDS,
-    KEEP_COUNT,
-    LATENT_DIM,
-    MAX_QUERY_CHUNK,
-    SELECTION_COLUMNS,
-)
+from .glm_config import BITMAP_WORDS, LATENT_DIM
 
 
 class GLMPackedTokenToKVPool(DSATokenToKVPool):
     glm_packed = True
 
-    def __init__(self, *args, implementation="direct", **kwargs):
-        # Internal Adapter fixtures explicitly own their reconstruction workspace.
-        if implementation not in ("direct", "adapter"):
-            raise ValueError(f"Unsupported internal GLM reader: {implementation}")
-        self.implementation = implementation
+    def __init__(self, *args, keep_counts: tuple[int, ...], **kwargs):
+        # HybridLinearKVPool maps absolute MLA layer IDs to local pool ordinals.
+        self.keep_counts = keep_counts
         super().__init__(*args, **kwargs)
 
     def _create_buffers(self) -> None:
+        if len(self.keep_counts) != self.layer_num or any(
+            count not in range(64, 449, 64) for count in self.keep_counts
+        ):
+            raise ValueError("GLM Remnant needs a valid count for each local MLA layer")
         if (self.dtype, self.kv_lora_rank, self.qk_rope_head_dim) != (
             torch.float8_e4m3fn,
             LATENT_DIM,
@@ -52,11 +47,11 @@ class GLMPackedTokenToKVPool(DSATokenToKVPool):
             ):
                 self.kv_buffer = [
                     torch.zeros(
-                        (self.size + self.page_size, KEEP_COUNT),
+                        (self.size + self.page_size, keep_count),
                         dtype=torch.uint8,
                         device=self.device,
                     )
-                    for _ in range(self.layer_num)
+                    for keep_count in self.keep_counts
                 ]
                 self.bitmap_buffer = [
                     torch.zeros(
@@ -66,24 +61,12 @@ class GLMPackedTokenToKVPool(DSATokenToKVPool):
                     )
                     for _ in range(self.layer_num)
                 ]
-                # One shared Adapter scratch, reused serially by all MLA layers.
-                self.adapter_workspace = (
-                    torch.empty(
-                        (MAX_QUERY_CHUNK * SELECTION_COLUMNS, LATENT_DIM),
-                        dtype=torch.uint8,
-                        device=self.device,
-                    )
-                    if self.implementation == "adapter"
-                    else None
-                )
 
     def get_glm_packed_buffer(self, layer_id: int) -> PackedCache:
         i = layer_id - self.start_layer
         return PackedCache(
             self.kv_buffer[i],
             self.bitmap_buffer[i],
-            self.adapter_workspace,
-            self.implementation,
         )
 
     def normalize_and_store_glm(
@@ -96,8 +79,9 @@ class GLMPackedTokenToKVPool(DSATokenToKVPool):
         cache = self.get_glm_packed_buffer(layer_id)
         # Native reserves slot zero for padded tokens. Several padded rows may
         # share it; suppress their writes rather than racing on bitmap words.
-        write_loc = loc.masked_fill(loc == 0, -1)
-        return normalize_and_store(raw, norm, write_loc, cache.values, cache.bitmaps)
+        return normalize_and_store(
+            raw, norm, loc, cache.values, cache.bitmaps, first_slot=1
+        )
 
     def get_key_buffer(self, layer_id):
         raise RuntimeError(
@@ -134,7 +118,10 @@ class GLMPackedTokenToKVPool(DSATokenToKVPool):
                 raise ValueError(
                     "GLM Packed relocation needs valid aligned complete pages"
                 )
-        MLATokenToKVPool.move_kv_cache(self, tgt_loc, src_loc)
+        # Payload rows have layer-specific widths. Gather before each write to
+        # handle overlapping source and target pages.
+        for values in self.kv_buffer:
+            values[tgt_loc.long()] = values[src_loc.long()]
         self.index_key_cache.move(
             tgt_loc[:: self.page_size] // self.page_size,
             src_loc[:: self.page_size] // self.page_size,
@@ -164,4 +151,3 @@ class GLMPackedTokenToKVPool(DSATokenToKVPool):
     def _clear_buffers(self) -> None:
         super()._clear_buffers()
         del self.bitmap_buffer
-        self.adapter_workspace = None

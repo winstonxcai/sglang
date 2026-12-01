@@ -115,7 +115,29 @@ class ConfigArgumentMerger:
 
         try:
             with open(file_path, "r") as file:
-                config_data = yaml.safe_load(file)
+                # Author: Winston Cai. Validate owner IDs before PyYAML can
+                # silently overwrite a duplicate key in a block mapping.
+                loader = yaml.SafeLoader(file)
+                try:
+                    node = loader.get_single_node()
+                    if isinstance(node, yaml.MappingNode):
+                        for key, value in node.value:
+                            if key.value == "kv-cache-layer-keep-counts" and isinstance(
+                                value, yaml.MappingNode
+                            ):
+                                ids = set()
+                                for owner, _ in value.value:
+                                    layer = loader.construct_object(owner)
+                                    if layer in ids:
+                                        raise ValueError(
+                                            f"duplicate Remnant layer ID {layer!r}"
+                                        )
+                                    ids.add(layer)
+                    config_data = (
+                        loader.construct_document(node) if node is not None else None
+                    )
+                finally:
+                    loader.dispose()
         except Exception as e:
             logger.error(f"Failed to read config file {file_path}: {e}")
             raise

@@ -482,3 +482,59 @@ def flash_mla_with_fp4_kvcache(
         scale,
     )
     return out, lse
+
+
+def remnant_store_c4(latent, norm_weight, norm_eps, plan, locations, decode, buffers):
+    """Write caller-owned C4 value, bitmap and scale planes on the current stream."""
+    if _flashmla_import_error is not None:
+        raise _IMPORT_ERROR from _flashmla_import_error
+    return torch.ops.flashmla_remnant.store_c4(
+        latent, norm_weight, norm_eps, plan, locations, decode, *buffers
+    )
+
+
+def remnant_store_fp4(latent, locations, pages, page_size, count, freqs_cis=None):
+    """Write post-RoPE FP4 rows into one V4.1 cache owner's paged storage."""
+    if _flashmla_import_error is not None:
+        raise _IMPORT_ERROR from _flashmla_import_error
+    freqs = None if freqs_cis is None else torch.view_as_real(freqs_cis)
+    return torch.ops.flashmla_remnant.store_fp4(
+        latent, locations, pages, page_size, count, freqs
+    )
+
+
+def remnant_attention(
+    q,
+    swa,
+    swa_ids,
+    swa_lengths,
+    extra_ids,
+    extra_lengths,
+    extra,
+    bitmap,
+    scales,
+    raw_ids,
+    freqs,
+    sink,
+    scale,
+    keep_count,
+):
+    """Run packed prefill or decode with physical cache IDs and separate RoPE positions."""
+    if _flashmla_import_error is not None:
+        raise _IMPORT_ERROR from _flashmla_import_error
+    return torch.ops.flashmla_remnant.attention(
+        q,
+        swa.view(torch.uint8),
+        swa_ids,
+        swa_lengths,
+        extra_ids,
+        extra_lengths,
+        extra.view(torch.uint8),
+        bitmap,
+        scales,
+        raw_ids,
+        freqs,
+        sink,
+        scale,
+        keep_count,
+    )
