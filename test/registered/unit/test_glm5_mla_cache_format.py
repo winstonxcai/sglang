@@ -132,6 +132,14 @@ def test_rejects_other_models():
         )
 
 
+def test_glm_text_only_checkpoint_without_vision_tower():
+    config.validate(
+        args(),
+        SimpleNamespace(text_config=MODEL, vision_config=None),
+        model_dtype="bfloat16",
+    )
+
+
 def test_multimodal_checkpoint_requires_text_only_launch():
     multimodal = SimpleNamespace(text_config=MODEL, vision_config=object())
     with pytest.raises(ValueError, match="language-model-only"):
