@@ -6,6 +6,7 @@ Author: Winston Cai.
 import argparse
 import ast
 import importlib.util
+import os
 import pickle
 import runpy
 import sys
@@ -475,8 +476,9 @@ def test_hopper_global_cache_layout(mode, expected):
 
 
 def test_parent_launchers():
-    launcher = ROOT.parents[1] / "scripts/local/test_cache_launcher.py"
-    if not launcher.exists():
+    prepared = os.environ.get("REMNANT_PARENT_LAUNCHER_TEST")
+    launcher = Path(prepared) if prepared else ROOT.parents[1] / "scripts/local/test_cache_launcher.py"
+    if not prepared and not launcher.exists():
         pytest.skip("launcher belongs to the flash-optimizations parent checkout")
     runpy.run_path(str(launcher))["test_cache_launcher"]()
 
