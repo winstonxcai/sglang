@@ -30,7 +30,8 @@ PREFILL_SMALL_PROTOCOL = "remnant-glm-prefill-small-v2"
 UPSTREAM_PROTOCOL = "remnant-glm-upstream-decode-v2"
 UPSTREAM_SUITE = "glm-upstream-decode"
 C24_SUITE = "glm-c24"
-C24_PROTOCOL = "remnant-glm-c24-v1"
+C24_PROTOCOL = "remnant-glm-c24-v2"
+C24_INITIALIZATION = "reference-packed-v1; unselected backing rows zero"
 PROTOCOLS = {
     "all": PROTOCOL,
     "decode": DECODE_PROTOCOL,
@@ -483,8 +484,15 @@ class Fixture:
                 # Assignment scatters to backing storage; advanced-index copy_
                 # would mutate a temporary. Both paths consume identical raw rows.
                 baseline[loc] = norm(raw).to(torch.float8_e4m3fn).view(torch.uint8)
-                normalized = normalize_and_store(raw, norm, loc, values, bitmap)
+                normalized = None
+                if not c24:
+                    normalized = normalize_and_store(raw, norm, loc, values, bitmap)
                 mask, expected_values, words, dense = packed_reference(raw, norm)
+                if c24:
+                    # Time the readers on exact reference rows. The producer has
+                    # its own preflight graph checks and stays outside timing.
+                    values[loc] = expected_values
+                    bitmap.view(torch.int64)[loc] = words
                 actual_values = values[loc]
                 actual_words = bitmap.view(torch.int64)[loc]
                 values_match = torch.equal(actual_values, expected_values)
@@ -493,7 +501,7 @@ class Fixture:
                     value_mismatches = int((actual_values != expected_values).sum())
                     word_mismatches = int((actual_words != words).sum())
                     stored_from_normalized = None
-                    if words_match:
+                    if words_match and normalized is not None:
                         # A matching bitmap makes ranks comparable. This
                         # separates normalization from FP8 conversion and store.
                         normalized_values = normalized.to(torch.float8_e4m3fn)
@@ -518,7 +526,10 @@ class Fixture:
         del selections, locations_by_bank, norm
         self.identity = dict(
             common_inputs_sha256=self.digest.hexdigest(),
-            initialization="selected-physical-union-v1; unselected backing rows zero",
+            initialization=(
+                C24_INITIALIZATION if c24
+                else "selected-physical-union-v1; unselected backing rows zero"
+            ),
             initialized_rows_per_bank=touched,
             banks=self.banks,
             l2_bytes=self.l2,
@@ -976,6 +987,7 @@ def validate_timing(payload: dict, *, prefix: bool = False) -> None:
         if protocol == C24_PROTOCOL and (
             fixture.get("changing_input_replay") != "passed"
             or fixture.get("path_geometry") != c24_geometry(definition.phase)
+            or fixture.get("initialization") != C24_INITIALIZATION
             or "H200" not in payload.get("source", {}).get("device", "")
         ):
             raise RuntimeError(f"Invalid C24 graph/device geometry: {case['name']}")

@@ -2255,7 +2255,7 @@ def test_glm_upstream_compile_artifacts_are_bound(tmp_path):
 
 def test_glm_c24_matrix_and_timing_contract():
     protocol, modes, matrix = glm.experiment("glm-c24", "all")
-    assert protocol == "remnant-glm-c24-v1"
+    assert protocol == "remnant-glm-c24-v2"
     assert modes == ("baseline", "remnant")
     assert [(c.phase, c.queries, c.tail, c.policy) for c in matrix] == [
         ("prefill", 2048, 0, "warm"),
@@ -2287,6 +2287,7 @@ def test_glm_c24_matrix_and_timing_contract():
                 "selected_rows_per_bank": [1] * banks,
                 "l2_bytes": 200,
                 "path_geometry": glm.c24_geometry(case.phase),
+                "initialization": glm.C24_INITIALIZATION,
             },
         })
     glm.validate_timing(payload)
