@@ -26,11 +26,22 @@ concurrency 24, with 131,072 input and 8,192 output tokens per request. Freeze
 the prompt IDs, cache budget, KDA reservation, graph settings, and 2,048-token
 prefill chunk size across both arms. Use 256 retained coordinates for Remnant.
 
-First measure the current serving cache writer and TileLang reader separately
-on one H200 with 16 local heads. Cover 2,048-query prefill at early and late
-positions in a long prompt and batch-24 decode. Check reconstructed FP8 bytes,
-attention parity against the reference for each format, and changing-input graph
-replay. Use those results to select which Packed optimizations to port.
+The `glm-c24` suite compares complete Native and optimized Packed attention
+on one H200 with 16 local heads. It runs Q2048 prefill at tail phase 0, B24
+decode with 0 and 3 live tails, then Q8192 prefill at tail phase 0. Each shape
+and tail pair runs warm then rotating, for eight cases over the historical
+128K-prefix fixtures. Prefill tails cycle through 0–3 within each chunk.
+GPU event timing includes query conversion, partial attention, and any
+combine. Cache writes and index selection are outside the timed calls.
+
+Use the prepared C24 image with the upstream source export and exact SM90a
+artifacts bound in its build manifest. The maintained Modal runner checks
+the artifacts and runs the focused numerical and graph probes before timing.
+
+```bash
+python benchmark/remnant/microbench.py --model-family glm53 --suite glm-c24 \
+  --output /path/to/unique-run/timing --max-seconds 720
+```
 
 For serving acceptance, compare fresh paired runs and report prefill input
 tokens/s, batch-24 decode output tokens/s, and end-to-end output tokens/s.
@@ -39,7 +50,7 @@ the pair if run-to-run variation leaves parity unresolved. The single-GPU
 measurements diagnose the kernel path. The four-GPU pair establishes serving
 parity for this workload.
 
-The candidate kernels are available for the focused graph regression in
+The candidate kernels also run in the focused graph regression in
 `test/registered/attention/unittests/test_glm5_remnant.py` under
 `test_c24_candidate_changing_input_graph`. Tile32 prefill uses the coalesced
 loader from SGLang `d8bce2ff` and trims the empty tile suffix and singleton

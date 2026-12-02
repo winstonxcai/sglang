@@ -29,6 +29,8 @@ PREFILL_PROTOCOL = "remnant-glm-prefill-v2"
 PREFILL_SMALL_PROTOCOL = "remnant-glm-prefill-small-v2"
 UPSTREAM_PROTOCOL = "remnant-glm-upstream-decode-v2"
 UPSTREAM_SUITE = "glm-upstream-decode"
+C24_SUITE = "glm-c24"
+C24_PROTOCOL = "remnant-glm-c24-v1"
 PROTOCOLS = {
     "all": PROTOCOL,
     "decode": DECODE_PROTOCOL,
@@ -96,6 +98,20 @@ def cases(phase_scope: str = "all") -> list[Case]:
 
 def experiment(suite: str, phase: str) -> tuple[str, tuple[str, str], list[Case]]:
     """Keep the pristine upstream experiment distinct from historical matrices."""
+    if suite == C24_SUITE:
+        if phase != "all":
+            raise ValueError("glm-c24 requires --phase all")
+        matrix = [
+            Case(stage, 16, queries, tail, "independent", policy)
+            for stage, queries, tails in (
+                ("prefill", 2048, (0,)),
+                ("decode", 24, (0, 3)),
+                ("prefill", 8192, (0,)),
+            )
+            for tail in tails
+            for policy in ("warm", "rotating")
+        ]
+        return C24_PROTOCOL, MODES, matrix
     if suite == UPSTREAM_SUITE:
         if phase != "decode":
             raise ValueError("glm-upstream-decode requires --phase decode")
@@ -107,6 +123,22 @@ def experiment(suite: str, phase: str) -> tuple[str, tuple[str, str], list[Case]
     if suite != "glm-attention":
         raise ValueError(f"Unsupported GLM suite: {suite}")
     return PROTOCOLS[phase], MODES, cases(phase)
+
+
+def c24_geometry(stage: str) -> dict:
+    if stage == "prefill":
+        return {
+            "baseline": dict(tile_rows=32, inner_iter=66, partial_groups=1),
+            "remnant": dict(
+                tile_rows=32, inner_iter=66, partial_groups=1, combine="direct_return"
+            ),
+        }
+    return {
+        "baseline": dict(tile_rows=32, inner_iter=2, partial_groups=33),
+        "remnant": dict(
+            tile_rows=64, inner_iter=3, partial_groups=11, combine_columns=512
+        ),
+    }
 
 
 def case_seed(case: Case, bank: int = 0) -> int:
@@ -223,7 +255,9 @@ def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--model-family", choices=("glm53",), default="glm53")
     p.add_argument(
-        "--suite", choices=("glm-attention", UPSTREAM_SUITE), default="glm-attention"
+        "--suite",
+        choices=("glm-attention", UPSTREAM_SUITE, C24_SUITE),
+        default="glm-attention",
     )
     p.add_argument("--phase", choices=tuple(PROTOCOLS), default="all")
     p.add_argument("--packed-prefill-tile", type=int, choices=(32, 64, 128), default=32)
@@ -349,8 +383,10 @@ class Fixture:
         packed_prefill_tile: int = 32,
         gpu_family: str = "H100",
         upstream: bool = False,
+        c24: bool = False,
     ):
         self.upstream = upstream
+        self.c24 = c24
         self.packed_prefill_tile = packed_prefill_tile
         import torch
 
@@ -397,7 +433,9 @@ class Fixture:
             torch.cuda.get_device_properties(0).multi_processor_count,
             1,
         )
-        if upstream and inner not in (1, 2):
+        if c24 and inner != c24_geometry(case.phase)["baseline"]["inner_iter"]:
+            raise RuntimeError(f"{case.name}: unexpected H200 baseline split {inner}")
+        if upstream and not c24 and inner not in (1, 2):
             raise RuntimeError(
                 f"Unprepared H200 decode split: {inner}; refusing GPU compilation"
             )
@@ -490,6 +528,8 @@ class Fixture:
         )
         self.graphs = {}
         self.outputs = {}
+        if c24:
+            self.identity["path_geometry"] = c24_geometry(case.phase)
         self.validate()
 
     @property
@@ -521,6 +561,17 @@ class Fixture:
         if mode != "remnant":
             raise ValueError(f"Unsupported GLM mode {mode}")
         cache = self.packed[bank]
+        if getattr(self, "c24", False):
+            args = (self.q, cache.values, cache.bitmaps, self.ids[bank], SCALE)
+            if self.case.phase == "decode":
+                from sglang.kernels.ops.attention.dsa.remnant_wgmma import (
+                    remnant_wgmma_decode,
+                )
+
+                return remnant_wgmma_decode(*args)
+            from sglang.kernels.ops.attention.dsa.remnant import remnant_attention
+
+            return remnant_attention(*args, fast_prefill=True)
         if self.packed_prefill_tile == 32:
             return attention(self.q, cache, self.ids[bank], SCALE)
         from sglang.kernels.ops.attention.dsa.remnant import remnant_attention
@@ -741,6 +792,9 @@ def benchmark_source_hashes(root: Path) -> dict[str, str]:
         "benchmark/remnant/glm_upstream.py",
         "benchmark/remnant/timing.py",
         "benchmark/remnant/cases.py",
+        "kernels/ops/attention/dsa/remnant_wgmma.py",
+        "kernels/jit/include/sgl_kernel/glm_wgmma_query.cuh",
+        "kernels/jit/include/sgl_kernel/glm_wgmma_pv.cuh",
         "srt/remnant/config.py",
         "srt/remnant/glm_config.py",
         "srt/remnant/bitmap.py",
@@ -875,7 +929,7 @@ def _summary_function() -> Callable[[list[float]], dict]:
 def validate_timing(payload: dict, *, prefix: bool = False) -> None:
     phase = payload.get("phase", "all")
     protocol, modes, expected = experiment(payload.get("suite", "glm-attention"), phase)
-    if protocol == UPSTREAM_PROTOCOL:
+    if protocol in (UPSTREAM_PROTOCOL, C24_PROTOCOL):
         metadata = _cpu_contract("glm_upstream").identity()
         if payload.get("source", {}).get("upstream") != metadata:
             raise RuntimeError("Missing pristine upstream baseline identity")
@@ -902,6 +956,12 @@ def validate_timing(payload: dict, *, prefix: bool = False) -> None:
         ):
             raise RuntimeError(f"Incomplete GLM case {case['name']}")
         fixture = case["fixture"]
+        if protocol == C24_PROTOCOL and (
+            fixture.get("changing_input_replay") != "passed"
+            or fixture.get("path_geometry") != c24_geometry(definition.phase)
+            or "H200" not in payload.get("source", {}).get("device", "")
+        ):
+            raise RuntimeError(f"Invalid C24 graph/device geometry: {case['name']}")
         if protocol == UPSTREAM_PROTOCOL:
             inner = 1 if definition.queries == 1 else 2
             geometry = {
@@ -1010,6 +1070,10 @@ def resume_prefix(
         _cpu_contract("glm_upstream").verify_compilation(
             source["compiled_build"].get("upstream_compile") or {}
         )
+    elif suite == C24_SUITE:
+        _cpu_contract("glm_upstream").verify_c24_files(
+            source["compiled_build"].get("c24_compile", {})
+        )
     records = list(previous.get("cases", []))
     # A killed/failed final case has no accepted measurement. Interior failures
     # are never skipped or converted into coverage.
@@ -1056,7 +1120,8 @@ def weighted_overhead(records: list[dict]) -> dict:
 def main() -> None:
     args = parser().parse_args()
     protocol, modes, matrix = experiment(args.suite, args.phase)
-    upstream = args.suite == UPSTREAM_SUITE
+    c24 = args.suite == C24_SUITE
+    upstream = args.suite in (UPSTREAM_SUITE, C24_SUITE)
     if upstream and args.packed_prefill_tile != 32:
         raise ValueError("Upstream decode requires the 32-row production Remnant tile")
     if args.phase == "prefill":
@@ -1107,13 +1172,19 @@ def main() -> None:
         from sglang.benchmark.remnant.glm_upstream import (
             identity,
             load_baseline,
+            verify_c24_compilation,
             verify_compilation,
         )
 
         module = load_baseline()
-        verify_compilation(
-            payload["source"]["compiled_build"].get("upstream_compile", {})
-        )
+        if c24:
+            verify_c24_compilation(
+                payload["source"]["compiled_build"].get("c24_compile", {})
+            )
+        else:
+            verify_compilation(
+                payload["source"]["compiled_build"].get("upstream_compile", {})
+            )
         payload["source"]["upstream"] = identity()
         payload["source"]["upstream_module_path"] = module.__file__
     if args.resume:
@@ -1147,6 +1218,7 @@ def main() -> None:
                     if upstream or args.phase in ("prefill", "prefill-small")
                     else "H100",
                     upstream=upstream,
+                    c24=c24,
                 )
                 record["fixture"] = fixture.identity
                 record.update(fixture.time())

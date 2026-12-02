@@ -2253,6 +2253,78 @@ def test_glm_upstream_compile_artifacts_are_bound(tmp_path):
         upstream.verify_compilation(compiled)
 
 
+def test_glm_c24_matrix_and_timing_contract():
+    protocol, modes, matrix = glm.experiment("glm-c24", "all")
+    assert protocol == "remnant-glm-c24-v1"
+    assert modes == ("baseline", "remnant")
+    assert [(c.phase, c.queries, c.tail, c.policy) for c in matrix] == [
+        ("prefill", 2048, 0, "warm"),
+        ("prefill", 2048, 0, "rotating"),
+        ("decode", 24, 0, "warm"),
+        ("decode", 24, 0, "rotating"),
+        ("decode", 24, 3, "warm"),
+        ("decode", 24, 3, "rotating"),
+        ("prefill", 8192, 0, "warm"),
+        ("prefill", 8192, 0, "rotating"),
+    ]
+    assert all(c.heads == 16 and c.locality == "independent" for c in matrix)
+    with pytest.raises(ValueError, match="requires --phase all"):
+        glm.experiment("glm-c24", "decode")
+    payload = _glm_upstream_payload()
+    payload.pop("summary")
+    template = payload["cases"][0]
+    payload.update(suite="glm-c24", phase="all", protocol=protocol, cases=[])
+    for case in matrix:
+        banks = 1 if case.policy == "warm" else 2
+        payload["cases"].append({
+            **template,
+            "name": case.name,
+            "case": glm.asdict(case),
+            "calls_per_sample": template["cycles_per_sample"] * banks,
+            "fixture": {
+                **template["fixture"],
+                "banks": banks,
+                "selected_rows_per_bank": [1] * banks,
+                "l2_bytes": 200,
+                "path_geometry": glm.c24_geometry(case.phase),
+            },
+        })
+    glm.validate_timing(payload)
+    assert payload["cases"][2]["fixture"]["path_geometry"]["remnant"] == {
+        "tile_rows": 64, "inner_iter": 3, "partial_groups": 11, "combine_columns": 512
+    }
+    payload["cases"][2]["fixture"]["path_geometry"]["remnant"]["partial_groups"] = 33
+    with pytest.raises(RuntimeError, match="C24 graph/device geometry"):
+        glm.validate_timing(payload)
+
+
+def test_glm_c24_artifact_hashes(tmp_path):
+    import hashlib
+
+    assets = [tmp_path / name for name in (
+        "device_kernel.cu", "host_kernel.cu", "executable.so", "test.cubin"
+    )]
+    for file in assets:
+        file.write_text(file.name)
+    files = {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in assets}
+    compiled = dict(
+        schema_version=1,
+        target="sm_90a",
+        source=upstream.identity(),
+        kernels={
+            name: dict(entry=str(tmp_path), files=files)
+            for name in upstream.C24_KERNELS
+        },
+    )
+    upstream.verify_c24_files(compiled)
+    assets[2].write_text("different library")
+    with pytest.raises(RuntimeError, match="C24 artifact changed"):
+        upstream.verify_c24_files(compiled)
+    del compiled["kernels"]["packed_decode_combine"]
+    with pytest.raises(RuntimeError, match="Missing C24"):
+        upstream.verify_c24_files(compiled)
+
+
 def _glm_upstream_payload():
     payload = _glm_complete_timing_payload()
     payload.update(
