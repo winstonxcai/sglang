@@ -213,6 +213,10 @@ def match_kv_cache(
     if token_ids is None:
         token_ids = req.origin_input_ids + req.output_ids
 
+    capture_limit = latent_capture.prefix_limit(req, tree_cache.page_size)
+    if capture_limit is not None:
+        limit = req._compute_max_prefix_len(len(token_ids)) if max_prefix_len is None else max_prefix_len
+        max_prefix_len = min(limit, capture_limit)
     match_result = tree_cache.match_prefix(
         MatchPrefixParams(
             key=_req_radix_key(tree_cache, req, token_ids, max_prefix_len),
@@ -409,7 +413,11 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool)
         )
         # The fill-id array lags output_ids until the next prepare_for_decode.
         req.refresh_fill_ids()
-        tree_cache.checkpoint(req, up_to=owned_kv_len)
+        checkpoint_length = owned_kv_len
+        if latent_capture.trajectory_rid(req.rid):
+            checkpoint_length = min(checkpoint_length, len(req.origin_input_ids))
+        tree_cache.checkpoint(req, up_to=checkpoint_length)
+    latent_capture.release_prefix(req, tree_cache, checkpoint)
     # The protected prefix is not this req's to free.
     tree_cache.free_kv_row(req.kv, [(req.kv.cache_protected_len, owned_kv_len)])
     tree_cache.unlock(req.lock)

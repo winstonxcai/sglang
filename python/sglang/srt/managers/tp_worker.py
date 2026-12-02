@@ -645,6 +645,7 @@ class TpModelWorker(BaseTpWorker):
             return self._forward_batch_generation_dllm(forward_batch, batch)
 
         if self.pp_group.is_last_rank:
+            latent_capture.begin_forward(forward_batch, self.model_runner.req_to_token_pool)
             measurement = latent_capture.begin_measurement(forward_batch)
             out = self.model_runner.forward(
                 forward_batch,

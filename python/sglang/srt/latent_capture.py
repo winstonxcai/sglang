@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import queue
+import re
 import threading
 import time
 from collections import deque
@@ -19,6 +20,8 @@ import torch
 
 _ROOT = os.getenv("REMNANT_NATIVE_CAPTURE_DIR")
 _CAPTURE = None
+_PREFIX = os.getenv("REMNANT_NATIVE_CAPTURE_PREFIX") == "trajectory"
+_TRAJECTORY_RID = re.compile(r"capture[14]-[^-]+-[0-9a-f]{32}-([0-9a-f]{32})-(more|last)(-fixed)?")
 _MEASURE = os.getenv("REMNANT_NATIVE_CAPTURE_MEASURE") == "1"
 # The raw stores and selections below are qualified for these producer paths.
 LAYERS = {"dsv4": tuple(range(2, 43, 2)), "glm53": tuple(range(3, 44, 4))}
@@ -62,8 +65,125 @@ class Request:
     # Independent requests hold their active physical-to-logical mappings.
     slots: dict[int, int] = field(default_factory=dict)
     raw: dict[int, torch.Tensor] = field(default_factory=dict)
+    # Captured pages are owned in logical order. Slot addresses are only used
+    # for this request's current attention selections.
+    pages: dict[int, dict[int, torch.Tensor]] = field(default_factory=dict)
+    raw_end: int = 0
+    cached_tokens: int = 0
+    prefilled_tokens: int = 0
+    decode_tokens: int = 0
+    decode_started: bool = False
+    namespace: str | None = None
     candidates: dict[int, dict[int, dict]] = field(default_factory=dict)
     priorities: dict[int, int] = field(default_factory=dict)
+
+
+@dataclass
+class RetainedPrefix:
+    pages: dict[int, dict[int, torch.Tensor]]
+    # Canonical full-pool page IDs, in logical order. Scoped to a radix
+    # namespace that is unique per trajectory attempt.
+    native_pages: list[int]
+
+    def truncate(self, count, page_rows):
+        del self.native_pages[count:]
+        self.pages = trim_pages(self.pages, count * page_rows)
+
+
+# Multi-page tensor blocks keep allocation and gather overhead bounded. Native
+# page boundaries still determine how many logical rows are valid.
+RAW_BLOCK_ROWS = 2048
+
+
+def trim_pages(layers, valid_rows):
+    blocks = (valid_rows + RAW_BLOCK_ROWS - 1) // RAW_BLOCK_ROWS
+    return {layer: {i: t for i, t in pages.items() if i < blocks} for layer, pages in layers.items()}
+
+
+def successful(rid, finish):
+    match = trajectory_rid(rid)
+    return finish == "stop" or (finish == "length" and match is not None and match[3])
+
+
+def trajectory_enabled():
+    return _PREFIX and enabled()
+
+
+def trajectory_rid(rid):
+    return _TRAJECTORY_RID.fullmatch(rid) if trajectory_enabled() and capture_request(rid) else None
+
+
+def prefix_limit(req, page_size):
+    match = trajectory_rid(req.rid)
+    if match is None:
+        if _PREFIX and capture_request(req.rid):
+            raise ValueError("missing trajectory namespace for V4 capture")
+        return None
+    if req.cache_salt != match[1] or page_size % 4:
+        raise ValueError("invalid V4 capture namespace or native page size")
+    observer = live()
+    observer.page_rows = page_size // 4
+    state = observer.requests.get(req.rid)
+    if state is not None:
+        # Chunked prefill can rematch this same request's completed pages.
+        return state.raw_end * 4
+    prefix = observer.retained.get(match[1])
+    return len(prefix.native_pages) * page_size if prefix is not None else 0
+
+
+def begin_forward(batch, token_pool):
+    if _PREFIX and enabled() and batch.rids and any(map(capture_request, batch.rids)):
+        live().adopt(batch, token_pool)
+
+
+def release_prefix(req, tree_cache, checkpointed):
+    match = trajectory_rid(req.rid)
+    if match is None or _CAPTURE is None:
+        return
+    observer = _CAPTURE
+    if not checkpointed or match[2] == "last":
+        observer.retained.pop(match[1], None)
+        return
+    state = observer.requests.get(req.rid)
+    if state is None or req.finished_reason is None or not successful(req.rid, req.finished_reason.to_json()["type"]):
+        observer.retained.pop(match[1], None)
+        return
+    page_size = tree_cache.page_size
+    length = min(len(req.origin_input_ids), req.kv.cache_protected_len, state.raw_end * 4)
+    native_pages = tree_cache.req_to_token_pool.req_to_token[
+        req.kv.req_pool_idx, : length // page_size * page_size : page_size
+    ].div(page_size, rounding_mode="floor").tolist()
+    retained = RetainedPrefix(state.pages, native_pages)
+    retained.truncate(len(native_pages), observer.page_rows)
+    if native_pages:
+        observer.retained[match[1]] = retained
+
+
+def evict_prefix(full_locations, page_size):
+    if not (trajectory_enabled() and _CAPTURE is not None and _CAPTURE.retained):
+        return
+    pages = set(full_locations[::page_size].div(page_size, rounding_mode="floor").tolist())
+    for namespace, prefix in tuple(_CAPTURE.retained.items()):
+        first = next((i for i, page in enumerate(prefix.native_pages) if page in pages), None)
+        if first is not None:
+            prefix.truncate(first, _CAPTURE.page_rows)
+            if not prefix.native_pages:
+                del _CAPTURE.retained[namespace]
+
+
+def probe_eviction(observer, tree_cache):
+    from sglang.srt.mem_cache.base_prefix_cache import EvictParams
+
+    before = observer.raw_bytes()
+    if observer.requests or len(observer.retained) != 1 or before <= 0:
+        raise RuntimeError("one retained and idle trajectory is required for the eviction probe")
+    evicted = tree_cache.evict(EvictParams(num_tokens=tree_cache.full_evictable_size()))
+    after = observer.raw_bytes()
+    if evicted.num_tokens_evicted <= 0 or observer.retained or after:
+        raise RuntimeError("Native radix eviction left retained C4 capture pages")
+    path = observer.root / f"eviction-{observer.rank}.json"
+    path.write_text(json.dumps(dict(rank=observer.rank, native_evicted_tokens=evicted.num_tokens_evicted,
+                                    raw_bytes_before=before, raw_bytes_after=after)))
 
 
 def live():
@@ -98,16 +218,13 @@ class Measurement:
         start.record()
         return phase, start
 
-    def finish(self, timing, requests):
+    def finish(self, timing, observer):
         end = torch.cuda.Event(enable_timing=True)
         end.record()
         self.pending.append((*timing, end))
         self.minimum_free = min(self.minimum_free, torch.cuda.mem_get_info()[0])
-        self.peak_active = max(self.peak_active, len(requests))
-        self.peak_raw_bytes = max(self.peak_raw_bytes, sum(
-            slab.numel() * slab.element_size()
-            for request in requests.values() for slab in request.raw.values()
-        ))
+        self.peak_active = max(self.peak_active, len(observer.requests))
+        self.peak_raw_bytes = max(self.peak_raw_bytes, observer.raw_bytes())
 
     def write(self, root, rank):
         torch.cuda.synchronize()
@@ -140,13 +257,19 @@ def begin_measurement(batch):
 def finish_measurement(timing):
     if timing is not None:
         observer = live()
-        observer.measurement.finish(timing, observer.requests)
+        observer.measurement.finish(timing, observer)
 
 
-def flush():
-    if _CAPTURE is not None and _CAPTURE.measurement is not None:
-        _CAPTURE.measurement.write(_CAPTURE.root, _CAPTURE.rank)
-        _CAPTURE.measurement = None
+def flush(tree_cache):
+    if _CAPTURE is not None:
+        if (trajectory_enabled() and _CAPTURE.audit
+                and (_CAPTURE.root / "probe-eviction").is_file()):
+            probe_eviction(_CAPTURE, tree_cache)
+        if _CAPTURE.measurement is not None:
+            _CAPTURE.measurement.write(_CAPTURE.root, _CAPTURE.rank)
+            _CAPTURE.measurement = None
+        _CAPTURE.retained.clear()
+        _CAPTURE.invalid.clear()
 
 
 class Observer:
@@ -168,6 +291,8 @@ class Observer:
         self.owners = {}
         self.invalid = set()
         self.measurement = None
+        self.retained: dict[str, RetainedPrefix] = {}
+        self.page_rows = 0
         self.jobs = queue.Queue(maxsize=2)
         self.error = None
         self.writer = threading.Thread(target=self._write, daemon=True)
@@ -180,7 +305,7 @@ class Observer:
         if self.error is not None:
             raise RuntimeError("Native capture writer failed") from self.error
         if rid not in self.requests:
-            if len(self.requests) >= self.max_active:
+            if len(self.requests) + (len(self.retained) if _PREFIX else 0) >= self.max_active:
                 raise RuntimeError("Native capture admission exceeded the raw GPU buffer budget")
             self.requests[rid] = Request()
         return self.requests[rid]
@@ -189,6 +314,100 @@ class Observer:
         if layer not in self.layers:
             raise ValueError(f"unexpected {self.family} capture layer {layer}")
         return self.audit or (self.layers.index(layer) % 4 == self.rank)
+
+    def raw_bytes(self):
+        active = sum(t.numel() * t.element_size() for r in self.requests.values() for t in r.raw.values())
+        page_sets = [r.pages for r in self.requests.values()] + [p.pages for p in self.retained.values()]
+        return active + sum(
+            t.numel() * t.element_size() for layers in page_sets for pages in layers.values() for t in pages.values()
+        )
+
+    def adopt(self, batch, token_pool):
+        extending = batch.forward_mode.is_extend()
+        for index, rid in enumerate(batch.rids):
+            if not self.accepts(rid):
+                continue
+            match = trajectory_rid(rid)
+            if match is None:
+                raise ValueError("a trajectory capture request must carry its namespace and final-turn marker")
+            new = rid not in self.requests
+            namespace = match[1]
+            if new and any(state.namespace == namespace for state in self.requests.values()):
+                raise ValueError("overlapping turns in the same V4 capture namespace")
+            inherited = self.retained.pop(namespace, None) if new else None
+            request = self.request(rid)
+            request.namespace = namespace
+            if extending:
+                prefix_length = batch.extend_prefix_lens_cpu[index]
+                request.prefilled_tokens += batch.extend_seq_lens_cpu[index]
+            elif batch.forward_mode.is_decode():
+                request.decode_tokens += 1
+                if request.decode_started:
+                    continue
+                request.decode_started = True
+                prefix_length = request.raw_end * 4
+            else:
+                raise RuntimeError("V4 trajectory capture requires ordinary extend/decode")
+            pool_index = batch.req_pool_indices[index]
+            full_slots = token_pool.req_to_token[pool_index, :prefix_length]
+            if new and prefix_length:
+                page_size = self.page_rows * 4
+                if not page_size or prefix_length % page_size:
+                    raise ValueError("V4 reused prefix does not end on a full page")
+                native_pages = full_slots[::page_size].div(page_size, rounding_mode="floor").tolist()
+                if inherited is None or native_pages != inherited.native_pages[:len(native_pages)]:
+                    raise ValueError("Native radix hit lacks the corresponding raw C4 pages")
+                inherited.truncate(len(native_pages), self.page_rows)
+                request.pages = inherited.pages
+                request.raw_end = prefix_length // 4
+                request.cached_tokens = prefix_length
+            raw_rows = prefix_length // 4
+            if raw_rows > request.raw_end:
+                raise ValueError("Native radix hit exceeds the captured C4 prefix")
+            request.raw_end = raw_rows
+            request.pages = trim_pages(request.pages, raw_rows)
+            # Rebuild after chunk checkpoints and on entry to decode. The
+            # radix tree may have rebound the request to canonical slots.
+            physical = full_slots[3::4].div(4, rounding_mode="floor").tolist()
+            request.slots = {loc: logical for logical, loc in enumerate(physical)}
+            if len(request.slots) != len(physical):
+                raise ValueError("duplicate physical slots inside the V4 prefix")
+
+    def store_pages(self, request, layer, raw, sources, destinations):
+        pages = request.pages.setdefault(layer, {})
+        values = raw.index_select(0, sources)
+        consumed = 0
+        for page, start, stop in destinations:
+            target = pages.get(page)
+            if target is None:
+                rows = min(RAW_BLOCK_ROWS, self.max_rows - page * RAW_BLOCK_ROWS)
+                target = pages[page] = raw.new_empty((rows, 512))
+            first = start % RAW_BLOCK_ROWS
+            count = stop - start
+            target[first:first + count] = values[consumed:consumed + count]
+            consumed += count
+
+    def gather_pages(self, state, layer, logical_positions, prototype):
+        # Batch gathers by block, then restore the exact selection order.
+        # The inverse permutation includes duplicate selections.
+        grouped = {}
+        for order, logical in enumerate(logical_positions):
+            if not 0 <= logical < state.raw_end:
+                raise ValueError("selected C4 position outside the captured raw prefix")
+            block, offset = divmod(logical, RAW_BLOCK_ROWS)
+            grouped.setdefault(block, []).append((order, offset))
+        if not grouped:
+            return prototype.new_empty((0, 512), dtype=torch.float32)
+        inverse = [0] * len(logical_positions)
+        fragments = []
+        cursor = 0
+        for block, group in grouped.items():
+            offsets = [offset for _, offset in group]
+            fragments.append(state.pages[layer][block].index_select(0, host_indices(offsets, prototype.device)))
+            for order, _ in group:
+                inverse[order] = cursor
+                cursor += 1
+        return torch.cat(fragments).index_select(0, host_indices(inverse, prototype.device))
 
     def map_writes(self, batch, family, locations, plan=None):
         # Every sparse layer writes the same physical token/C4 address on the
@@ -232,19 +451,38 @@ class Observer:
             request = self.request(rid)
             loc = physical[token]
             owner = self.owners.get(loc)
-            if owner is not None and owner != rid:
+            if not _PREFIX and owner is not None and owner != rid:
                 raise RuntimeError(f"Native capture detected live slot sharing: {loc}")
             previous = request.slots.setdefault(loc, logical)
             if previous != logical:
                 raise RuntimeError(f"Native capture slot changed position during {rid}")
-            self.owners[loc] = rid
+            if not _PREFIX:
+                self.owners[loc] = rid
             sources, destinations = groups.setdefault(rid, ([], []))
             sources.append(row)
             destinations.append(logical)
-        result = {
-            rid: (host_indices(src, locations.device), host_indices(dst, locations.device))
-            for rid, (src, dst) in groups.items()
-        }
+        result = {}
+        for rid, (src, dst) in groups.items():
+            sources = host_indices(src, locations.device)
+            if _PREFIX:
+                state = self.requests[rid]
+                if dst != list(range(state.raw_end, state.raw_end + len(dst))):
+                    ordered = sorted(zip(dst, src))
+                    if [logical for logical, _ in ordered] != list(range(state.raw_end, state.raw_end + len(dst))):
+                        raise RuntimeError(f"non-contiguous V4 raw rows for {rid}")
+                    dst, src = zip(*ordered)
+                    sources = host_indices(src, locations.device)
+                state.raw_end += len(dst)
+                spans = []
+                start, stop = dst[0], dst[-1] + 1
+                while start < stop:
+                    page = start // RAW_BLOCK_ROWS
+                    end = min((page + 1) * RAW_BLOCK_ROWS, stop)
+                    spans.append((page, start, end))
+                    start = end
+                result[rid] = sources, spans
+            else:
+                result[rid] = sources, host_indices(dst, locations.device)
         batch._remnant_capture_writes = result
         return result
 
@@ -262,6 +500,9 @@ class Observer:
         constants[layer] = (weight, float(eps), freqs)
         for rid, (sources, destinations) in self.map_writes(batch, family, locations, plan).items():
             state = self.requests[rid]
+            if _PREFIX:
+                self.store_pages(state, layer, raw.reshape(-1, 512), sources, destinations)
+                continue
             slab = state.raw.get(layer)
             if slab is None:
                 slab = state.raw[layer] = raw.new_empty((self.max_rows, 512))
@@ -326,7 +567,8 @@ class Observer:
                 logical = host_indices(logical_positions, q.device)
                 weight, eps, frequencies = batch._remnant_capture_constants[layer]
                 record.update(
-                    raw=request.raw[layer].index_select(0, logical),
+                    raw=self.gather_pages(request, layer, logical_positions, q)
+                    if _PREFIX else request.raw[layer].index_select(0, logical),
                     logical=logical,
                     weight=weight.detach(),
                     eps=eps,
@@ -353,9 +595,10 @@ class Observer:
             if finish is not None and rid in self.invalid:
                 self.invalid.remove(rid)
             return
-        for loc in state.slots:
-            del self.owners[loc]
-        if not state.candidates or finish != "stop":
+        if not _PREFIX:
+            for loc in state.slots:
+                del self.owners[loc]
+        if not state.candidates or not successful(rid, finish):
             reason = "no_decode_position" if finish == "stop" else finish or "retracted"
             path = self.root / rid / f"rank-{self.rank}.json"
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -387,13 +630,15 @@ class Observer:
         event = torch.cuda.Event()
         event.record()
         started = time.monotonic()
-        self.jobs.put((rid, host, event, copied_bytes, started))
+        counts = dict(cached_tokens=state.cached_tokens, prefilled_tokens=state.prefilled_tokens,
+                      decode_tokens=state.decode_tokens) if _PREFIX else {}
+        self.jobs.put((rid, host, event, copied_bytes, started, counts))
         if self.error is not None:
             raise RuntimeError("Native capture writer failed") from self.error
 
     def _write(self):
         while True:
-            rid, data, event, copied_bytes, started = self.jobs.get()
+            rid, data, event, copied_bytes, started, counts = self.jobs.get()
             enqueued = time.monotonic()
             try:
                 event.synchronize()
@@ -403,7 +648,7 @@ class Observer:
                 torch.save(
                     {
                         "rank": self.rank, "rid": rid, "family": self.family, "slots": data,
-                        "copied_bytes": copied_bytes, "queue_seconds": enqueued - started,
+                        "copied_bytes": copied_bytes, "queue_seconds": enqueued - started, "prefix_counts": counts,
                         "copy_wall_seconds": time.monotonic() - enqueued,
                     },
                     temporary,
