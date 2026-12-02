@@ -31,6 +31,7 @@ UPSTREAM_PROTOCOL = "remnant-glm-upstream-decode-v2"
 UPSTREAM_SUITE = "glm-upstream-decode"
 C24_SUITE = "glm-c24"
 C24_PROTOCOL = "remnant-glm-c24-v2"
+C24_EXACT_DECODE_PROTOCOL = "remnant-glm-c24-exact-decode-v1"
 C24_INITIALIZATION = "reference-packed-v1; unselected backing rows zero"
 PROTOCOLS = {
     "all": PROTOCOL,
@@ -100,8 +101,15 @@ def cases(phase_scope: str = "all") -> list[Case]:
 def experiment(suite: str, phase: str) -> tuple[str, tuple[str, str], list[Case]]:
     """Keep the pristine upstream experiment distinct from historical matrices."""
     if suite == C24_SUITE:
+        if phase == "decode":
+            return C24_EXACT_DECODE_PROTOCOL, MODES, [
+                Case("decode", 16, batch, tail, "independent", policy)
+                for batch in (22, 23)
+                for tail in (0, 3)
+                for policy in ("warm", "rotating")
+            ]
         if phase != "all":
-            raise ValueError("glm-c24 requires --phase all")
+            raise ValueError("glm-c24 requires --phase all or decode")
         matrix = [
             Case(stage, 16, queries, tail, "independent", policy)
             for stage, queries, tails in (
@@ -592,6 +600,10 @@ class Fixture:
         if getattr(self, "c24", False):
             args = (self.q, cache.values, cache.bitmaps, self.ids[bank], SCALE)
             if self.case.phase == "decode":
+                if self.case.queries != 24:
+                    from sglang.benchmark.remnant.glm_upstream import c24_exact_decode
+
+                    return c24_exact_decode(*args)
                 from sglang.kernels.ops.attention.dsa.remnant_wgmma import (
                     remnant_wgmma_decode,
                 )
@@ -956,8 +968,9 @@ def _summary_function() -> Callable[[list[float]], dict]:
 
 def validate_timing(payload: dict, *, prefix: bool = False) -> None:
     phase = payload.get("phase", "all")
-    protocol, modes, expected = experiment(payload.get("suite", "glm-attention"), phase)
-    if protocol in (UPSTREAM_PROTOCOL, C24_PROTOCOL):
+    suite = payload.get("suite", "glm-attention")
+    protocol, modes, expected = experiment(suite, phase)
+    if suite in (UPSTREAM_SUITE, C24_SUITE):
         metadata = _cpu_contract("glm_upstream").identity()
         if payload.get("source", {}).get("upstream") != metadata:
             raise RuntimeError("Missing pristine upstream baseline identity")
@@ -984,7 +997,7 @@ def validate_timing(payload: dict, *, prefix: bool = False) -> None:
         ):
             raise RuntimeError(f"Incomplete GLM case {case['name']}")
         fixture = case["fixture"]
-        if protocol == C24_PROTOCOL and (
+        if suite == C24_SUITE and (
             fixture.get("changing_input_replay") != "passed"
             or fixture.get("path_geometry") != c24_geometry(definition.phase)
             or fixture.get("initialization") != C24_INITIALIZATION

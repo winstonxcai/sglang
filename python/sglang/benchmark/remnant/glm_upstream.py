@@ -224,6 +224,31 @@ def _c24_kernels():
     yield "packed_store", remnant_store(KEEP)
 
 
+def c24_exact_decode(q, values, bitmap, indices, sm_scale):
+    """Call the verified B24 kernels with 22 or 23 real query rows, unpadded.
+
+    The partial and combine accept a symbolic query count. Keep the candidate
+    dispatch and its B24 guard intact while measuring smaller batches.
+    """
+    import torch
+
+    from sglang.kernels.ops.attention.dsa.remnant_wgmma import (
+        glm_packed_decode_combine,
+        glm_packed_wgmma_partial,
+    )
+
+    partial = glm_packed_wgmma_partial(3, sm_scale)
+    combine = glm_packed_decode_combine(16, 512, 11, 512)
+    return combine(
+        *partial(
+            q.unsqueeze(0),
+            values.view(torch.float8_e4m3fn)[None, :, None, :],
+            bitmap,
+            indices.unsqueeze(0),
+        )
+    )
+
+
 def precompile_c24() -> dict:
     from sglang.benchmark.remnant.glm_artifacts import verified_sm90_cubin
 

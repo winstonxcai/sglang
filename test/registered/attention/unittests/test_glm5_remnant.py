@@ -305,11 +305,27 @@ def test_changing_input_graph():
 
 @pytest.mark.parametrize("queries", [24, 2048, 8192])
 def test_c24_candidate_changing_input_graph(queries):
-    if torch.cuda.get_device_capability()[0] != 9:
-        pytest.skip("C24 candidates require Hopper")
-
     from sglang.kernels.ops.attention.dsa.remnant import remnant_attention
     from sglang.kernels.ops.attention.dsa.remnant_wgmma import remnant_wgmma_decode
+
+    if queries == 24:
+        _check_c24_changing_input_graph(queries, remnant_wgmma_decode)
+    else:
+        _check_c24_changing_input_graph(
+            queries, lambda *args: remnant_attention(*args, fast_prefill=True)
+        )
+
+
+@pytest.mark.parametrize("queries", [22, 23])
+def test_c24_exact_decode_changing_input_graph(queries):
+    from sglang.benchmark.remnant.glm_upstream import c24_exact_decode
+
+    _check_c24_changing_input_graph(queries, c24_exact_decode)
+
+
+def _check_c24_changing_input_graph(queries, candidate):
+    if torch.cuda.get_device_capability()[0] != 9:
+        pytest.skip("C24 candidates require Hopper")
 
     with get_context().override_server_args(device="cuda"):
         raw, norm, cache = fixture()
@@ -322,10 +338,7 @@ def test_c24_candidate_changing_input_graph(queries):
         indices = selection(queries, 0)
 
         def run():
-            args = (q, cache.values, cache.bitmaps, indices, ATTENTION_SCALE)
-            if queries == 24:
-                return remnant_wgmma_decode(*args)
-            return remnant_attention(*args, fast_prefill=True)
+            return candidate(q, cache.values, cache.bitmaps, indices, ATTENTION_SCALE)
 
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
