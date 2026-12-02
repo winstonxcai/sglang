@@ -483,17 +483,34 @@ class Fixture:
                 # Assignment scatters to backing storage; advanced-index copy_
                 # would mutate a temporary. Both paths consume identical raw rows.
                 baseline[loc] = norm(raw).to(torch.float8_e4m3fn).view(torch.uint8)
-                normalize_and_store(raw, norm, loc, values, bitmap)
+                normalized = normalize_and_store(raw, norm, loc, values, bitmap)
                 mask, expected_values, words, dense = packed_reference(raw, norm)
-                if not torch.equal(values[loc], expected_values) or not torch.equal(
-                    bitmap.view(torch.int64)[loc], words
-                ):
+                actual_values = values[loc]
+                actual_words = bitmap.view(torch.int64)[loc]
+                values_match = torch.equal(actual_values, expected_values)
+                words_match = torch.equal(actual_words, words)
+                if not values_match or not words_match:
+                    value_mismatches = int((actual_values != expected_values).sum())
+                    word_mismatches = int((actual_words != words).sum())
+                    stored_from_normalized = None
+                    if words_match:
+                        # A matching bitmap makes ranks comparable. This
+                        # separates normalization from FP8 conversion and store.
+                        normalized_values = normalized.to(torch.float8_e4m3fn)
+                        normalized_values = normalized_values.view(torch.uint8)[mask]
+                        stored_from_normalized = torch.equal(
+                            actual_values.flatten(), normalized_values
+                        )
                     raise RuntimeError(
-                        f"{case.name}/bank{bank}/rows{start}:{end}: Packed bytes/bitmap mismatch"
+                        f"{case.name}/bank{bank}/rows{start}:{end}: "
+                        f"Packed mismatch in {value_mismatches} value bytes and "
+                        f"{word_mismatches} bitmap words; "
+                        f"store_matches_its_normalized_values={stored_from_normalized}"
                     )
                 _hash_tensor(self.digest, loc)
                 _hash_tensor(self.digest, raw)
-                del raw, loc, mask, expected_values, words, dense
+                del raw, loc, normalized, mask, expected_values, words, dense
+                del actual_values, actual_words
             self.ids.append(ids)
             self.baseline.append(baseline)
             self.packed.append(PackedCache(values, bitmap))
