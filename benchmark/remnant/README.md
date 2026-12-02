@@ -18,6 +18,27 @@ before compiling. Existing timing receipts retain their recorded mode names
 and protocols. Git history at parent SGLang pin `6ba5517e` contains their
 commands and matrices.
 
+## GLM production C24 parity
+
+The target is GLM-5.3-Flash prefill and decode throughput parity with untouched
+SGLang v0.5.22 (`baa9befa3815`) on four H200s with TP4/EP4. Use 48 requests at
+concurrency 24, with 131,072 input and 8,192 output tokens per request. Freeze
+the prompt IDs, cache budget, KDA reservation, graph settings, and 2,048-token
+prefill chunk size across both arms. Use 256 retained coordinates for Remnant.
+
+First measure the current serving cache writer and TileLang reader separately
+on one H200 with 16 local heads. Cover 2,048-query prefill at early and late
+positions in a long prompt and batch-24 decode. Check reconstructed FP8 bytes,
+attention parity against the reference for each format, and changing-input graph
+replay. Use those results to select which Packed optimizations to port.
+
+For serving acceptance, compare fresh paired runs and report prefill input
+tokens/s, batch-24 decode output tokens/s, and end-to-end output tokens/s.
+Require all 48 requests per arm to complete at the specified lengths. Repeat
+the pair if run-to-run variation leaves parity unresolved. The single-GPU
+measurements diagnose the kernel path. The four-GPU pair establishes serving
+parity for this workload.
+
 ## GLM baseline and Remnant
 
 `--model-family glm53 --suite glm-attention` selects protocol
