@@ -39,6 +39,15 @@ the pair if run-to-run variation leaves parity unresolved. The single-GPU
 measurements diagnose the kernel path. The four-GPU pair establishes serving
 parity for this workload.
 
+The candidate kernels are available for the focused graph regression in
+`test/registered/attention/unittests/test_glm5_remnant.py` under
+`test_c24_candidate_changing_input_graph`. Tile32 prefill uses the coalesced
+loader from SGLang `d8bce2ff` and trims the empty tile suffix and singleton
+combine from `53b3dcc2`. B24 decode uses the fused-query WGMMA partial and
+combine from the measured `888d37af` revision. Both candidates use the
+shared-cache branch's 256-coordinate representation and existing producer.
+Serving dispatch uses its default reader until this port is qualified.
+
 ## GLM baseline and Remnant
 
 `--model-family glm53 --suite glm-attention` selects protocol

@@ -77,7 +77,15 @@ def remnant_partial(
     block_I=32,
     inner_iter=1,
     threads=128,
+    fast_prefill: bool = False,
 ):
+    assert not fast_prefill or (
+        num_heads == 16
+        and topk == 2112
+        and keep_count == 256
+        and block_I == 32
+        and inner_iter == 66
+    )
     assert keep_count in range(64, 449, 64)
     d_v = 512
     virtual_padding = block_I in (64, 128)
@@ -128,12 +136,15 @@ def remnant_partial(
     # Embed contents, not an include path: helper changes invalidate JIT caches.
     packed_source = (_HEADERS / "glm_packed_decode.cuh").read_text()
     assert BI in (32, 64, 128) and threads == 128
-    direct_indices = BI == 64 and topk % BI == 0
-    packed_loader = (
-        f"remnant_glm_expand_tile<false, false, {keep_count}>"
-        if BI == 32
-        else f"remnant_glm_expand_wide_tile<{BI}, {str(direct_indices).lower()}, {keep_count}>"
-    )
+    direct_indices = fast_prefill or (BI == 64 and topk % BI == 0)
+    if fast_prefill:
+        packed_loader = "remnant_glm_expand_tile<true, true, 256>"
+    elif BI == 32:
+        packed_loader = f"remnant_glm_expand_tile<false, false, {keep_count}>"
+    else:
+        packed_loader = (
+            f"remnant_glm_expand_wide_tile<{BI}, {str(direct_indices).lower()}, {keep_count}>"
+        )
 
     @T.prim_func
     def main(
@@ -212,13 +223,37 @@ def remnant_partial(
                 q_tile3,
             )
 
-            # The last split can contain fewer physical tiles. The bound
-            # is uniform across the CTA, including the loader's warp barriers.
-            for k_i in T.serial(
-                T.min(inner_iter, tile_count - group_i * inner_iter)
-                if virtual_padding
-                else inner_iter
-            ):
+            # All four warps independently inspect the same immutable suffix.
+            # Their warp votes agree, so every lane executes the same number of
+            # iterations through the CTA barriers. Retain any interior holes.
+            if fast_prefill:
+                lane = T.get_thread_binding() % BI
+                penultimate = indices[b_i, s_i, g_i, topk - 2 * BI + lane]
+                last = indices[b_i, s_i, g_i, topk - BI + lane]
+                slot_bound = T.Cast("uint64", num_pages)
+                penultimate_active = T.any_sync(
+                    T.Cast("uint64", T.Cast("int64", penultimate)) < slot_bound
+                )
+                last_active = T.any_sync(
+                    T.Cast("uint64", T.Cast("int64", last)) < slot_bound
+                )
+                iterations = T.alloc_var(
+                    T.int32,
+                    init=T.if_then_else(
+                        last_active != 0,
+                        inner_iter,
+                        T.if_then_else(
+                            penultimate_active != 0, inner_iter - 1, inner_iter - 2
+                        ),
+                    ),
+                )
+            else:
+                iterations = (
+                    T.min(inner_iter, tile_count - group_i * inner_iter)
+                    if virtual_padding
+                    else inner_iter
+                )
+            for k_i in T.serial(iterations):
                 topk_block_i = group_i * inner_iter + k_i
 
                 for bi_i in T.Parallel(BI):
@@ -367,7 +402,9 @@ def remnant_partial(
     return main.with_attr("global_symbol", "glm_packed_partial")
 
 
-def remnant_attention(q, values, bitmap, indices, sm_scale, *, block_i=32):
+def remnant_attention(
+    q, values, bitmap, indices, sm_scale, *, block_i=32, fast_prefill=False
+):
     heads, topk, keep_count = q.shape[1], indices.shape[-1], values.shape[-1]
     if block_i not in (32, 64, 128) or topk % 64:
         raise ValueError(
@@ -380,6 +417,15 @@ def remnant_attention(q, values, bitmap, indices, sm_scale, *, block_i=32):
         if block_i != 32
         else tilelang_kernel._pick_inner_iter(q.shape[0], tiles, cu, 1)
     )
+    if fast_prefill and (
+        block_i != 32
+        or heads != 16
+        or keep_count != 256
+        or topk != 2112
+        or q.shape[0] not in (2048, 8192)
+        or inner != tiles
+    ):
+        raise ValueError("Fast GLM prefill requires H16 Q2048/Q8192 and keep-count 256")
     partial = remnant_partial(
         heads,
         topk,
@@ -387,6 +433,7 @@ def remnant_attention(q, values, bitmap, indices, sm_scale, *, block_i=32):
         sm_scale=sm_scale,
         block_I=block_i,
         inner_iter=inner,
+        fast_prefill=fast_prefill,
     )
     outputs, lse = partial(
         q.to(torch.float8_e4m3fn).unsqueeze(0),
@@ -394,6 +441,9 @@ def remnant_attention(q, values, bitmap, indices, sm_scale, *, block_i=32):
         bitmap,
         indices.unsqueeze(0),
     )
+    if fast_prefill:
+        # This specialization emits one normalized BF16 partial per query.
+        return outputs.squeeze(2)
     groups = (tiles + inner - 1) // inner
     combine = sparse_mla_fwd_decode_combine(
         heads, 512, groups * block_i, head_per_block=4, block_I=block_i, threads=128
