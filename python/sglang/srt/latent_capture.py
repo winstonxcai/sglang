@@ -113,6 +113,21 @@ def trajectory_rid(rid):
     return _TRAJECTORY_RID.fullmatch(rid) if trajectory_enabled() and capture_request(rid) else None
 
 
+def fixed_selection(batch):
+    return trajectory_enabled() and batch.rids and any(
+        rid.endswith("-fixed") and trajectory_rid(rid) is not None for rid in batch.rids
+    )
+
+
+def order_fixed_selection(physical, logical):
+    """Keep diagnostic attention accumulation order independent of physical slots."""
+    order = logical.masked_fill(physical < 0, torch.iinfo(logical.dtype).max).argsort(
+        dim=-1, stable=True,
+    )
+    physical.copy_(physical.gather(-1, order))
+    logical.copy_(logical.gather(-1, order))
+
+
 def prefix_limit(req, page_size):
     match = trajectory_rid(req.rid)
     if match is None:

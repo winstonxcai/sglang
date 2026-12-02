@@ -29,6 +29,7 @@ from sglang.kernels.ops.attention.dsv4.fp4_indexer_hip import (
     logits_rows_per_chunk,
 )
 from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
+from sglang.srt import latent_capture
 from sglang.srt.configs.deepseek_v4 import DeepSeekV4Config
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
@@ -898,10 +899,11 @@ class C4IndexerBackendMixin:
             hisparse_coordinator is not None and forward_batch.forward_mode.is_decode()
         )
 
+        fixed_order = latent_capture.fixed_selection(forward_batch)
         raw_indices = None
         if core_metadata.c4_sparse_raw_indices is not None:
             raw_indices = core_metadata.c4_sparse_raw_indices
-        elif capture_enabled:
+        elif capture_enabled or fixed_order:
             raw_indices = torch.empty_like(c4_sparse_page_indices)
         elif hisparse_decode:
             raw_indices = hisparse_coordinator.raw_indices_buffer[
@@ -961,6 +963,9 @@ class C4IndexerBackendMixin:
                     indexer_metadata.compressed_page_size,
                     row_raw_indices,
                 )
+
+            if fixed_order:
+                latent_capture.order_fixed_selection(c4_sparse_page_indices[rows], row_raw_indices)
 
         if nonpaged_plan is not None:
             assert isinstance(q_indexer, torch.Tensor)
