@@ -48,6 +48,7 @@ from sglang.kernels.ops.speculative.dspark.dspark_attn_metadata import (
     BuildDsparkSwaPageIndices,
     ComputeDsparkWindowGather,
 )
+from sglang.srt import latent_capture
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
@@ -3823,7 +3824,7 @@ class DeepseekV4AttnBackend(
                         extra_indices=extra_indices,
                         extra_topk_length=extra_topk_lengths,
                     )
-                o = flash_mla_with_kvcache(
+                attention_result = flash_mla_with_kvcache(
                     q=q,
                     k_cache=swa_k_cache,
                     head_dim_v=self.head_dim_v,
@@ -3838,7 +3839,17 @@ class DeepseekV4AttnBackend(
                     extra_k_cache=extra_k_cache,
                     extra_indices_in_kvcache=extra_indices,
                     extra_topk_length=extra_topk_lengths,
-                )[0]
+                )
+                o = attention_result[0]
+                if latent_capture.enabled() and compress_ratio == 4:
+                    latent_capture.live().observe(
+                        "dsv4", layer_id, forward_batch, q, o.squeeze(1),
+                        extra_indices, self.softmax_scale,
+                        cache=(extra_k_cache, token_to_kv_pool.get_extra_key_page_size(layer_id)),
+                        heads=slice(0, layer.tp_q_head_num), lengths=extra_topk_lengths,
+                        window=(swa_k_cache, swa_kv_page_size, swa_page_indices, swa_topk_lengths),
+                        sink=attn_sink, lse=attention_result[1],
+                    )
 
             o = o.squeeze(1)
             return o

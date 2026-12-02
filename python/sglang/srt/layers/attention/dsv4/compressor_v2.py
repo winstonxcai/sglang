@@ -12,6 +12,7 @@ from sglang.kernels.ops.attention.dsv4 import (
     compress_norm_rope_store,
 )
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
+from sglang.srt import latent_capture
 from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
@@ -85,6 +86,8 @@ class CompressorBackendMixin:
         kv_layout: KVLayout = KVLayout.V4,
         fp8_2buff: bool = False,
         kv_cache_rope: Optional[torch.Tensor] = None,
+        capture_batch: Optional[ForwardBatch] = None,
+        capture_layer: Optional[int] = None,
     ) -> None:
         assert compress_ratio == 4 or compress_ratio == 128
         assert rotate == is_indexer == (head_dim == 128)
@@ -119,6 +122,14 @@ class CompressorBackendMixin:
             out=compress_out,
             is_online=is_online,
         )
+
+        if latent_capture.enabled() and compress_ratio == 4 and not is_indexer:
+            if kv_layout is not KVLayout.V4 or bf16_store or fp8_2buff:
+                raise RuntimeError("capture requires the stock V4 combined FP8/BF16 layout")
+            latent_capture.live().store(
+                "dsv4", capture_layer, capture_batch, kv_compressed, out_loc,
+                norm.weight, norm.variance_epsilon, plan, freqs_cis_cache,
+            )
 
         # The AITER FP4 writer takes BF16; the compressor mirrors its FP32 norm
         # weight so the conversion stays out of the per-layer forward.
@@ -247,6 +258,8 @@ class CompressorBackendMixin:
             ),
             kv_layout=kv_layout,
             fp8_2buff=fp8_2buff,
+            capture_batch=forward_batch,
+            capture_layer=layer_id,
             kv_cache_rope=(
                 None if kv_cache_rope is None else kv_cache_rope.view(dtype=torch.uint8)
             ),

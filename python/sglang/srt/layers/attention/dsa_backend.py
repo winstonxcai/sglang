@@ -14,6 +14,7 @@ from typing import (
 
 import torch
 
+from sglang.srt import latent_capture
 from sglang.srt.configs.model_config import get_dsa_index_topk, is_deepseek_dsa
 from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH
 from sglang.srt.runtime_context import (
@@ -2615,13 +2616,20 @@ class DeepseekSparseAttnBackend(
             # CUDA / MUSA paths byte-identical to pre-patch by always re-cat.
             if q_all is None or not _is_hip:
                 q_all = concat_mla_absorb_q_general(q_nope, q_rope)
-            return self._forward_tilelang(
+            output = self._forward_tilelang(
                 q_all=q_all,
                 kv_cache=kv_cache,
                 page_table_1=page_table_1,
                 sm_scale=layer.scaling,
                 v_head_dim=layer.v_head_dim,
             )
+            if latent_capture.enabled():
+                latent_capture.live().observe(
+                    "glm53", layer.layer_id, forward_batch, q_all,
+                    output.reshape(q_all.shape[0], layer.tp_q_head_num, layer.v_head_dim),
+                    page_table_1, layer.scaling, cache=kv_cache, heads=slice(None),
+                )
+            return output
         elif dsa_impl == "triton":
             return self._forward_triton_decode(
                 q_nope=q_nope,

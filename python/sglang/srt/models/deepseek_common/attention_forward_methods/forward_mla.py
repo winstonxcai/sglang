@@ -11,6 +11,7 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
     per_tensor_quant_mla_fp8,
     per_token_group_quant_mla_deep_gemm_masked_fp8,
 )
+from sglang.srt import latent_capture
 from sglang.srt.compilation.compilation_config import register_split_op
 from sglang.srt.environ import envs
 from sglang.srt.layers import deep_gemm_wrapper
@@ -351,6 +352,12 @@ class DeepseekMLAForwardMixin:
                 )
             )
             k_nope = latent_cache[..., : self.kv_lora_rank]
+            if latent_capture.enabled() and self.qk_rope_head_dim == 0 and self.use_dsa:
+                latent_capture.live().store(
+                    "glm53", self.layer_id, forward_batch, k_nope,
+                    forward_batch.out_cache_loc, self.kv_a_layernorm.weight,
+                    self.kv_a_layernorm.variance_epsilon,
+                )
 
             # overlap qk norm
             if self.alt_stream is not None and get_is_capture_mode():
@@ -484,6 +491,12 @@ class DeepseekMLAForwardMixin:
                 )
             latent_cache = self.kv_a_proj_with_mqa(hidden_states)[0]
             k_nope = latent_cache[..., : self.kv_lora_rank]
+            if latent_capture.enabled() and self.qk_rope_head_dim == 0 and self.use_dsa:
+                latent_capture.live().store(
+                    "glm53", self.layer_id, forward_batch, k_nope,
+                    forward_batch.out_cache_loc, self.kv_a_layernorm.weight,
+                    self.kv_a_layernorm.variance_epsilon,
+                )
             k_nope = self.kv_a_layernorm(k_nope).unsqueeze(1)
 
         if q_nope is None:
