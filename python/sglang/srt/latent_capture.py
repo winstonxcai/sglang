@@ -73,12 +73,12 @@ def live():
 
 class Observer:
     def __init__(self):
-        from sglang.srt.distributed import get_tensor_model_parallel_rank
+        from sglang.srt.runtime_context import get_parallel
 
         self.root = Path(_ROOT)
         self.family = os.environ["REMNANT_NATIVE_CAPTURE_MODEL"]
         self.layers = LAYERS[self.family]
-        self.rank = get_tensor_model_parallel_rank()
+        self.rank = get_parallel().tp_rank
         self.audit = os.getenv("REMNANT_NATIVE_CAPTURE_AUDIT") == "1"
         self.max_active = int(os.environ["REMNANT_NATIVE_CAPTURE_CONCURRENCY"])
         self.max_rows = int(os.environ["REMNANT_NATIVE_CAPTURE_CONTEXT"])
