@@ -20,7 +20,11 @@ import torch
 
 _ROOT = os.getenv("REMNANT_NATIVE_CAPTURE_DIR")
 _CAPTURE = None
-_PREFIX = os.getenv("REMNANT_NATIVE_CAPTURE_PREFIX") == "trajectory"
+_PREFIX_MODE = os.getenv("REMNANT_NATIVE_CAPTURE_PREFIX")
+_PREFIX = _PREFIX_MODE == "trajectory"
+_NATIVE = _PREFIX_MODE == "native" and bool(_ROOT)
+NATIVE_PAGE_ROWS = 64
+NATIVE_SHADOW_LIMIT = 16 * 2**30  # Host memory per TP rank.
 _TRAJECTORY_RID = re.compile(r"capture[14]-[^-]+-[0-9a-f]{32}-([0-9a-f]{32})-(more|last)(-fixed)?")
 _MEASURE = os.getenv("REMNANT_NATIVE_CAPTURE_MEASURE") == "1"
 # The raw stores and selections below are qualified for these producer paths.
@@ -100,6 +104,68 @@ def trim_pages(layers, valid_rows):
     return {layer: {i: t for i, t in pages.items() if i < blocks} for layer, pages in layers.items()}
 
 
+class NativePages:
+    """Host shadow of raw C4 rows in the stock, non-compacting page allocator."""
+
+    def __init__(self):
+        self.layers: dict[int, dict[int, tuple[torch.Tensor, int]]] = {}
+        self.page_count = 0
+
+    def store(self, layer, raw, sources, slots):
+        groups = {}
+        for index, slot in enumerate(slots):
+            page, offset = divmod(slot, NATIVE_PAGE_ROWS)
+            if page <= 0:
+                raise RuntimeError("zero or negative C4 slot in Native capture")
+            groups.setdefault(page, []).append((index, offset))
+        pages = self.layers.setdefault(layer, {})
+        fresh = sum(page not in pages for page in groups)
+        if (self.page_count + fresh) * NATIVE_PAGE_ROWS * 512 * 4 > NATIVE_SHADOW_LIMIT:
+            raise RuntimeError("Native C4 host shadow exceeded its budget")
+        values = raw.index_select(0, sources).detach().cpu()
+        for page, jobs in groups.items():
+            src, offsets = zip(*jobs)
+            if page not in pages:
+                pages[page] = (torch.empty((NATIVE_PAGE_ROWS, 512), dtype=torch.float32), 0)
+                self.page_count += 1
+            tensor, present = pages[page]
+            if len(set(offsets)) != len(offsets) or any(present & (1 << i) for i in offsets):
+                raise RuntimeError(f"Native C4 slot was reused without a page release: {page}/{layer}")
+            tensor[list(offsets)] = values[list(src)]
+            pages[page] = tensor, present | sum(1 << i for i in offsets)
+
+    def gather(self, layer, slots):
+        rows = []
+        pages = self.layers.get(layer, {})
+        for slot in slots:
+            page, offset = divmod(slot, NATIVE_PAGE_ROWS)
+            tensor, present = pages.get(page, (None, 0))
+            if tensor is None or not present & (1 << offset):
+                raise RuntimeError(f"Native cache hit lacks raw C4 page {page}/{layer}/{offset}")
+            rows.append(tensor[offset])
+        return torch.stack(rows) if rows else torch.empty((0, 512), dtype=torch.float32)
+
+    def evict(self, pages):
+        for layer in self.layers.values():
+            for page in pages:
+                if layer.pop(page, None) is not None:
+                    self.page_count -= 1
+
+    def keep_layers(self, layers):
+        for layer in set(self.layers) - set(layers):
+            self.page_count -= len(self.layers.pop(layer))
+
+
+def native_free_pages(allocator, page_batches):
+    if _NATIVE and _CAPTURE is not None and allocator is _CAPTURE.native_allocator:
+        _CAPTURE.native_pages.evict({page for indices in page_batches for page in indices.tolist()})
+
+
+def native_clear_pages(allocator):
+    if _NATIVE and _CAPTURE is not None and allocator is _CAPTURE.native_allocator:
+        _CAPTURE.native_pages = NativePages()
+
+
 def successful(rid, finish):
     match = trajectory_rid(rid)
     return finish == "stop" or (finish == "length" and match is not None and match[3])
@@ -146,7 +212,16 @@ def prefix_limit(req, page_size):
     return len(prefix.native_pages) * page_size if prefix is not None else 0
 
 
-def begin_forward(batch, token_pool):
+def begin_forward(batch, token_pool, allocator=None):
+    if _NATIVE and batch.rids:
+        if not all(map(capture_request, batch.rids)):
+            raise RuntimeError("Native capture requires a dedicated server for observed requests")
+        from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
+
+        full = getattr(allocator, "full_attn_allocator", allocator)
+        if type(full) is not PagedTokenToKVPoolAllocator or full.page_size != NATIVE_PAGE_ROWS * 4:
+            raise RuntimeError("Native capture requires the non-compacting 256-token page allocator")
+        live().observe_native_batch(batch, token_pool, full)
     if _PREFIX and enabled() and batch.rids and any(map(capture_request, batch.rids)):
         live().adopt(batch, token_pool)
 
@@ -302,6 +377,8 @@ class Observer:
             self.max_rows = (self.max_rows + 3) // 4
         if not 0 <= self.rank < 4 or self.max_active < 1 or self.max_rows < 1:
             raise ValueError("Native capture requires TP4 and bounded positive sizes")
+        self.native_allocator = None
+        self.native_pages = NativePages() if _NATIVE else None
         self.requests = {}
         self.owners = {}
         self.invalid = set()
@@ -329,6 +406,49 @@ class Observer:
         if layer not in self.layers:
             raise ValueError(f"unexpected {self.family} capture layer {layer}")
         return self.audit or (self.layers.index(layer) % 4 == self.rank)
+
+    def observe_native_batch(self, batch, token_pool, full):
+        if self.native_allocator is not None and self.native_allocator is not full:
+            raise RuntimeError("Native full-page allocator changed during capture")
+        self.native_allocator = full
+        if self.audit and (self.root / "audit-complete").is_file():
+            if self.requests:
+                raise RuntimeError("all-rank audit must drain before switching to owner-only capture")
+            self.audit = False
+            self.native_pages.keep_layers(layer for layer in self.layers if self.owns(layer))
+        batch._remnant_capture_token_pool = token_pool
+        batch._remnant_capture_logical_maps = {}
+        for i, rid in enumerate(batch.rids):
+            if not self.accepts(rid):
+                raise RuntimeError(f"Native capture request was retracted: {rid}")
+            new = rid not in self.requests
+            state = self.request(rid)
+            if batch.forward_mode.is_extend():
+                if new:
+                    state.cached_tokens = batch.extend_prefix_lens_cpu[i]
+                state.prefilled_tokens += batch.extend_seq_lens_cpu[i]
+            elif batch.forward_mode.is_decode() and not new:
+                state.decode_tokens += 1
+            else:
+                raise RuntimeError("Native capture requires ordinary extend/decode")
+
+    @staticmethod
+    def native_logical_positions(batch, row, position, physical):
+        # Read the current request row so a canonical radix rebind also rebinds
+        # the shadow lookup. A physical slot may have multiple request readers.
+        maps = batch._remnant_capture_logical_maps
+        if row not in maps:
+            pool = batch._remnant_capture_token_pool.req_to_token
+            index = batch.req_pool_indices[row]
+            full = pool[index, 3:position + 1:4].div(4, rounding_mode="floor").tolist()
+            logical = {slot: i for i, slot in enumerate(full)}
+            if len(logical) != len(full) or 0 in logical:
+                raise RuntimeError("Native request has duplicate or dummy C4 slots")
+            maps[row] = logical
+        logical = maps[row]
+        if any(slot not in logical for slot in physical):
+            raise RuntimeError("Native attention selected a row outside the live request")
+        return [logical[slot] for slot in physical]
 
     def raw_bytes(self):
         active = sum(t.numel() * t.element_size() for r in self.requests.values() for t in r.raw.values())
@@ -456,6 +576,19 @@ class Observer:
             )
         else:
             writes = ((row, row, pos) for row, pos in enumerate(positions))
+        if _NATIVE:
+            selected = []
+            for row, token, logical in writes:
+                if self.accepts(owners[token]) and physical[token] > 0:
+                    if physical[token] % NATIVE_PAGE_ROWS != logical % NATIVE_PAGE_ROWS:
+                        raise RuntimeError("Native C4 write offset does not match the logical row")
+                    selected.append((row, physical[token]))
+            result = None
+            if selected:
+                rows, slots = zip(*selected)
+                result = host_indices(rows, locations.device), slots
+            batch._remnant_capture_writes = (result,)
+            return (result,)
         groups = {}
         for row, token, logical in writes:
             rid = owners[token]
@@ -513,7 +646,14 @@ class Observer:
         if constants is None:
             constants = batch._remnant_capture_constants = {}
         constants[layer] = (weight, float(eps), freqs)
-        for rid, (sources, destinations) in self.map_writes(batch, family, locations, plan).items():
+        writes = self.map_writes(batch, family, locations, plan)
+        if _NATIVE:
+            selected, = writes
+            if selected is not None:
+                sources, slots = selected
+                self.native_pages.store(layer, raw.reshape(-1, 512), sources, slots)
+            return
+        for rid, (sources, destinations) in writes.items():
             state = self.requests[rid]
             if _PREFIX:
                 self.store_pages(state, layer, raw.reshape(-1, 512), sources, destinations)
@@ -576,14 +716,20 @@ class Observer:
                 record["lse"] = lse[row].flatten()[heads].clone()
             if self.owns(layer):
                 physical = admitted.cpu().tolist()
-                logical_positions = [request.slots.get(loc, -1) for loc in physical]
+                logical_positions = (
+                    self.native_logical_positions(batch, row, position, physical)
+                    if _NATIVE else [request.slots.get(loc, -1) for loc in physical]
+                )
                 if -1 in logical_positions:
                     raise RuntimeError(f"missing live {family} raw row for {rid}/{layer}")
                 logical = host_indices(logical_positions, q.device)
                 weight, eps, frequencies = batch._remnant_capture_constants[layer]
                 record.update(
-                    raw=self.gather_pages(request, layer, logical_positions, q)
-                    if _PREFIX else request.raw[layer].index_select(0, logical),
+                    raw=(
+                        self.native_pages.gather(layer, physical) if _NATIVE else
+                        self.gather_pages(request, layer, logical_positions, q)
+                        if _PREFIX else request.raw[layer].index_select(0, logical)
+                    ),
                     logical=logical,
                     weight=weight.detach(),
                     eps=eps,
@@ -610,7 +756,7 @@ class Observer:
             if finish is not None and rid in self.invalid:
                 self.invalid.remove(rid)
             return
-        if not _PREFIX:
+        if not (_PREFIX or _NATIVE):
             for loc in state.slots:
                 del self.owners[loc]
         if not state.candidates or not successful(rid, finish):
@@ -618,7 +764,12 @@ class Observer:
             path = self.root / rid / f"rank-{self.rank}.json"
             path.parent.mkdir(parents=True, exist_ok=True)
             temp = path.with_suffix(".tmp")
-            temp.write_text(json.dumps({"status": reason}) + "\n")
+            diagnostic = {"status": reason}
+            if _NATIVE:
+                diagnostic.update(rank=self.rank, cached_tokens=state.cached_tokens,
+                                  prefilled_tokens=state.prefilled_tokens,
+                                  decode_tokens=state.decode_tokens)
+            temp.write_text(json.dumps(diagnostic) + "\n")
             temp.replace(path)
             if finish is None:
                 self.invalid.add(rid)
@@ -635,6 +786,9 @@ class Observer:
                 values = host[slot][layer] = {}
                 for key, value in record.items():
                     if isinstance(value, torch.Tensor):
+                        if value.device.type == "cpu":
+                            values[key] = value
+                            continue
                         cpu = torch.empty_like(value, device="cpu", pin_memory=True)
                         cpu.copy_(value, non_blocking=True)
                         value.record_stream(torch.cuda.current_stream(value.device))
@@ -646,7 +800,7 @@ class Observer:
         event.record()
         started = time.monotonic()
         counts = dict(cached_tokens=state.cached_tokens, prefilled_tokens=state.prefilled_tokens,
-                      decode_tokens=state.decode_tokens) if _PREFIX else {}
+                      decode_tokens=state.decode_tokens) if (_PREFIX or _NATIVE) else {}
         self.jobs.put((rid, host, event, copied_bytes, started, counts))
         if self.error is not None:
             raise RuntimeError("Native capture writer failed") from self.error
