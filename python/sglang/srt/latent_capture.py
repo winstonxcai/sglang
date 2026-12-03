@@ -378,6 +378,7 @@ class Observer:
         if not 0 <= self.rank < 4 or self.max_active < 1 or self.max_rows < 1:
             raise ValueError("Native capture requires TP4 and bounded positive sizes")
         self.native_allocator = None
+        self.native_token_pool = None
         self.native_pages = NativePages() if _NATIVE else None
         self.requests = {}
         self.owners = {}
@@ -416,8 +417,7 @@ class Observer:
                 raise RuntimeError("all-rank audit must drain before switching to owner-only capture")
             self.audit = False
             self.native_pages.keep_layers(layer for layer in self.layers if self.owns(layer))
-        batch._remnant_capture_token_pool = token_pool
-        batch._remnant_capture_logical_maps = {}
+        self.native_token_pool = token_pool
         for i, rid in enumerate(batch.rids):
             if not self.accepts(rid):
                 raise RuntimeError(f"Native capture request was retracted: {rid}")
@@ -432,13 +432,16 @@ class Observer:
             else:
                 raise RuntimeError("Native capture requires ordinary extend/decode")
 
-    @staticmethod
-    def native_logical_positions(batch, row, position, physical):
+    def native_logical_positions(self, batch, row, position, physical):
         # Read the current request row so a canonical radix rebind also rebinds
         # the shadow lookup. A physical slot may have multiple request readers.
-        maps = batch._remnant_capture_logical_maps
+        # The eager decode runner copies ForwardBatch. Cache lookups on the
+        # actual batch that reaches attention and keep pool ownership here.
+        maps = getattr(batch, "_remnant_capture_logical_maps", None)
+        if maps is None:
+            maps = batch._remnant_capture_logical_maps = {}
         if row not in maps:
-            pool = batch._remnant_capture_token_pool.req_to_token
+            pool = self.native_token_pool.req_to_token
             index = batch.req_pool_indices[row]
             full = pool[index, 3:position + 1:4].div(4, rounding_mode="floor").tolist()
             logical = {slot: i for i, slot in enumerate(full)}
