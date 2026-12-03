@@ -299,12 +299,8 @@ def precompile_sm90() -> None:
     )
 
 
-def bind_partial_launch_metadata(compiled: PartialCacheManifest) -> None:
-    """Bind exact production cubins, generated ABI and dynamic shared bytes.
-
-    The qualified TileLang version uses this public CUDA cache key API. Resolve
-    it on CPU, require a manifest hash, and fail before H100 on any mismatch.
-    """
+def verified_sm90_cubin(source: str, cache: dict[str, str]) -> Path:
+    """Resolve the exact SM90a cache key for generated CUDA code."""
     import tilelang
     from tilelang.cache.cuda_binary_cache import CUDABinaryCache
 
@@ -314,6 +310,29 @@ def bind_partial_launch_metadata(compiled: PartialCacheManifest) -> None:
         f"-I{package}/3rdparty/../src",
         f"-I{package}/3rdparty/cutlass/include",
     ]
+    key = CUDABinaryCache.make_key(
+        code=source,
+        target_kind="cuda",
+        target_arch="90a",
+        target_code=[],
+        compile_format="cubin",
+        options=options,
+    )
+    cubin = Path(CUDABinaryCache.get_path(key, "cubin"))
+    if (
+        str(cubin) not in cache
+        or hashlib.sha256(cubin.read_bytes()).hexdigest() != cache[str(cubin)]
+    ):
+        raise RuntimeError(f"Unverified production GLM cubin: {cubin}")
+    return cubin
+
+
+def bind_partial_launch_metadata(compiled: PartialCacheManifest) -> None:
+    """Bind exact production cubins, generated ABI and dynamic shared bytes.
+
+    The qualified TileLang version uses this public CUDA cache key API. Resolve
+    it on CPU, require a manifest hash, and fail before H100 on any mismatch.
+    """
     cache = compiled["cache_files"]
     for variant in compiled["tilelang"]:
         matches = [
@@ -326,20 +345,7 @@ def bind_partial_launch_metadata(compiled: PartialCacheManifest) -> None:
         source = matches[0].read_text()
         if hashlib.sha256(source.encode()).hexdigest() != variant["source_sha256"]:
             raise RuntimeError(f"GLM generated source changed: {matches[0]}")
-        key = CUDABinaryCache.make_key(
-            code=source,
-            target_kind="cuda",
-            target_arch="90a",
-            target_code=[],
-            compile_format="cubin",
-            options=options,
-        )
-        cubin = Path(CUDABinaryCache.get_path(key, "cubin"))
-        if (
-            str(cubin) not in cache
-            or hashlib.sha256(cubin.read_bytes()).hexdigest() != cache[str(cubin)]
-        ):
-            raise RuntimeError(f"Unverified production GLM cubin: {cubin}")
+        cubin = verified_sm90_cubin(source, cache)
         symbol = "glm_packed_partial_kernel" if variant["packed"] else "main_kernel"
         match = re.search(r"\b" + symbol + r"\(([^)]*)\)\s*\{", source)
         if not match:

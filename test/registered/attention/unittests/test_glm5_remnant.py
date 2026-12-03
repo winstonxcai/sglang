@@ -303,6 +303,63 @@ def test_changing_input_graph():
             torch.testing.assert_close(actual, reference, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("queries", [24, 2048, 8192])
+def test_c24_candidate_changing_input_graph(queries):
+    from sglang.kernels.ops.attention.dsa.remnant import remnant_attention
+    from sglang.kernels.ops.attention.dsa.remnant_wgmma import remnant_wgmma_decode
+
+    if queries == 24:
+        _check_c24_changing_input_graph(queries, remnant_wgmma_decode)
+    else:
+        _check_c24_changing_input_graph(
+            queries, lambda *args: remnant_attention(*args, fast_prefill=True)
+        )
+
+
+@pytest.mark.parametrize("queries", [22, 23])
+def test_c24_exact_decode_changing_input_graph(queries):
+    from sglang.benchmark.remnant.glm_upstream import c24_exact_decode
+
+    _check_c24_changing_input_graph(queries, c24_exact_decode)
+
+
+def _check_c24_changing_input_graph(queries, candidate):
+    if torch.cuda.get_device_capability()[0] != 9:
+        pytest.skip("C24 candidates require Hopper")
+
+    with get_context().override_server_args(device="cuda"):
+        raw, norm, cache = fixture()
+        normalize_and_store(
+            raw, norm, torch.arange(len(raw), device="cuda"), cache.values, cache.bitmaps
+        )
+        _, _, _, reconstructed = expected(raw, norm)
+        dense = reconstructed.view(torch.float8_e4m3fn).unsqueeze(1)
+        q = torch.randn(queries, 16, 512, device="cuda", dtype=torch.bfloat16)
+        indices = selection(queries, 0)
+
+        def run():
+            return candidate(q, cache.values, cache.bitmaps, indices, ATTENTION_SCALE)
+
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            run()
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            actual = run()
+        for last_column in (2048, 2111, None):
+            q.normal_()
+            indices.copy_(selection(queries, 0))
+            indices[1] = -1
+            if last_column is not None:
+                indices[2, 0, last_column] = 510
+            graph.replay()
+            reference = tilelang_sparse_fwd(q, dense, indices, ATTENTION_SCALE)
+            assert torch.isfinite(actual).all()
+            torch.testing.assert_close(actual, reference, atol=0.02, rtol=0.02)
+
+
 def make_pool(size, implementation="baseline", layers=11, mamba=None, keep_counts=None):
     from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool, HybridLinearKVPool
     from sglang.srt.remnant.glm_pool import GLMPackedTokenToKVPool

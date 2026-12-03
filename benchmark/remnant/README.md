@@ -18,6 +18,47 @@ before compiling. Existing timing receipts retain their recorded mode names
 and protocols. Git history at parent SGLang pin `6ba5517e` contains their
 commands and matrices.
 
+## GLM production C24 parity
+
+The target is GLM-5.3-Flash prefill and decode throughput parity with untouched
+SGLang v0.5.22 (`baa9befa3815`) on four H200s with TP4/EP4. Use 48 requests at
+concurrency 24, with 131,072 input and 8,192 output tokens per request. Freeze
+the prompt IDs, cache budget, KDA reservation, graph settings, and 2,048-token
+prefill chunk size across both arms. Use 256 retained coordinates for Remnant.
+
+The `glm-c24` suite compares complete Native and optimized Packed attention
+on one H200 with 16 local heads. It runs Q2048 prefill at tail phase 0, B24
+decode with 0 and 3 live tails, then Q8192 prefill at tail phase 0. Each shape
+and tail pair runs warm then rotating, for eight cases over the historical
+128K-prefix fixtures. Prefill tails cycle through 0–3 within each chunk.
+GPU event timing includes query conversion, partial attention, and any
+combine. Cache writes and index selection are outside the timed calls.
+
+Use the prepared C24 image with the upstream source export and exact SM90a
+artifacts bound in its build manifest. The maintained Modal runner checks
+the artifacts and runs the focused numerical and graph probes before timing.
+
+```bash
+python benchmark/remnant/microbench.py --model-family glm53 --suite glm-c24 \
+  --output /path/to/unique-run/timing --max-seconds 720
+```
+
+For serving acceptance, compare fresh paired runs and report prefill input
+tokens/s, batch-24 decode output tokens/s, and end-to-end output tokens/s.
+Require all 48 requests per arm to complete at the specified lengths. Repeat
+the pair if run-to-run variation leaves parity unresolved. The single-GPU
+measurements diagnose the kernel path. The four-GPU pair establishes serving
+parity for this workload.
+
+The candidate kernels also run in the focused graph regression in
+`test/registered/attention/unittests/test_glm5_remnant.py` under
+`test_c24_candidate_changing_input_graph`. Tile32 prefill uses the coalesced
+loader from SGLang `d8bce2ff` and trims the empty tile suffix and singleton
+combine from `53b3dcc2`. B24 decode uses the fused-query WGMMA partial and
+combine from the measured `888d37af` revision. Both candidates use the
+shared-cache branch's 256-coordinate representation and existing producer.
+Serving dispatch uses its default reader until this port is qualified.
+
 ## GLM baseline and Remnant
 
 `--model-family glm53 --suite glm-attention` selects protocol

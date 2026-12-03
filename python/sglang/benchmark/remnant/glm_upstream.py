@@ -29,6 +29,17 @@ FILES = {
 SOURCE_ENV = "REMNANT_GLM_UPSTREAM_SOURCE"
 COMPILE_SCHEMA_VERSION = 2
 IMAGE_SOURCE = "/opt/remnant-glm-upstream-v0522"
+C24_MANIFEST = "/opt/remnant-glm-c24-compile.json"
+C24_KERNELS = {
+    "native_decode_partial",
+    "native_decode_combine",
+    "native_prefill_partial",
+    "native_prefill_combine",
+    "packed_prefill_partial",
+    "packed_decode_partial",
+    "packed_decode_combine",
+    "packed_store",
+}
 
 
 def identity() -> dict:
@@ -188,8 +199,140 @@ def verify_compilation(compiled: dict) -> None:
             raise RuntimeError(f"Upstream compiled artifact changed: {path}")
 
 
-if __name__ == "__main__":
-    record = precompile()
-    Path("/opt/remnant-glm-upstream-compile.json").write_text(
-        json.dumps(record, indent=2) + "\n"
+def _c24_kernels():
+    """Use the same factories and specialization arguments as the timed calls."""
+    from sglang.benchmark.remnant.glm_attention import COLUMNS, DIM, KEEP, SCALE
+    from sglang.kernels.ops.attention.dsa.remnant import remnant_partial, remnant_store
+    from sglang.kernels.ops.attention.dsa.remnant_wgmma import (
+        glm_packed_decode_combine,
+        glm_packed_wgmma_partial,
     )
+
+    module = load_baseline()
+    for stage, inner in (("decode", 2), ("prefill", 66)):
+        yield f"native_{stage}_partial", module.sparse_mla_fwd_decode_partial_fp8(
+            16, DIM, 0, COLUMNS, sm_scale=SCALE, block_I=32, inner_iter=inner, threads=128
+        )
+        yield f"native_{stage}_combine", module.sparse_mla_fwd_decode_combine(
+            16, DIM, COLUMNS // inner, head_per_block=4, block_I=32, threads=128
+        )
+    yield "packed_prefill_partial", remnant_partial(
+        16, COLUMNS, keep_count=KEEP, sm_scale=SCALE, inner_iter=66, fast_prefill=True
+    )
+    yield "packed_decode_partial", glm_packed_wgmma_partial(3, SCALE)
+    yield "packed_decode_combine", glm_packed_decode_combine(16, DIM, 11, 512)
+    yield "packed_store", remnant_store(KEEP)
+
+
+def c24_exact_decode(q, values, bitmap, indices, sm_scale):
+    """Call the verified B24 kernels with 22 or 23 real query rows, unpadded.
+
+    The partial and combine accept a symbolic query count. Keep the candidate
+    dispatch and its B24 guard intact while measuring smaller batches.
+    """
+    import torch
+
+    from sglang.kernels.ops.attention.dsa.remnant_wgmma import (
+        glm_packed_decode_combine,
+        glm_packed_wgmma_partial,
+    )
+
+    partial = glm_packed_wgmma_partial(3, sm_scale)
+    combine = glm_packed_decode_combine(16, 512, 11, 512)
+    return combine(
+        *partial(
+            q.unsqueeze(0),
+            values.view(torch.float8_e4m3fn)[None, :, None, :],
+            bitmap,
+            indices.unsqueeze(0),
+        )
+    )
+
+
+def precompile_c24() -> dict:
+    from sglang.benchmark.remnant.glm_artifacts import verified_sm90_cubin
+
+    cache_dir = Path(os.environ["TILELANG_CACHE_DIR"])
+    os.environ.setdefault(
+        "TILELANG_DEFAULT_TARGET", json.dumps({"kind": "cuda", "arch": "sm_90a"})
+    )
+    kernels = dict(_c24_kernels())
+    cubins = {
+        str(path): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in cache_dir.rglob("*.cubin")
+    }
+    records = {}
+    for name, kernel in kernels.items():
+        location = getattr(kernel, "_tilelang_cache_path", None)
+        if not location:
+            raise RuntimeError(f"Missing prepared TileLang cache entry for {name}")
+        entry = Path(location)
+        source = kernel.get_kernel_source()
+        host = kernel.adapter.get_host_source()
+        if (
+            (entry / "device_kernel.cu").read_text() != source
+            or not host
+            or (entry / "host_kernel.cu").read_text() != host
+        ):
+            raise RuntimeError(f"C24 kernel sources differ from the cache for {name}")
+        files = {
+            str(path): hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in (
+                entry / "device_kernel.cu",
+                entry / "host_kernel.cu",
+                entry / "executable.so",
+                verified_sm90_cubin(source, cubins),
+            )
+        }
+        records[name] = dict(entry=str(entry), files=files)
+    return dict(schema_version=1, target="sm_90a", source=identity(), kernels=records)
+
+
+def verify_c24_files(compiled: dict) -> None:
+    if (
+        compiled.get("schema_version") != 1
+        or compiled.get("target") != "sm_90a"
+        or compiled.get("source") != identity()
+        or set(compiled.get("kernels", {})) != C24_KERNELS
+    ):
+        raise RuntimeError("Missing C24 SM90a kernel manifest for the pristine baseline")
+    for name, record in compiled["kernels"].items():
+        entry = Path(record["entry"])
+        files = record["files"]
+        expected = {str(entry / file) for file in (
+            "device_kernel.cu", "host_kernel.cu", "executable.so"
+        )}
+        if len(files) != 4 or not expected <= files.keys() or not next(
+            iter(files.keys() - expected)
+        ).endswith(".cubin"):
+            raise RuntimeError(f"Incomplete C24 artifacts for {name}")
+        for filename, digest in files.items():
+            path = Path(filename)
+            if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+                raise RuntimeError(f"C24 artifact changed for {name}: {path}")
+
+
+def verify_c24_compilation(compiled: dict) -> None:
+    """Check the generated source and the library the worker actually loaded."""
+    verify_c24_files(compiled)
+    for name, kernel in _c24_kernels():
+        record = compiled["kernels"][name]
+        entry = Path(record["entry"])
+        library = getattr(kernel.adapter, "libpath", None)
+        source = hashlib.sha256(kernel.get_kernel_source().encode()).hexdigest()
+        if (
+            not library or Path(library) != entry / "executable.so"
+            or source != record["files"][str(entry / "device_kernel.cu")]
+        ):
+            raise RuntimeError(f"C24 worker loaded an unexpected kernel for {name}")
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--c24", action="store_true")
+    args = parser.parse_args()
+    record = precompile_c24() if args.c24 else precompile()
+    path = C24_MANIFEST if args.c24 else "/opt/remnant-glm-upstream-compile.json"
+    Path(path).write_text(json.dumps(record, indent=2) + "\n")
