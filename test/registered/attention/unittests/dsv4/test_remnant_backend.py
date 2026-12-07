@@ -89,7 +89,7 @@ class TestRemnantBackend(CustomTestCase):
                 "get_model",
                 return_value=SimpleNamespace(
                     remnant_profile=SimpleNamespace(
-                        owners=(0,), count_for=lambda layer: 128
+                        family="dsv4", owners=(0,), count_for=lambda layer: 128
                     )
                 ),
             ),
