@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Remnant capture changes. Author: Winston Cai.
 """Server-argument validation that spans no single family."""
 
 from __future__ import annotations
@@ -172,6 +173,21 @@ def check_server_args(server_args: Any):
     from sglang.srt.arg_groups.lora_hook import check_lora_server_args
 
     cfg = resolving_view(server_args)
+
+    if (
+        os.getenv("REMNANT_NATIVE_CAPTURE_DIR")
+        and os.getenv("REMNANT_NATIVE_CAPTURE_PREFIX") == "native"
+    ):
+        from sglang.srt.latent_capture import validate_native_schedule
+
+        validate_native_schedule(
+            os.environ["REMNANT_NATIVE_CAPTURE_MODEL"],
+            mixed=cfg.enable_mixed_chunk,
+            attn_dp=attn_dp_enabled_of(cfg),
+            prefill_backend=cfg.dsa_prefill_backend,
+            decode_backend=cfg.dsa_decode_backend,
+            kv_dtype=cfg.kv_cache_dtype,
+        )
 
     # Check parallel size constraints
     if cfg.ep_join_mode != "scale":

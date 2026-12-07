@@ -1,3 +1,5 @@
+# Remnant capture changes. Author: Winston Cai.
+
 from __future__ import annotations
 
 import concurrent.futures
@@ -25,6 +27,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 import sglang.srt.models.deepseek_v2 as deepseek_v2
+from sglang.srt import latent_capture
 from sglang.kernels.ops.attention.dsv4 import (
     fused_norm_rope_inplace,
     fused_q_norm_rope,
@@ -2538,6 +2541,11 @@ class MQALayer(MqaAttentionBase):
                     positions=positions,
                     inverse=True,
                 )
+
+            if (observer := latent_capture.active()) is not None and self.compress_ratio in (1, 2, 4):
+                if fuse_rope_wo_a:
+                    raise RuntimeError("capture requires an observable pre-projection inverse RoPE output")
+                observer.observe_post_rope(self.layer_id, forward_batch, o, self.freqs_cis)
 
             o = o.view(o.shape[0], self.n_local_groups, -1)
 

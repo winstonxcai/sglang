@@ -1,3 +1,5 @@
+# Remnant capture changes. Author: Winston Cai.
+
 from __future__ import annotations
 
 import logging
@@ -2294,6 +2296,8 @@ class DeepseekSparseAttnBackend(
                 page_table_1=page_table_1,
                 sm_scale=layer.scaling,
                 v_head_dim=layer.v_head_dim,
+                capture_batch=forward_batch,
+                capture_layer=layer.layer_id,
             )
         elif dsa_impl == "triton":
             from sglang.kernels.ops.attention.dsa.triton_sparse_mla import (
@@ -2616,20 +2620,15 @@ class DeepseekSparseAttnBackend(
             # CUDA / MUSA paths byte-identical to pre-patch by always re-cat.
             if q_all is None or not _is_hip:
                 q_all = concat_mla_absorb_q_general(q_nope, q_rope)
-            output = self._forward_tilelang(
+            return self._forward_tilelang(
                 q_all=q_all,
                 kv_cache=kv_cache,
                 page_table_1=page_table_1,
                 sm_scale=layer.scaling,
                 v_head_dim=layer.v_head_dim,
+                capture_batch=forward_batch,
+                capture_layer=layer.layer_id,
             )
-            if latent_capture.enabled():
-                latent_capture.live().observe(
-                    "glm53", layer.layer_id, forward_batch, q_all,
-                    output.reshape(q_all.shape[0], layer.tp_q_head_num, layer.v_head_dim),
-                    page_table_1, layer.scaling, cache=kv_cache, heads=slice(None),
-                )
-            return output
         elif dsa_impl == "triton":
             return self._forward_triton_decode(
                 q_nope=q_nope,
@@ -3384,6 +3383,9 @@ class DeepseekSparseAttnBackend(
         v_head_dim: int,
         page_table_1: torch.Tensor,
         sm_scale: float,
+        *,
+        capture_batch=None,
+        capture_layer=None,
     ) -> torch.Tensor:
         from sglang.kernels.ops.attention.dsa.tilelang_kernel import tilelang_sparse_fwd
 
@@ -3400,13 +3402,28 @@ class DeepseekSparseAttnBackend(
                 dim=-1,
             )
 
-        return tilelang_sparse_fwd(
+        observer = latent_capture.active() if capture_batch is not None else None
+        if observer is not None and not observer.choose(capture_batch):
+            observer = None
+        if observer is not None:
+            # TileLang consumes this cast at its FP8 boundary. Observe the same tensor.
+            if kv_cache.dtype != torch.float8_e4m3fn:
+                raise ValueError("GLM capture requires the stock FP8 E4M3 latent cache")
+            q_all = q_all.to(kv_cache.dtype)
+        output = tilelang_sparse_fwd(
             q=q_all,
             kv=kv_cache,
             indices=page_table_1.unsqueeze(1),
             sm_scale=sm_scale,
             d_v=v_head_dim,
         )
+        if observer is not None:
+            observer.observe(
+                "glm53", capture_layer, capture_batch, q_all,
+                output.reshape_as(q_all), page_table_1, sm_scale,
+                cache=kv_cache, heads=slice(None),
+            )
+        return output
 
     def _forward_triton_decode(
         self,

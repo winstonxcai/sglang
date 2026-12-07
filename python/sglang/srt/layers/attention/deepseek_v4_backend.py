@@ -1,3 +1,5 @@
+# Remnant capture changes. Author: Winston Cai.
+
 from __future__ import annotations
 
 import enum
@@ -3354,6 +3356,10 @@ class DeepseekV4AttnBackend(
     ) -> None:
         pool = self.token_to_kv_pool
         latent = layer.compressor.finish(pooled)
+        if (observer := latent_capture.active()) is not None:
+            observer.store_v41(
+                layer, pooled, latent, slots, group_pos, pool.get_extra_key_page_size(layer.layer_id)
+            )
         freqs = layer.freqs_cis[group_pos]
         # Index keys come from the pre-RoPE latent, so publish them first. Stored
         # as fp4 (per-32 ue8m0, no hadamard), matching the reference indexer.
@@ -3841,9 +3847,16 @@ class DeepseekV4AttnBackend(
                     extra_topk_length=extra_topk_lengths,
                 )
                 o = attention_result[0]
-                if latent_capture.enabled() and compress_ratio == 4:
-                    latent_capture.live().observe(
-                        "dsv4", layer_id, forward_batch, q, o.squeeze(1),
+                if (observer := latent_capture.active()) is not None and compress_ratio in (1, 2, 4):
+                    if (token_to_kv_pool.get_extra_key_layout(layer_id) is not KVLayout.V4
+                            or token_to_kv_pool.get_swa_key_layout() is not KVLayout.V4):
+                        raise RuntimeError("Native capture requires 584-byte V4 SM90 records")
+                    if compress_ratio in (1, 2) and (
+                        observer.readers[layer_id].kv_owner != token_to_kv_pool.source_layer_of(layer_id)
+                    ):
+                        raise RuntimeError(f"1017 configured and physical KV owners disagree for {layer_id}")
+                    observer.observe(
+                        "dsv41" if self.is_dsv41 else "dsv4", layer_id, forward_batch, q, o.squeeze(1),
                         extra_indices, self.softmax_scale,
                         cache=(extra_k_cache, token_to_kv_pool.get_extra_key_page_size(layer_id)),
                         heads=slice(0, layer.tp_q_head_num), lengths=extra_topk_lengths,

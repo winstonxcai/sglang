@@ -12,11 +12,13 @@
 # limitations under the License.
 # ==============================================================================
 """A tensor parallel worker."""
+# Remnant capture changes. Author: Winston Cai.
 
 from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import torch
@@ -645,16 +647,17 @@ class TpModelWorker(BaseTpWorker):
             return self._forward_batch_generation_dllm(forward_batch, batch)
 
         if self.pp_group.is_last_rank:
-            latent_capture.begin_forward(
-                forward_batch, self.model_runner.req_to_token_pool,
-                self.model_runner.token_to_kv_pool_allocator,
-            )
-            measurement = latent_capture.begin_measurement(forward_batch)
-            out = self.model_runner.forward(
-                forward_batch,
-                pp_proxy_tensors=pp_proxy_tensors,
-            )
-            latent_capture.finish_measurement(measurement)
+            with (
+                latent_capture.capture_forward(
+                    forward_batch, self.model_runner, batch.decoding_reqs if batch is not None else None
+                )
+                if latent_capture.enabled()
+                else nullcontext()
+            ):
+                out = self.model_runner.forward(
+                    forward_batch,
+                    pp_proxy_tensors=pp_proxy_tensors,
+                )
             logits_output, can_run_cuda_graph = out.logits_output, out.can_run_graph
             batch_result = GenerationBatchResult(
                 logits_output=logits_output,

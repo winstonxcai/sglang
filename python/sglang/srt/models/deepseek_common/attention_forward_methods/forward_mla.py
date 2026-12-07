@@ -1,3 +1,5 @@
+# Remnant capture changes. Author: Winston Cai.
+
 from __future__ import annotations
 
 import logging
@@ -352,8 +354,8 @@ class DeepseekMLAForwardMixin:
                 )
             )
             k_nope = latent_cache[..., : self.kv_lora_rank]
-            if latent_capture.enabled() and self.qk_rope_head_dim == 0 and self.use_dsa:
-                latent_capture.live().store(
+            if (observer := latent_capture.active()) is not None and self.qk_rope_head_dim == 0 and self.use_dsa:
+                observer.store(
                     "glm53", self.layer_id, forward_batch, k_nope,
                     forward_batch.out_cache_loc, self.kv_a_layernorm.weight,
                     self.kv_a_layernorm.variance_epsilon,
@@ -491,8 +493,8 @@ class DeepseekMLAForwardMixin:
                 )
             latent_cache = self.kv_a_proj_with_mqa(hidden_states)[0]
             k_nope = latent_cache[..., : self.kv_lora_rank]
-            if latent_capture.enabled() and self.qk_rope_head_dim == 0 and self.use_dsa:
-                latent_capture.live().store(
+            if (observer := latent_capture.active()) is not None and self.qk_rope_head_dim == 0 and self.use_dsa:
+                observer.store(
                     "glm53", self.layer_id, forward_batch, k_nope,
                     forward_batch.out_cache_loc, self.kv_a_layernorm.weight,
                     self.kv_a_layernorm.variance_epsilon,

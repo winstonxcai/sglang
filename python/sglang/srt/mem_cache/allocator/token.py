@@ -12,6 +12,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 """
+# Remnant capture changes. Author: Winston Cai.
 
 from __future__ import annotations
 
@@ -19,6 +20,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from sglang.srt import latent_capture
 from sglang.srt.mem_cache.allocator.base import BaseTokenToKVPoolAllocator
 
 if TYPE_CHECKING:
@@ -40,6 +42,8 @@ class TokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         self.clear()
 
     def clear(self):
+        if latent_capture.enabled():
+            latent_capture.native_clear_pages(self)
         # The padded slot 0 is used for writing dummy outputs from padded tokens.
         self.free_pages = torch.arange(
             1, self.size + 1, dtype=torch.int64, device=self.device
@@ -67,6 +71,8 @@ class TokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             return
 
         if self.free_group is None:
+            if latent_capture.enabled():
+                latent_capture.native_free_pages(self, (free_index,))
             if self.need_sort:
                 self.release_pages = torch.cat((self.release_pages, free_index))
             else:

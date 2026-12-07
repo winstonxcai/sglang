@@ -1,3 +1,5 @@
+# Remnant capture changes. Author: Winston Cai.
+
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, List, Literal, Optional, TypeAlias, Union, cast
@@ -123,10 +125,10 @@ class CompressorBackendMixin:
             is_online=is_online,
         )
 
-        if latent_capture.enabled() and compress_ratio == 4 and not is_indexer:
+        if (observer := latent_capture.active()) is not None and compress_ratio == 4 and not is_indexer:
             if kv_layout is not KVLayout.V4 or bf16_store or fp8_2buff:
                 raise RuntimeError("capture requires the stock V4 combined FP8/BF16 layout")
-            latent_capture.live().store(
+            observer.store(
                 "dsv4", capture_layer, capture_batch, kv_compressed, out_loc,
                 norm.weight, norm.variance_epsilon, plan, freqs_cis_cache,
             )
