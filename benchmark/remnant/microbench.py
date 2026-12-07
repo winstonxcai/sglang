@@ -88,6 +88,7 @@ PAGE_SIZE = 64  # Production C4 geometry: base page 256 / compress ratio 4.
 EPS = 1e-6
 ATOL = RTOL = 2e-2
 BASELINE_STORE_MODULE = None
+PACKED_ROWS_MODULE = None
 
 
 def configure(mode: str, keep_count: int = 256) -> None:
@@ -847,6 +848,17 @@ def store_operations(
     }
 
 
+def check_expanded_rows(actual: torch.Tensor, expected: torch.Tensor, name: str) -> None:
+    """Expanded BF16 [rows,512] against the Torch decode of the same packed rows."""
+    actual = actual.float()
+    if not torch.equal(actual[:, :448], expected[:, :448]):
+        raise AssertionError(f"{name}: expanded coordinates differ from the row decode")
+    # The kernel rounds one fused multiply-add; Torch rounds a complex product.
+    torch.testing.assert_close(
+        actual[:, 448:], expected[:, 448:], rtol=2**-7, atol=1e-5, msg=f"{name}: rotated tail"
+    )
+
+
 def prefill_compressed_selection(selected, physical, available):
     """Build matching [query, 1, top-k] raw/physical IDs and int32 live lengths."""
     raw_ids = selected.unsqueeze(1)
@@ -859,6 +871,7 @@ def prefill_read_operations(
     case: PrefillReadCase,
     seed: int,
     keep_counts: tuple[int, ...] = PREFILL_KEEP_COUNTS,
+    reader: str = "scalar",
 ) -> tuple[list[Operation], dict]:
     """Production C4/SWA preparation and sparse prefill, with variant-owned banks.
 
@@ -980,9 +993,12 @@ def prefill_read_operations(
     )
     operations = []
     native_q, native_sink, real_heads = native_query(q, sink)
-    for label, layout in prefill_path_layouts(keep_counts).items():
+    freqs_real = torch.view_as_real(freqs)
+    for label, layout in prefill_path_layouts(keep_counts, reader).items():
         mode = layout["implementation"]
         keep_count = layout["packed_keep_count"] or 256
+        # Both read through the stock kernel's BF16 [C4+SWA,1,512] workspace.
+        stock = mode == "baseline" or reader == "expand"
         configure(mode, keep_count)
         if mode == "baseline":
             source = baseline
@@ -1019,7 +1035,7 @@ def prefill_read_operations(
         swa_sources = [swa_source.clone() for _ in range(banks)]
         workspaces = (
             [torch.empty((rows + swa_rows, 1, 512), device="cuda", dtype=torch.bfloat16) for _ in range(banks)]
-            if mode == "baseline" else []
+            if stock else []
         )
         # The stock gather combines logical C4 and SWA IDs. The packed kernel
         # takes physical pages and retains separate raw IDs for C4 RoPE.
@@ -1029,12 +1045,16 @@ def prefill_read_operations(
         cursor = [0]
 
         def call(mode=mode, sources=sources, local_views=local_views, swa_sources=swa_sources,
-                 workspaces=workspaces, keep_count=keep_count, cursor=cursor):
+                 workspaces=workspaces, keep_count=keep_count, cursor=cursor, stock=stock):
             bank = cursor[0] % banks
             cursor[0] += 1
-            if mode == "baseline":
+            if stock:
                 workspace = workspaces[bank]
-                dequantize_k_cache_paged(sources[bank], physical, PAGE_SIZE, out=workspace[:rows])
+                if mode == "baseline":
+                    dequantize_k_cache_paged(sources[bank], physical, PAGE_SIZE, out=workspace[:rows])
+                else:
+                    PACKED_ROWS_MODULE.expand_packed_rows(
+                        workspace[:rows], *sources[bank], physical, raw, freqs_real)
                 dequantize_k_cache_paged(swa_sources[bank], swa_ids, case.swa_page_size, out=workspace[rows:])
                 if real_heads is not None:
                     native_q[:, :real_heads].copy_(q)
@@ -1057,7 +1077,8 @@ def prefill_read_operations(
                 keep_count,
             )
 
-        def validate(mode=mode, call=call, cursor=cursor, expected_workspace=expected_workspace):
+        def validate(mode=mode, call=call, cursor=cursor, expected_workspace=expected_workspace,
+                     stock=stock, workspaces=workspaces, label=label):
             ids = indices[sample_ids, 0].long()
             valid = (torch.arange(ids.shape[1], device="cuda") < lengths[sample_ids, None]) & (ids >= 0)
             kv = expected_workspace[ids.clamp_min(0)].float()
@@ -1067,8 +1088,11 @@ def prefill_read_operations(
             probs = (scores - torch.logaddexp(lse, sink)[..., None]).exp()
             expected = torch.einsum("qhk,qkd->qhd", probs, kv).bfloat16()
             for _ in range(banks):
+                bank = cursor[0] % banks
                 result = call()
-                if mode == "baseline":
+                if stock and mode != "baseline":
+                    check_expanded_rows(workspaces[bank][:rows, 0], expected_workspace[:rows], label)
+                if stock:
                     out, max_logits, logs = result
                     torch.testing.assert_close(max_logits[sample_ids], scores.amax(-1) / math.log(2), atol=ATOL, rtol=RTOL)
                     torch.testing.assert_close(logs[sample_ids], lse / math.log(2), atol=ATOL, rtol=RTOL)
@@ -1079,16 +1103,21 @@ def prefill_read_operations(
                 torch.testing.assert_close(out[sample_ids], expected, atol=ATOL, rtol=RTOL)
             cursor[0] = 0
 
-        kernels = ("attention_kernel",) if mode == "remnant" else ("dequantize_k_cache_paged", "sparse_attn_fwd_kernel")
+        kernels = ("dequantize_k_cache_paged", "sparse_attn_fwd_kernel") if stock else ("attention_kernel",)
+        if stock and mode != "baseline":
+            kernels = ("expand_packed_rows_kernel", *kernels)
         operations.append(Operation(mode, call, (sources, swa_sources, workspaces), validate, kernels,
                                     keep_count=keep_count, label=label))
     return operations, {
         "common_inputs_sha256": common_hash,
         "prefill_backend": PREFILL_BACKEND,
-        "path_layouts": prefill_path_layouts(keep_counts),
+        "path_layouts": prefill_path_layouts(keep_counts, reader),
         "baseline_query_heads": native_q.shape[-2],
         "c4_rows": rows, "swa_rows": swa_rows, "cache_policy": case.cache_policy, "buffer_banks": banks,
-        "workspace_bytes": {"baseline": (rows + swa_rows) * 1024, "remnant": 0},
+        "workspace_bytes": {
+            "baseline": (rows + swa_rows) * 1024,
+            "remnant": (rows + swa_rows) * 1024 if reader == "expand" else 0,
+        },
         "validation": {"sampled_query_ids": sample_ids.tolist(), "attention_reference": "Torch softmax including sink"},
     }
 
@@ -1290,6 +1319,11 @@ def main() -> None:
                 raise RuntimeError(
                     "baseline CPU binary lacks production forward entry point"
                 )
+        if args.packed_rows_library:
+            from tvm_ffi import load_module
+
+            if not callable(load_module(args.packed_rows_library).expand_packed_rows):
+                raise RuntimeError("packed-row CPU binary lacks its expand entry point")
         print(json.dumps({"protocol": PROTOCOL, "cases": len(cases), "modes": modes}))
         return
     if (
@@ -1306,6 +1340,13 @@ def main() -> None:
     from tvm_ffi import load_module
 
     BASELINE_STORE_MODULE = load_module(args.baseline_store_library)
+    if args.prefill_reader == "expand":
+        global PACKED_ROWS_MODULE
+        if not args.packed_rows_library or not Path(args.packed_rows_library).is_file():
+            raise RuntimeError(
+                "--prefill-reader expand needs the CPU-built --packed-rows-library"
+            )
+        PACKED_ROWS_MODULE = load_module(args.packed_rows_library)
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     base = Path(args.output or f"microbench-{stamp}").with_suffix("")
     if is_prefill:
@@ -1383,7 +1424,8 @@ def main() -> None:
                 if can_write:
                     write_results(payload, base)
                 operations, identity = (
-                    factory(case, args.seed, parse_prefill_keep_counts(args.prefill_keep_counts))
+                    factory(case, args.seed, parse_prefill_keep_counts(args.prefill_keep_counts),
+                            args.prefill_reader)
                     if is_prefill
                     else factory(case, args.seed, args.keep_count, modes)
                 )
@@ -1435,9 +1477,11 @@ def main() -> None:
     finally:
         configure("baseline")
         payload["source"] = source_manifest()
-        payload["source"]["binaries"][args.baseline_store_library] = hashlib.sha256(
-            Path(args.baseline_store_library).read_bytes()
-        ).hexdigest()
+        for library in (args.baseline_store_library, args.packed_rows_library):
+            if library:
+                payload["source"]["binaries"][library] = hashlib.sha256(
+                    Path(library).read_bytes()
+                ).hexdigest()
         payload["finished_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
         if can_write:
             write_results(payload, base)

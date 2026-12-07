@@ -29,6 +29,9 @@ DEFAULT_DECODE_BATCHES = (8, 16, 24, 28, 32)
 DEFAULT_PREFILL_QUERY_CHUNKS = (128, 512, 1536, 4096, 8192)
 KEEP_COUNTS = tuple(range(64, 512, 64))
 PREFILL_KEEP_COUNTS = (192, 256)
+# scalar: remnant_attention reads packed rows itself. expand: packed rows are
+# unpacked into the workspace of the stock sparse prefill kernel.
+PREFILL_READERS = ("scalar", "expand")
 
 
 def prefill_variants(keep_counts: tuple[int, ...] = PREFILL_KEEP_COUNTS) -> tuple[str, ...]:
@@ -414,6 +417,12 @@ def parser() -> argparse.ArgumentParser:
         help="Packed prefill-read variants timed beside the baseline",
     )
     p.add_argument(
+        "--prefill-reader",
+        choices=PREFILL_READERS,
+        default="scalar",
+        help="How the packed prefill-read variants read their rows",
+    )
+    p.add_argument(
         "--profile-replay-id",
         help="Owning profiler identity for deterministic application replay",
     )
@@ -422,6 +431,10 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--baseline-store-library",
         default=os.environ.get("REMNANT_BASELINE_STORE_LIBRARY"),
+    )
+    p.add_argument(
+        "--packed-rows-library",
+        help="CPU-built packed-row reader library; --prefill-reader expand needs it",
     )
     return p
 
@@ -439,6 +452,10 @@ def selected_cases(args) -> list:
         raise ValueError("--profile-path requires --suite prefill-read")
     elif parse_prefill_keep_counts(args.prefill_keep_counts) != PREFILL_KEEP_COUNTS:
         raise ValueError("--prefill-keep-counts requires --suite prefill-read")
+    elif args.prefill_reader != "scalar":
+        raise ValueError("--prefill-reader requires --suite prefill-read")
+    if args.prefill_reader == "expand" and args.profile_path:
+        raise ValueError("--prefill-reader expand has no profile mode")
     if args.profile_replay_id and not args.profile_path:
         raise ValueError("--profile-replay-id requires a prefill --profile-path")
     modes = (
@@ -668,7 +685,9 @@ def case_suite(case: DecodeCase | StoreCase | PrefillReadCase) -> str:
     return "decode" if isinstance(case, DecodeCase) else "store"
 
 
-def prefill_path_layouts(keep_counts: tuple[int, ...] = PREFILL_KEEP_COUNTS) -> dict:
+def prefill_path_layouts(
+    keep_counts: tuple[int, ...] = PREFILL_KEEP_COUNTS, reader: str = "scalar"
+) -> dict:
     layouts = {
         "baseline": {
             "implementation": "baseline",
@@ -681,6 +700,7 @@ def prefill_path_layouts(keep_counts: tuple[int, ...] = PREFILL_KEEP_COUNTS) -> 
             "implementation": "remnant",
             "packed_keep_count": keep_count,
             "record_bytes": keep_count + 72,
+            **({} if reader == "scalar" else {"reader": reader}),
         }
     return layouts
 

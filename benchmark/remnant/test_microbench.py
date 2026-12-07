@@ -115,6 +115,7 @@ def test_prefill_passes_causal_compressed_lengths_to_flashmla():
         local_views=["swa"],
         swa_sources=[],
         workspaces=[],
+        stock=False,
         keep_count=192,
         sources=[("values", "bitmaps", "scales")],
         cursor=[0],
@@ -697,6 +698,7 @@ def test_prefill_workspace_dtype_and_independent_constant_attention_on_cpu():
         keep_count=256,
         expected_workspace=torch.ones((2, 512), dtype=torch.float32),
         workspaces=workspaces,
+        stock=True,
         split_workspace=None,
         sources=[],
         cursor=cursor,
@@ -2608,5 +2610,21 @@ def test_prefill_keep_counts_select_the_timed_variants():
                 ["--suite", "prefill-read", "--prefill-keep-counts", "100"],
                 ["--suite", "prefill-read", "--prefill-keep-counts", "64", "--profile-path", "packed192"],
                 ["--suite", "decode", "--prefill-keep-counts", "64"]):
+        with pytest.raises(ValueError):
+            cases.selected_cases(cases.parser().parse_args(bad))
+
+
+def test_prefill_reader_selects_how_packed_variants_read_rows():
+    # The default layouts stay as the timing judge records them.
+    assert cases.prefill_path_layouts((128,))["packed128"] == {
+        "implementation": "remnant", "packed_keep_count": 128, "record_bytes": 200}
+    expanded = cases.prefill_path_layouts((128,), "expand")
+    assert expanded["packed128"]["reader"] == "expand"
+    assert expanded["baseline"] == cases.prefill_path_layouts()["baseline"]
+    args = cases.parser().parse_args(["--suite", "prefill-read", "--prefill-reader", "expand"])
+    assert cases.selected_cases(args)
+    for bad in (["--suite", "decode", "--prefill-reader", "expand"],
+                ["--suite", "prefill-read", "--prefill-reader", "expand", "--profile-path", "packed192",
+                 "--case", "prefill_h64_s143360_q512_warm_complete"]):
         with pytest.raises(ValueError):
             cases.selected_cases(cases.parser().parse_args(bad))
