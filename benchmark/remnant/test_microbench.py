@@ -2462,7 +2462,7 @@ def test_deepseek_head_width_reaches_attention(
     profile = cache.resolve_cache_profile(
         SimpleNamespace(kv_cache_format=cache_format), config
     )
-    model = SimpleNamespace(remnant_profile=profile)
+    model = SimpleNamespace(remnant_profile=profile, kv_cache_reader="reference")
     platform = SimpleNamespace(is_sm90=True, is_sm100=False, is_sm120=False)
     core = Mock()
     core.c4_sparse_raw_indices = torch.zeros((queries, 64), dtype=torch.int32)
@@ -2486,7 +2486,8 @@ def test_deepseek_head_width_reaches_attention(
         mtp_enabled=False,
         trtllm_attn=False,
         is_dsv41=family == "dsv41",
-        _use_sparse_prefill=lambda *a, **k: queries > 1,
+        packed_tensor_reader=False,
+        takes_sparse_prefill=lambda *a, **k: queries > 1,
         _q8kv8_sparse_prefill=False,
         _forward_prefill_sparse=Mock(),
         head_dim_v=512,
@@ -2524,7 +2525,7 @@ def test_deepseek_head_width_reaches_attention(
         attn_sink=torch.arange(64, dtype=torch.float32),
         _attn_sink_local=None,
     )
-    heads = env["_kernel_num_heads"](layer, queries)
+    heads = env["_kernel_num_heads"](layer, queries, SimpleNamespace(), backend)
     assert heads == expected_heads
     sink = env["_local_attn_sink"](layer, heads)
     expected = list(range(rank * local_heads, (rank + 1) * local_heads))
