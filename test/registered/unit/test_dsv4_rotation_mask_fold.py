@@ -5,7 +5,7 @@ Author: Winston Cai.
 
 import torch
 
-from sglang.srt.remnant import config, fold
+from sglang.srt.remnant import config, fold, reference
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -66,6 +66,34 @@ def test_folded_weights_read_stored_rows_as_the_model_reads_its_own():
         wo @ out.reshape(GROUPS, -1).T,
         atol=1e-9,
         rtol=1e-9,
+    )
+
+
+def test_both_writes_store_rows_in_the_basis_the_folded_query_reads():
+    """Compressed rows go through E with the norm weight folded in, window rows through D."""
+    generator = torch.Generator().manual_seed(8)
+    decoder = orthogonal(8).float()
+    encoder = decoder.T + 0.05 * torch.randn(NOPE, NOPE, generator=generator)
+    norm_weight = torch.rand(config.HEAD_DIM, generator=generator) + 0.5
+    latent = torch.randn(5, config.HEAD_DIM, generator=generator)
+    normalized = latent * torch.rsqrt(latent.square().mean(-1, keepdim=True) + 1e-6)
+    torch.testing.assert_close(
+        normalized @ fold.write_encoder(encoder=encoder, norm_weight=norm_weight),
+        reference.rotation_features(latent, norm_weight, 1e-6, encoder),
+        atol=1e-5,
+        rtol=1e-5,
+    )
+
+    wq = torch.randn(HEADS * config.HEAD_DIM, 32, generator=generator)
+    x = torch.randn(32, generator=generator)
+    keys = torch.randn(7, config.HEAD_DIM, generator=generator)
+    q = (wq @ x).reshape(HEADS, config.HEAD_DIM)
+    q_folded = (fold.fold_query_weight(wq, decoder) @ x.double()).reshape(HEADS, -1)
+    torch.testing.assert_close(
+        q_folded.float() @ fold.rotate_window_rows(keys, decoder).T,
+        q @ keys.T,
+        atol=1e-3,
+        rtol=1e-3,
     )
 
 
