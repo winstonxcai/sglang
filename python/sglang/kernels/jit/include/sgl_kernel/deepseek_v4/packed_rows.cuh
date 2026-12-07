@@ -7,12 +7,12 @@
 #include <sgl_kernel/glm_packed_decode.cuh>
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <stdint.h>
 
 namespace sglang::deepseek_v4::packed_rows {
 
-constexpr uint64_t kLanes = 0x0001000100010001ull;
 constexpr int kStageGuard = 16;  // Zero bytes after a staged row; glm_expand8 reads up to 12.
 
 /// \brief One thread's quarter of a row: 128 coordinates, two bitmap words.
@@ -22,20 +22,17 @@ struct RowPart {
   int prefix;               // Retained coordinates before this part.
 };
 
-// Exact for 7 <= scale <= 246, where every normal code scales to a normal BF16:
-// three mantissa bits survive, and the exponent field is e + scale - 7.
-__device__ __forceinline__ uint64_t fast_bf16x4(uint32_t codes, uint64_t exponent, uint64_t& slow) {
-  const uint32_t lo = __byte_perm(codes, 0u, 0x4140u);
-  const uint32_t hi = __byte_perm(codes, 0u, 0x4342u);
-  const uint64_t x = lo | (static_cast<uint64_t>(hi) << 32);
-  const uint64_t magnitude = x & (0x7f * kLanes);
-  const uint64_t nonzero = (magnitude + 0x7f * kLanes) & (0x80 * kLanes);
-  const uint64_t normal = ((magnitude & (0x78 * kLanes)) + 0x78 * kLanes) & (0x80 * kLanes);
-  // Subnormal and NaN codes leave the exact-bits path.
-  slow |= (nonzero & ~normal) | ((magnitude + kLanes) & (0x80 * kLanes));
-  const uint64_t ones = nonzero >> 7;
-  const uint64_t keep = (ones << 16) - ones;
-  return (((magnitude << 4) + exponent) & keep) | ((x & (0x80 * kLanes)) << 8);
+// Four E4M3 codes times a power of two, as BF16 bits with the low code first.
+// Every conversion is a hardware instruction on SM90.
+__device__ __forceinline__ uint64_t scaled_bf16x4(uint32_t codes, __nv_bfloat162 factor) {
+  const __nv_fp8x2_storage_t low_codes = static_cast<__nv_fp8x2_storage_t>(codes);
+  const __nv_fp8x2_storage_t high_codes = static_cast<__nv_fp8x2_storage_t>(codes >> 16);
+  const float2 low = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(low_codes, __NV_E4M3)));
+  const float2 high = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(high_codes, __NV_E4M3)));
+  const __nv_bfloat162 first = __hmul2(__floats2bfloat162_rn(low.x, low.y), factor);
+  const __nv_bfloat162 second = __hmul2(__floats2bfloat162_rn(high.x, high.y), factor);
+  return *reinterpret_cast<const uint32_t*>(&first) |
+         (static_cast<uint64_t>(*reinterpret_cast<const uint32_t*>(&second)) << 32);
 }
 
 __device__ __forceinline__ uint64_t generic_bf16x4(uint32_t codes, uint32_t scale) {
@@ -54,18 +51,22 @@ __device__ __forceinline__ uint64_t generic_bf16x4(uint32_t codes, uint32_t scal
 /// \brief Sixteen E4M3 codes sharing one UE8M0 scale as BF16, low code first.
 __device__ __forceinline__ void codes16_to_bf16(
     uint32_t c0, uint32_t c1, uint32_t c2, uint32_t c3, uint32_t scale, ulonglong2& first, ulonglong2& second) {
-  const uint64_t exponent = (static_cast<uint64_t>(scale - 7) << 7) * kLanes;
-  uint64_t slow = scale - 7 > 239u;
-  first.x = fast_bf16x4(c0, exponent, slow);
-  first.y = fast_bf16x4(c1, exponent, slow);
-  second.x = fast_bf16x4(c2, exponent, slow);
-  second.y = fast_bf16x4(c3, exponent, slow);
-  if (slow) {
+  // For 16 <= scale <= 246 the factor and every product are normal BF16 or
+  // zero, so the BF16 multiply is exact; other scales round once in float.
+  if (scale - 16u > 230u) {
     first.x = generic_bf16x4(c0, scale);
     first.y = generic_bf16x4(c1, scale);
     second.x = generic_bf16x4(c2, scale);
     second.y = generic_bf16x4(c3, scale);
+    return;
   }
+  // 2^(scale - 127) has the scale byte as its BF16 exponent field.
+  const uint32_t factor_bits = (scale << 7) * 0x10001u;
+  const __nv_bfloat162 factor = *reinterpret_cast<const __nv_bfloat162*>(&factor_bits);
+  first.x = scaled_bf16x4(c0, factor);
+  first.y = scaled_bf16x4(c1, factor);
+  second.x = scaled_bf16x4(c2, factor);
+  second.y = scaled_bf16x4(c3, factor);
 }
 
 /// \brief Stage one row's bytes and load this thread's bitmap words and scales.
