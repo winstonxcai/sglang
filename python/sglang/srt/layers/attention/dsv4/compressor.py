@@ -381,6 +381,10 @@ class Compressor(BaseFusedOp):
             self._init_fp4_norm_weight()
         self.rotary_emb = rotary_emb
         self.freqs_cis = freqs_cis
+        # Rotation-mask write matrices of a ratio-4 layer; None without a mask.
+        # FP32 [512, 512] with features = rmsnorm(row) @ encoder, and FP32 [512].
+        self.register_buffer("mask_encoder", None, persistent=False)
+        self.register_buffer("mask_selection", None, persistent=False)
 
         self.ape_converted = False
 

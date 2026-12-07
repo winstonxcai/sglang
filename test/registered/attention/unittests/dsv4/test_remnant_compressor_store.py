@@ -23,7 +23,7 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 @pytest.mark.parametrize("keep_count", [64, 128, 192, 256, 320, 384, 448])
 @pytest.mark.parametrize("phase", ["decode", "prefill"])
-@pytest.mark.parametrize("mode", ["packed", "native", "c128", "indexer"])
+@pytest.mark.parametrize("mode", ["packed", "rotation", "native", "c128", "indexer"])
 def test_compressor_routes_store(phase, mode, keep_count):
     ratio = 128 if mode == "c128" else 4
     dim = 128 if mode == "indexer" else 512
@@ -43,9 +43,13 @@ def test_compressor_routes_store(phase, mode, keep_count):
     pool = mock.Mock()
     pool.get_packed_buffers.return_value = (
         torch.empty((1, 64, keep_count), dtype=torch.uint8),
+        torch.empty((1, 64, 8), dtype=torch.uint64),
+        torch.empty((1, 64, 8), dtype=torch.uint8),
     )
     fused = mock.Mock()
+    encoder = torch.eye(dim) * 2.0 if mode == "rotation" else None
     with (
+        mock.patch.object(module, "store_rotation_rows") as rotation,
         mock.patch.object(remnant, "packed_enabled", return_value=mode != "native"),
         mock.patch.object(module, "compress_forward", return_value=latent),
         mock.patch.object(module, "is_overlap_compress", return_value=False),
@@ -72,8 +76,26 @@ def test_compressor_routes_store(phase, mode, keep_count):
             out_loc=torch.arange(2, dtype=torch.int32),
             packed_pool=pool,
             packed_layer_id=0,
+            mask_encoder=encoder,
+            mask_selection=None if encoder is None else torch.ones(dim),
         )
-        if mode == "packed":
+        if mode == "rotation":
+            # Decode multiplies inside the kernel; prefill hands it features.
+            call = rotation.call_args.kwargs
+            rotation.assert_called_once()
+            assert call["decode"] == (phase == "decode")
+            assert torch.equal(call["plan"], plan[1].view(torch.int32))
+            if phase == "decode":
+                assert call["rows"] is latent and call["encoder"] is encoder
+            else:
+                rms = latent.square().mean(-1, keepdim=True).add(1e-5).sqrt()
+                assert call["encoder"] is None
+                torch.testing.assert_close(call["rows"], 2.0 * latent / rms)
+            fused.assert_not_called()
+            native.assert_not_called()
+            pool.set_rope_freqs.assert_called_once()
+        elif mode == "packed":
+            rotation.assert_not_called()
             fused.assert_called_once()
             assert fused.call_args.args[0] is latent
             assert torch.equal(fused.call_args.args[3], plan[1].view(torch.int32))

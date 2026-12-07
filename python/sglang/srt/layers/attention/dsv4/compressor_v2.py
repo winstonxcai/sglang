@@ -17,6 +17,7 @@ from sglang.kernels.ops.attention.dsv4 import (
     compress_norm_rope_store,
 )
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
+from sglang.kernels.ops.attention.dsv4.packed_rows import store_rotation_rows
 from sglang.srt import remnant as _sg_lr
 from sglang.srt.environ import envs
 from sglang.srt.remnant import capture as _capture
@@ -57,6 +58,39 @@ def _extract_positions_from_plan(
     return positions
 
 
+def _store_rotation_mask_rows(
+    *,
+    latent: torch.Tensor,
+    eps: float,
+    plan: CompressMetadata,
+    out_loc: torch.Tensor,
+    encoder: torch.Tensor,
+    selection: torch.Tensor,
+    buffers: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+) -> None:
+    """Write packed rows under a rotation mask."""
+    values, bitmap, scales = buffers
+    decode = bool(plan.is_decode)
+    rows = latent
+    if not decode:
+        # A prefill chunk has thousands of rows; one GEMM computes their
+        # features, where the kernel would multiply row by row.
+        mean = latent.square().mean(dim=-1, keepdim=True)
+        rows = (latent * torch.rsqrt(mean + eps)) @ encoder
+    store_rotation_rows(
+        rows=rows,
+        encoder=encoder if decode else None,
+        selection=selection,
+        eps=eps,
+        plan=plan[1].view(torch.int32),
+        locations=out_loc,
+        decode=decode,
+        values=values,
+        bitmap=bitmap,
+        scales=scales,
+    )
+
+
 class CompressorBackendMixin:
     def __init__(self):
         super().__init__()
@@ -94,6 +128,8 @@ class CompressorBackendMixin:
         kv_cache_rope: Optional[torch.Tensor] = None,
         packed_pool=None,
         packed_layer_id: Optional[int] = None,
+        mask_encoder: Optional[torch.Tensor] = None,
+        mask_selection: Optional[torch.Tensor] = None,
         capture_batch=None,
         capture_layer=None,
     ) -> None:
@@ -148,6 +184,17 @@ class CompressorBackendMixin:
                 raise RuntimeError("Packed requires the V4 layout, not V4.1")
             assert packed_pool is not None and packed_layer_id is not None
             packed_pool.set_rope_freqs(packed_layer_id, freqs_cis_cache)
+            if mask_encoder is not None:
+                _store_rotation_mask_rows(
+                    latent=kv_compressed,
+                    eps=norm.variance_epsilon,
+                    plan=plan,
+                    out_loc=out_loc,
+                    encoder=mask_encoder,
+                    selection=mask_selection,
+                    buffers=packed_pool.get_packed_buffers(packed_layer_id),
+                )
+                return
             from sgl_kernel.flash_mla import remnant_store_c4
 
             remnant_store_c4(
@@ -247,6 +294,8 @@ class CompressorBackendMixin:
         kv_cache_rope = None
         packed_pool = None
         packed_layer_id = None
+        mask_encoder = None
+        mask_selection = None
         if compressor.is_in_indexer:
             page_size = token_to_kv_pool.get_index_k_page_size(compressor.ratio)
             if use_hip_fp4:
@@ -275,6 +324,8 @@ class CompressorBackendMixin:
                 kv_cache = None
                 packed_pool = compress_kv_pool
                 packed_layer_id = compress_layer_id
+                mask_encoder = compressor.mask_encoder
+                mask_selection = compressor.mask_selection
             else:
                 kv_cache = token_to_kv_pool.get_extra_key_buffer(layer_id)
             page_size = token_to_kv_pool.get_extra_key_page_size(layer_id)
@@ -303,6 +354,8 @@ class CompressorBackendMixin:
             bf16_store=bf16_store,
             packed_pool=packed_pool,
             packed_layer_id=packed_layer_id,
+            mask_encoder=mask_encoder,
+            mask_selection=mask_selection,
             capture_batch=forward_batch,
             capture_layer=layer_id,
             kv_scale_cache=kv_scale_cache,
