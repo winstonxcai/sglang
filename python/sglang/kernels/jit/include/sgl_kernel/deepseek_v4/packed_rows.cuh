@@ -46,9 +46,26 @@ __device__ __forceinline__ uint64_t generic_bf16x4(uint32_t codes, uint32_t scal
     code.__x = (codes >> (8 * i)) & 0xff;
     const __nv_bfloat16 value =
         __float2bfloat16_rn(ldexpf(static_cast<float>(code), static_cast<int>(scale) - 127));
-    out |= static_cast<uint64_t>(value.__x) << (16 * i);
+    out |= static_cast<uint64_t>(__bfloat16_as_ushort(value)) << (16 * i);
   }
   return out;
+}
+
+/// \brief Sixteen E4M3 codes sharing one UE8M0 scale as BF16, low code first.
+__device__ __forceinline__ void codes16_to_bf16(
+    uint32_t c0, uint32_t c1, uint32_t c2, uint32_t c3, uint32_t scale, ulonglong2& first, ulonglong2& second) {
+  const uint64_t exponent = (static_cast<uint64_t>(scale - 7) << 7) * kLanes;
+  uint64_t slow = scale - 7 > 239u;
+  first.x = fast_bf16x4(c0, exponent, slow);
+  first.y = fast_bf16x4(c1, exponent, slow);
+  second.x = fast_bf16x4(c2, exponent, slow);
+  second.y = fast_bf16x4(c3, exponent, slow);
+  if (slow) {
+    first.x = generic_bf16x4(c0, scale);
+    first.y = generic_bf16x4(c1, scale);
+    second.x = generic_bf16x4(c2, scale);
+    second.y = generic_bf16x4(c3, scale);
+  }
 }
 
 /// \brief Stage one row's bytes and load this thread's bitmap words and scales.
@@ -106,18 +123,7 @@ __device__ __forceinline__ void expand_fragment(
   const uint32_t bits = static_cast<uint32_t>(word >> (48 - offset)) & 0xffff;
   const uint2 a = glm_expand8<true, Keep>(scratch, rank, bits >> 8);
   const uint2 b = glm_expand8<true, Keep>(scratch, rank + __popc(bits >> 8), bits & 255);
-  const uint64_t exponent = (static_cast<uint64_t>(scale - 7) << 7) * kLanes;
-  uint64_t slow = scale - 7 > 239u;
-  first.x = fast_bf16x4(a.x, exponent, slow);
-  first.y = fast_bf16x4(a.y, exponent, slow);
-  second.x = fast_bf16x4(b.x, exponent, slow);
-  second.y = fast_bf16x4(b.y, exponent, slow);
-  if (slow) {
-    first.x = generic_bf16x4(a.x, scale);
-    first.y = generic_bf16x4(a.y, scale);
-    second.x = generic_bf16x4(b.x, scale);
-    second.y = generic_bf16x4(b.y, scale);
-  }
+  codes16_to_bf16(a.x, a.y, b.x, b.y, scale, first, second);
 }
 
 __device__ __forceinline__ float bf16_bits_to_float(uint64_t bits) {
@@ -125,7 +131,7 @@ __device__ __forceinline__ float bf16_bits_to_float(uint64_t bits) {
 }
 
 __device__ __forceinline__ uint64_t rounded_bf16_bits(float x) {
-  return __float2bfloat16_rn(x).__x;
+  return __bfloat16_as_ushort(__float2bfloat16_rn(x));
 }
 
 /// \brief Rotate two (even, odd) BF16 pairs by two (cos, sin) pairs.
