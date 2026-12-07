@@ -77,6 +77,7 @@ from sglang.kernels.ops.attention.dsv4.compress import (
     CompressorDecodePlan,
     CompressorPrefillPlan,
 )
+from sglang.kernels.ops.attention.dsv4.packed_rows import DECODE_PARTIAL, decode_splits
 from sglang.srt.remnant.reference import (
     _ue8m0_quantize,
     pack_rows_ref,
@@ -550,6 +551,7 @@ def decode_operations(
     seed: int,
     keep_count: int = 256,
     modes: tuple[str, ...] | None = None,
+    reader: str = "scalar",
 ) -> tuple[list[Operation], dict]:
     modes = benchmark_modes(keep_count, None if modes is None else ",".join(modes))
     rows = case.batch * case.topk
@@ -623,10 +625,31 @@ def decode_operations(
         matched = rotate_tail(decoded, raw_rows * 4, freqs)
     operations = []
     native_q, _, real_heads = native_query(q)
+    freqs_real = torch.view_as_real(freqs)
+    tensor_splits = decode_splits(
+        queries=case.batch,
+        window_width=case.swa_length,
+        width=case.topk,
+        sm_count=torch.cuda.get_device_properties(0).multi_processor_count,
+    )
     for mode in modes:
         configure(mode, keep_count)
         mla_meta = flash_mla.get_mla_metadata()[0]
-        def call(mode=mode, mla_meta=mla_meta):
+        tensor = mode == "remnant" and reader == "tensor"
+        def call(mode=mode, mla_meta=mla_meta, tensor=tensor):
+            if tensor:
+                out = torch.empty_like(q)
+                lse = torch.empty((case.batch, case.heads, 1), device="cuda")
+                partials = None
+                if tensor_splits > 1:
+                    partials = torch.empty(
+                        (case.batch, tensor_splits, case.heads, DECODE_PARTIAL), device="cuda"
+                    )
+                PACKED_ROWS_MODULE.packed_rows_decode(
+                    out, lse, partials, q, baseline_view(swa_storage), swa_indices, swa_lengths,
+                    *caches[mode], physical, raw, lengths, freqs_real, None, 512**-0.5,
+                )
+                return out, lse
             if mode == "remnant":
                 return flash_mla.remnant_attention(
                     q, baseline_view(swa_storage), swa_indices, swa_lengths, physical, lengths,
@@ -661,6 +684,10 @@ def decode_operations(
             check_output(call(), reference(), f"{case.name}/{mode}")
 
         kernels = ("attention_kernel",) if mode == "remnant" else ("splitkv", "combine")
+        if tensor:
+            kernels = ("packed_decode_kernel",) + (
+                ("packed_decode_combine_kernel",) if tensor_splits > 1 else ()
+            )
         operations.append(
             Operation(
                 mode,
@@ -1322,8 +1349,11 @@ def main() -> None:
         if args.packed_rows_library:
             from tvm_ffi import load_module
 
-            if not callable(load_module(args.packed_rows_library).expand_packed_rows):
-                raise RuntimeError("packed-row CPU binary lacks its expand entry point")
+            rows_module = load_module(args.packed_rows_library)
+            if not callable(rows_module.expand_packed_rows) or not callable(
+                rows_module.packed_rows_decode
+            ):
+                raise RuntimeError("packed-row CPU binary lacks a reader entry point")
         print(json.dumps({"protocol": PROTOCOL, "cases": len(cases), "modes": modes}))
         return
     if (
@@ -1340,11 +1370,11 @@ def main() -> None:
     from tvm_ffi import load_module
 
     BASELINE_STORE_MODULE = load_module(args.baseline_store_library)
-    if args.prefill_reader == "expand":
+    if args.prefill_reader == "expand" or args.decode_reader == "tensor":
         global PACKED_ROWS_MODULE
         if not args.packed_rows_library or not Path(args.packed_rows_library).is_file():
             raise RuntimeError(
-                "--prefill-reader expand needs the CPU-built --packed-rows-library"
+                "the expand and tensor readers need the CPU-built --packed-rows-library"
             )
         PACKED_ROWS_MODULE = load_module(args.packed_rows_library)
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -1423,12 +1453,17 @@ def main() -> None:
                 payload["cases"].append(record)
                 if can_write:
                     write_results(payload, base)
-                operations, identity = (
-                    factory(case, args.seed, parse_prefill_keep_counts(args.prefill_keep_counts),
-                            args.prefill_reader)
-                    if is_prefill
-                    else factory(case, args.seed, args.keep_count, modes)
-                )
+                if is_prefill:
+                    operations, identity = factory(
+                        case, args.seed, parse_prefill_keep_counts(args.prefill_keep_counts),
+                        args.prefill_reader,
+                    )
+                elif factory is decode_operations:
+                    operations, identity = factory(
+                        case, args.seed, args.keep_count, modes, args.decode_reader
+                    )
+                else:
+                    operations, identity = factory(case, args.seed, args.keep_count, modes)
                 record.update(identity)
                 if replay_payload is not None:
                     prior = next(

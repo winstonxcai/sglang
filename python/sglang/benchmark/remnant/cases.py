@@ -32,6 +32,9 @@ PREFILL_KEEP_COUNTS = (192, 256)
 # scalar: remnant_attention reads packed rows itself. expand: packed rows are
 # unpacked into the workspace of the stock sparse prefill kernel.
 PREFILL_READERS = ("scalar", "expand")
+# scalar: remnant_attention. tensor: the packed-row WGMMA decode, 16 heads at most.
+DECODE_READERS = ("scalar", "tensor")
+DECODE_TENSOR_MAX_HEADS = 16
 
 
 def prefill_variants(keep_counts: tuple[int, ...] = PREFILL_KEEP_COUNTS) -> tuple[str, ...]:
@@ -423,6 +426,12 @@ def parser() -> argparse.ArgumentParser:
         help="How the packed prefill-read variants read their rows",
     )
     p.add_argument(
+        "--decode-reader",
+        choices=DECODE_READERS,
+        default="scalar",
+        help="How the decode suite's remnant mode reads packed rows",
+    )
+    p.add_argument(
         "--profile-replay-id",
         help="Owning profiler identity for deterministic application replay",
     )
@@ -434,7 +443,7 @@ def parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--packed-rows-library",
-        help="CPU-built packed-row reader library; --prefill-reader expand needs it",
+        help="CPU-built packed-row reader library, for --prefill-reader expand and --decode-reader tensor",
     )
     return p
 
@@ -470,6 +479,13 @@ def selected_cases(args) -> list:
     )
     b = positive_ints(args.batches, "--batches")
     k = positive_ints(args.topk_lengths, "--topk-lengths", 512)
+    if args.decode_reader == "tensor":
+        if args.suite not in ("all", "decode"):
+            raise ValueError("--decode-reader requires --suite all or decode")
+        if max(h) > DECODE_TENSOR_MAX_HEADS:
+            raise ValueError(
+                f"--decode-reader tensor takes at most {DECODE_TENSOR_MAX_HEADS} heads"
+            )
     cases = []
     if args.suite in ("all", "decode"):
         cases += [

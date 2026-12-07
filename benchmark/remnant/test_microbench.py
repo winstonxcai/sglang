@@ -2628,3 +2628,22 @@ def test_prefill_reader_selects_how_packed_variants_read_rows():
                  "--case", "prefill_h64_s143360_q512_warm_complete"]):
         with pytest.raises(ValueError):
             cases.selected_cases(cases.parser().parse_args(bad))
+
+
+def test_tensor_decode_reader_needs_decode_cases_of_sixteen_heads():
+    args = cases.parser().parse_args(["--suite", "decode", "--heads", "16", "--decode-reader", "tensor"])
+    assert {case.heads for case in cases.selected_cases(args)} == {16}
+    assert cases.parser().parse_args([]).decode_reader == "scalar"
+    for bad in (["--suite", "decode", "--decode-reader", "tensor"],
+                ["--suite", "prefill-read", "--heads", "16", "--decode-reader", "tensor"]):
+        with pytest.raises(ValueError):
+            cases.selected_cases(cases.parser().parse_args(bad))
+
+
+def test_decode_splits_follow_shapes_and_fill_the_device():
+    pytest.importorskip("torch")
+    pytest.importorskip("tvm_ffi")
+    from sglang.kernels.ops.attention.dsv4.packed_rows import decode_splits
+
+    for queries, expected in ((8, 9), (32, 8), (512, 1)):
+        assert decode_splits(queries=queries, window_width=64, width=512, sm_count=132) == expected
