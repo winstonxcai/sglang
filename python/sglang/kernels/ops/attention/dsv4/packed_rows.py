@@ -1,4 +1,4 @@
-"""Readers of DeepSeek V4 packed C4 rows (Remnant row format)."""
+"""Readers and the rotation-mask writer of DeepSeek V4 packed C4 rows (Remnant row format)."""
 
 from __future__ import annotations
 
@@ -38,6 +38,15 @@ def _jit_packed_rows_module() -> Module:
             "-DCUTLASS_ENABLE_TENSOR_CORE_MMA=1",
         ],
         extra_dependencies=["cutlass"],
+    )
+
+
+@cache_once
+def _jit_packed_rows_store_module() -> Module:
+    return load_jit(
+        make_name("packed_rows_store"),
+        cuda_files=["deepseek_v4/packed_rows_store.cuh"],
+        cuda_wrappers=[("store_rotation_rows", "store_rotation_rows")],
     )
 
 
@@ -157,3 +166,38 @@ def decode_packed_rows(
         scale,
     )
     return out, lse
+
+
+def store_rotation_rows(
+    *,
+    rows: torch.Tensor,
+    encoder: torch.Tensor | None,
+    selection: torch.Tensor,
+    eps: float,
+    plan: torch.Tensor,
+    locations: torch.Tensor,
+    decode: bool,
+    values: torch.Tensor,
+    bitmap: torch.Tensor,
+    scales: torch.Tensor,
+) -> None:
+    """Write rotation-mask packed C4 rows into caller-owned planes.
+
+    A row keeps the ``keep`` features with the largest ``|feature| * selection``,
+    ties to the lower coordinate, scaled so the kept energy equals the row's,
+    then rounded to BF16 and stored as E4M3 with one UE8M0 scale per 64.
+
+    * ``rows``: float32 ``[rows, 512]``. Latents before RMSNorm when ``encoder``
+      is given, else features.
+    * ``encoder``: float32 ``[512, 512]`` or None. Features are
+      ``rmsnorm(row) @ encoder``, the norm weight folded into its rows.
+    * ``selection``: float32 ``[512]``, exp of the score bias.
+    * ``eps``: RMSNorm epsilon; used only with ``encoder``.
+    * ``plan``: int32 ``[rows, 4]`` compressor plan words.
+    * ``locations``: int32 or int64 destination slots. A decode plan has exactly
+      one per row; a prefill plan indexes them. A negative slot skips its row.
+    * ``values``, ``bitmap``, ``scales``: as in `expand_packed_rows`.
+    """
+    _jit_packed_rows_store_module().store_rotation_rows(
+        rows, encoder, selection, eps, plan, locations, decode, values, bitmap, scales
+    )
