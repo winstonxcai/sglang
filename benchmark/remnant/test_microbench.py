@@ -163,6 +163,24 @@ def test_store_matrix_layouts_are_valid_and_reproducible():
     )
 
 
+def test_rotation_store_matrix_reuses_store_layouts_and_fixes_its_paths():
+    """Its row validation assumes all_valid layouts that the store matrix already defines."""
+    suite = ["--suite", "rotation-store"]
+    specs = cases.selected_cases(cases.parser().parse_args(suite))
+    assert len({c.name for c in specs}) == len(specs)
+    assert {c.layout for c in specs} == {"all_valid", "window"}
+    assert {c for c in specs if c.layout != "window"} <= set(cases.store_cases())
+    for option in (["--modes", "baseline"], ["--keep-count", "128"]):
+        with pytest.raises(ValueError, match="rotation-store"):
+            cases.selected_cases(cases.parser().parse_args(suite + option))
+    paths = ("baseline", "packed256", "rotation128")
+    assert set(cases.paired_ratios({key: [1.0, 2.0] for key in paths})) == {
+        "packed256_over_baseline",
+        "rotation128_over_baseline",
+        "rotation128_over_packed256",
+    }
+
+
 @pytest.mark.parametrize("value", ["", "0", "-1", "8,8", "x", "8,"])
 def test_invalid_matrix_values(value):
     with pytest.raises(ValueError):

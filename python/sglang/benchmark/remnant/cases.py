@@ -18,6 +18,7 @@ from pathlib import Path
 
 PROTOCOL = "remnant-shared-cache-v3"
 PREFILL_PROTOCOL = "remnant-packed-prefill-v3"
+ROTATION_STORE_PROTOCOL = "remnant-rotation-store-v1"
 FP4_DECODE_PROTOCOL = "remnant-v41-shared-cache-v3"
 RESULT_SCHEMA_VERSION = 3
 PREFILL_BACKEND = "flashmla"
@@ -34,6 +35,8 @@ PREFILL_KEEP_COUNTS = (192, 256)
 PREFILL_READERS = ("scalar", "expand")
 # scalar: remnant_attention. tensor: the packed-row WGMMA decode, 16 heads at most.
 DECODE_READERS = ("scalar", "tensor")
+ROTATION_KEEP_COUNTS = (64, 128, 192)  # The K a rotation-mask profile serves.
+WINDOW_PAGE_SIZE = 128  # Window (SWA) rows per page, as PrefillReadCase reads them.
 DECODE_TENSOR_MAX_HEADS = 16
 
 
@@ -182,6 +185,16 @@ def store_cases() -> list[StoreCase]:
     )
 
 
+def rotation_store_cases() -> list[StoreCase]:
+    """Writes of a rotation-mask layer: compressed rows, then window rows (one per token)."""
+    return [
+        StoreCase(phase, rows, layout)
+        for layout in ("all_valid", "window")
+        for phase, counts in (("decode", (1, 8, 32, 128)), ("prefill", (64, 1024, 8192)))
+        for rows in counts
+    ]
+
+
 def case_seed(case: DecodeCase | StoreCase | PrefillReadCase, seed: int) -> int:
     # Local generators make a case independent of selection or iteration order.
     # Keep random inputs identical across result schema revisions.
@@ -281,8 +294,9 @@ def paired_ratios(samples: dict[str, list[float]]) -> dict:
     pairs += [
         (key, "baseline")
         for key in samples
-        if key.startswith("packed") and (key, "baseline") not in pairs
+        if key.startswith(("packed", "rotation")) and (key, "baseline") not in pairs
     ]
+    pairs += [(key, "packed256") for key in samples if key.startswith("rotation")]
     for numerator, denominator in pairs:
         if numerator in samples and denominator in samples:
             result[f"{numerator}_over_{denominator}"] = paired_ratio_summary(
@@ -386,7 +400,14 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--model-family", choices=("dsv4",), default="dsv4")
     p.add_argument(
         "--suite",
-        choices=("all", "decode", "store", "prefill-read", "v41-fp4-decode"),
+        choices=(
+            "all",
+            "decode",
+            "store",
+            "prefill-read",
+            "v41-fp4-decode",
+            "rotation-store",
+        ),
         default="all",
     )
     p.add_argument("--modes", help="Default: baseline,remnant")
@@ -499,6 +520,13 @@ def selected_cases(args) -> list:
             tuple(positive_ints(args.histories, "--histories")),
             tuple(positive_ints(args.query_chunks, "--query-chunks")),
         )
+    if args.suite == "rotation-store":
+        if args.modes is not None or args.keep_count != 256 or args.profile_mode:
+            raise ValueError(
+                "rotation-store times fixed paths; it takes no --modes, --keep-count "
+                "or --profile-mode"
+            )
+        cases = rotation_store_cases()
     if args.suite == "v41-fp4-decode":
         if (
             args.modes not in (None, ",".join(FP4_DECODE_MODES))

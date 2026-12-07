@@ -47,7 +47,10 @@ from sglang.benchmark.remnant.cases import (
     PREFILL_PROTOCOL,
     PROTOCOL,
     RESULT_SCHEMA_VERSION,
+    ROTATION_KEEP_COUNTS,
+    ROTATION_STORE_PROTOCOL,
     UPSTREAM_FLASHMLA_SHA,
+    WINDOW_PAGE_SIZE,
     DecodeCase,
     FP4DecodeCase,
     PrefillReadCase,
@@ -77,10 +80,15 @@ from sglang.kernels.ops.attention.dsv4.compress import (
     CompressorDecodePlan,
     CompressorPrefillPlan,
 )
+from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
 from sglang.kernels.ops.attention.dsv4.packed_rows import DECODE_PARTIAL, decode_splits
+from sglang.srt.layers.attention.dsv4.compressor_v2 import _store_rotation_mask_rows
+from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+from sglang.srt.remnant.fold import write_encoder
 from sglang.srt.remnant.reference import (
     _ue8m0_quantize,
     pack_rows_ref,
+    rotation_pack_rows_ref,
     topmag_keep_mask,
     unpack_rows_ref,
 )
@@ -733,6 +741,16 @@ def decode_operations(
     }
 
 
+def store_inputs(case: StoreCase, seed: int):
+    """Layout lists, FP32 latents [rows, 512], norm weight, slots and plan of one store case."""
+    seq, ragged, locations = store_layout(case, seed)
+    rng = torch.Generator(device="cuda").manual_seed(case_seed(case, seed))
+    x = torch.randn((case.rows, 512), device="cuda", dtype=torch.float32, generator=rng)
+    weight = torch.linspace(0.5, 1.5, 512, device="cuda", dtype=torch.float32)
+    loc = torch.tensor(locations, device="cuda", dtype=torch.int64)
+    return seq, ragged, locations, x, weight, loc, plan(seq, ragged, case.phase)
+
+
 def store_operations(
     case: StoreCase,
     seed: int,
@@ -740,12 +758,7 @@ def store_operations(
     modes: tuple[str, ...] | None = None,
 ) -> tuple[list[Operation], dict]:
     modes = benchmark_modes(keep_count, None if modes is None else ",".join(modes))
-    seq, ragged, locations = store_layout(case, seed)
-    rng = torch.Generator(device="cuda").manual_seed(case_seed(case, seed))
-    x = torch.randn((case.rows, 512), device="cuda", dtype=torch.float32, generator=rng)
-    weight = torch.linspace(0.5, 1.5, 512, device="cuda", dtype=torch.float32)
-    loc = torch.tensor(locations, device="cuda", dtype=torch.int64)
-    metadata = plan(seq, ragged, case.phase)
+    seq, ragged, locations, x, weight, loc, metadata = store_inputs(case, seed)
     destinations = [
         locations[i if case.phase == "decode" else ragged[i]] for i in range(case.rows)
     ]
@@ -872,6 +885,179 @@ def store_operations(
         "packed_record_bytes": keep_count + 72,
         "dtype": "float32",
         "baseline_invalid_destinations": "represented by skipped plan entries before timing",
+    }
+
+
+def rotation_mask(seed: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Stand-in for one trained layer: FP32 encoder and decoder [448, 448], score bias [512]."""
+    generator = torch.Generator().manual_seed(seed)
+    decoder = torch.linalg.qr(
+        torch.randn(448, 448, generator=generator, dtype=torch.float64)
+    )[0].float()
+    encoder = decoder.T + 0.02 * torch.randn(448, 448, generator=generator)
+    bias = 0.5 * torch.randn(512, generator=generator)
+    return encoder.cuda(), decoder.cuda(), bias.cuda()
+
+
+def check_rotation_rows(buffers, expected, rows: int, name: str) -> None:
+    """Stored rotation rows against the Torch reference; an all_valid case fills slots in order."""
+    actual = tuple(plane.flatten(0, 1)[:rows] for plane in buffers)
+    same = (actual[1].view(torch.int64) == expected[1].view(torch.int64)).all(-1)
+    # The kernel sums a feature in another order than the reference, so two
+    # scores within 1e-6 may swap, and a value may land one E4M3 step away.
+    assert float(same.float().mean()) > 0.99, f"{name}: selection differs"
+    torch.testing.assert_close(
+        unpack_rows_ref(*(indexed_rows(plane, same) for plane in actual)).float(),
+        unpack_rows_ref(*(indexed_rows(plane, same) for plane in expected)).float(),
+        rtol=0.13,
+        atol=1e-2,
+    )
+
+
+def rotation_store_operations(case: StoreCase, seed: int) -> tuple[list[Operation], dict]:
+    """A rotation-mask layer's compressed-row write beside the baseline and top-magnitude 256."""
+    if case.layout == "window":
+        return window_store_operations(case, seed)
+    operations, identity = store_operations(case, seed)
+    operations[1].label = "packed256"
+    _, _, _, x, weight, loc, metadata = store_inputs(case, seed)
+    encoder, _, bias = rotation_mask(case_seed(case, seed))
+    matrix = write_encoder(encoder=encoder, norm_weight=weight)
+    selection = bias.exp()
+    for count in ROTATION_KEEP_COUNTS:
+        buffers = packed_storage(case.rows, count)
+
+        def call(buffers=buffers):
+            _store_rotation_mask_rows(
+                latent=x,
+                eps=EPS,
+                plan=metadata,
+                out_loc=loc,
+                encoder=matrix,
+                selection=selection,
+                buffers=buffers,
+            )
+            return buffers
+
+        def validate(count=count, call=call, buffers=buffers):
+            call()
+            expected = rotation_pack_rows_ref(
+                x, weight, EPS, encoder, bias, keep_count=count
+            )
+            check_rotation_rows(
+                buffers, expected, case.rows, f"{case.name}/rotation{count}"
+            )
+
+        validate()
+        operations.append(
+            Operation(
+                "remnant",
+                call,
+                (x, weight, metadata, loc, matrix, selection, buffers),
+                validate,
+                ("store_rotation_rows_kernel",),
+                count,
+                f"rotation{count}",
+            )
+        )
+    identity["path_layouts"] = {
+        f"rotation{count}": {
+            "implementation": "rotation-mask row writer",
+            "packed_keep_count": count,
+            "record_bytes": count + 72,
+        }
+        for count in ROTATION_KEEP_COUNTS
+    }
+    # Fixed inputs are rewritten every repeat, so L2 holds them and the encoder.
+    identity["cache_state"] = "warm"
+    return operations, identity
+
+
+def window_pool(storage: torch.Tensor, decoder: torch.Tensor | None):
+    """A pool owning one layer's window pages, so the timed call is the serving method."""
+    pool = object.__new__(DeepSeekV4TokenToKVPool)
+    pool.uniform_fp8 = False
+    pool.swa_page_size = WINDOW_PAGE_SIZE
+    pool.kv_layout = KVLayout.V4
+    pool.window_decoders = {} if decoder is None else {0: decoder}
+    pool.get_swa_raw_buffer = lambda layer_id: storage
+    return pool
+
+
+def check_window_rows(storage, keys, decoder, name: str) -> None:
+    """Stored window rows against FP32 keys [rows, 512], in the model basis."""
+    stored = decode_baseline(storage, WINDOW_PAGE_SIZE)[: len(keys)]
+    nope = stored[:, :448] if decoder is None else stored[:, :448] @ decoder.T
+    error = (nope - keys[:, :448]).norm(dim=-1) / keys[:, :448].norm(dim=-1)
+    # E4M3 keeps 3 mantissa bits, about 3% of a row's norm.
+    assert float(error.max()) < 0.05, f"{name}: window rows differ"
+    torch.testing.assert_close(stored[:, 448:], keys[:, 448:], atol=ATOL, rtol=RTOL)
+
+
+def window_store_operations(case: StoreCase, seed: int) -> tuple[list[Operation], dict]:
+    """Window-row writes, one row per token: the stock fused write beside a rotation layer's."""
+    rng = torch.Generator(device="cuda").manual_seed(case_seed(case, seed))
+    kv = torch.randn((case.rows, 512), device="cuda", generator=rng).to(torch.bfloat16)
+    weight = torch.linspace(0.5, 1.5, 512, device="cuda").to(torch.bfloat16)
+    positions = torch.arange(case.rows, device="cuda") + 4
+    loc = torch.arange(case.rows, device="cuda", dtype=torch.int32)
+    freqs = frequencies(case.rows + 4)
+    _, decoder, _ = rotation_mask(case_seed(case, seed))
+    row = kv.float()
+    normed = row * torch.rsqrt(row.square().mean(-1, keepdim=True) + EPS) * weight.float()
+    keys = rotate_tail(normed, positions, freqs)
+    operations = []
+    for key, basis in (("baseline", None), ("rotation", decoder)):
+        storage = baseline_storage(case.rows, WINDOW_PAGE_SIZE)
+        pool = window_pool(storage, basis)
+
+        def call(pool=pool, storage=storage):
+            pool.set_swa_key_buffer_radix_fused_norm_rope(
+                layer_id=0,
+                swa_loc=loc,
+                kv=kv,
+                kv_weight=weight,
+                eps=EPS,
+                freqs_cis=freqs,
+                positions=positions,
+            )
+            return storage
+
+        def validate(key=key, basis=basis, call=call, storage=storage):
+            call()
+            check_window_rows(storage, keys, basis, f"{case.name}/{key}")
+
+        validate()
+        kernels = (
+            ("fused_norm_rope", "fused_store_flashmla_cache")
+            if key == "rotation"
+            else ("fused_k_norm_rope_flashmla",)
+        )
+        operations.append(
+            Operation(
+                "baseline" if key == "baseline" else "remnant",
+                call,
+                (kv, weight, positions, loc, freqs, decoder, storage),
+                validate,
+                kernels,
+                label=key,
+            )
+        )
+    return operations, {
+        "common_inputs_sha256": tensor_hash(
+            dict(kv=kv, weight=weight, positions=positions, locations=loc, freqs=freqs)
+        ),
+        "window_rows": case.rows,
+        "page_size": WINDOW_PAGE_SIZE,
+        "dtype": "bfloat16",
+        "path_layouts": {
+            key: {"implementation": text, "record_bytes": 584, "packed_keep_count": 512}
+            for key, text in (
+                ("baseline", "stock fused norm, RoPE and store"),
+                ("rotation", "norm and RoPE, rotation, then store"),
+            )
+        },
+        "cache_state": "warm",
     }
 
 
@@ -1324,12 +1510,14 @@ def main() -> None:
     cases = selected_cases(args)
     is_prefill = args.suite == "prefill-read"
     is_fp4 = args.suite == "v41-fp4-decode"
+    is_rotation = args.suite == "rotation-store"
+    fixed_paths = is_prefill or is_rotation
     modes = (
         FP4_DECODE_MODES
         if is_fp4
-        else (() if is_prefill else benchmark_modes(args.keep_count, args.modes))
+        else (() if fixed_paths else benchmark_modes(args.keep_count, args.modes))
     )
-    if not is_prefill:
+    if not fixed_paths:
         args.modes = ",".join(modes)
     if args.check_imports:
         if is_fp4:
@@ -1408,7 +1596,11 @@ def main() -> None:
         "schema_version": RESULT_SCHEMA_VERSION,
         "protocol": FP4_DECODE_PROTOCOL
         if is_fp4
-        else (PREFILL_PROTOCOL if is_prefill else PROTOCOL),
+        else (
+            PREFILL_PROTOCOL
+            if is_prefill
+            else (ROTATION_STORE_PROTOCOL if is_rotation else PROTOCOL)
+        ),
         "config": vars(args),
         "matrix_sha256": matrix_digest(cases),
         "environment": {
@@ -1422,7 +1614,11 @@ def main() -> None:
         "scope": (
             "model-free complete C4/SWA prefill with stock or packed page reads"
             if is_prefill
-            else "model-free production functions; decode and post-compressor store measured separately"
+            else (
+                "model-free writes of a rotation-mask layer; compressed rows and window rows measured separately"
+                if is_rotation
+                else "model-free production functions; decode and post-compressor store measured separately"
+            )
         ),
         "started_at": stamp,
         "cases": [],
@@ -1441,7 +1637,7 @@ def main() -> None:
                             else decode_operations
                         )
                         if isinstance(case, DecodeCase)
-                        else store_operations
+                        else (rotation_store_operations if is_rotation else store_operations)
                     )
                 )
                 record = {
@@ -1462,6 +1658,8 @@ def main() -> None:
                     operations, identity = factory(
                         case, args.seed, args.keep_count, modes, args.decode_reader
                     )
+                elif is_rotation:
+                    operations, identity = factory(case, args.seed)
                 else:
                     operations, identity = factory(case, args.seed, args.keep_count, modes)
                 record.update(identity)
