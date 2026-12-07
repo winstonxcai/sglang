@@ -189,6 +189,8 @@ from sglang.srt.multimodal.deepseek_v41_image_processing import (
     materialize_image_gpu,
 )
 from sglang.srt.remnant import deepseek_profile_for_layer
+from sglang.srt.remnant import fold as _mask_fold
+from sglang.srt.remnant.mask_profile import LayerMask, serving_layer_masks
 from sglang.srt.runtime_context import (
     get_model,
     get_device,
@@ -911,6 +913,10 @@ class MqaAttentionBase(nn.Module):
 
         self.fuse_wqa_wkv = fuse
         self.wo_a_fp8 = fp8
+        # BF16 [groups, rank, group heads * 512]: wo_a with a rotation mask's
+        # decoder folded in; forward reads it in place of the FP8 wo_a.
+        self.register_buffer("wo_a_folded", None, persistent=False)
+        self._derived_weight_cache_error: Optional[str] = None
 
         self.attn_sink = nn.Parameter(torch.empty(self.n_heads, dtype=torch.float32))
         self._attn_sink_local: Optional[torch.Tensor] = None
@@ -1031,6 +1037,51 @@ class MqaAttentionBase(nn.Module):
         ) == Mxfp8DenseGemmBackend.FLASHINFER_CUTEDSL and (
             getattr(quant_method, "use_mxfp8", False)
             or getattr(self.wo_b, "block_fp8_mxfp8_ready", False)
+        )
+
+    def install_rotation_mask(self, mask: LayerMask) -> None:
+        """Serve this layer's rows in the mask's basis.
+
+        Folds the decoder into wq_b and wo_a and hands the compressor its write
+        matrices. Runs once, on checkpoint block-FP8 weights, before the linear
+        methods post-process them.
+        """
+        if self.wo_a_folded is not None:
+            raise RuntimeError(f"layer {self.layer_id} already has a rotation mask")
+        if self.compress_ratio != 4 or not self.wo_a_fp8:
+            raise ValueError(
+                f"layer {self.layer_id}: a rotation mask needs a ratio-4 layer "
+                "with block-FP8 wq_b and wo_a"
+            )
+        decoder = mask.decoder.to(self.wq_b.weight.device)
+        codes, scales = _mask_fold.folded_query_weight(
+            codes=self.wq_b.weight.data,
+            scales=self.wq_b.weight_scale_inv.data,
+            decoder=decoder,
+        )
+        self.wq_b.weight.data.copy_(codes)
+        self.wq_b.weight_scale_inv.data.copy_(scales)
+        folded = _mask_fold.folded_output_weight(
+            codes=self.wo_a.weight.data,
+            scales=self.wo_a.weight_scale_inv.data,
+            decoder=decoder,
+        )
+        self.wo_a_folded = folded.view(self.n_local_groups, self.o_lora_rank, -1)
+        norm_weight = self.compressor.norm.weight.data
+        self.compressor.mask_encoder = _mask_fold.write_encoder(
+            encoder=mask.encoder, norm_weight=norm_weight
+        )
+        self.compressor.mask_selection = mask.bias.to(norm_weight.device).exp()
+        self._derived_weight_cache_error = (
+            "Online weight updates are not supported with --kv-cache-mask-profile: "
+            "the rotation is folded into wq_b and wo_a when the weights load."
+        )
+        logger.info(
+            "Rotation mask folded into layer %d on rank %d: keep %d, weights %s",
+            self.layer_id,
+            self.attn_tp_rank,
+            mask.keep_count,
+            _mask_fold.weight_digest(codes, scales, self.wo_a_folded),
         )
 
     def _kernel_num_heads(self, num_tokens: int) -> int:
@@ -2562,7 +2613,9 @@ class MQALayer(MqaAttentionBase):
                 )
             o = o.view(o.shape[0], self.n_local_groups, -1)
 
-            if fuse_rope_wo_a:
+            if self.wo_a_folded is not None:
+                o = torch.einsum("tgd,grd->tgr", o, self.wo_a_folded)
+            elif fuse_rope_wo_a:
                 wo_a = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
                 out = fused_rope_wo_a_bf16(
                     o,
@@ -4993,7 +5046,15 @@ class DeepseekV4ForCausalLM(nn.Module):
                 attn.wo_a.weight_scale_inv.data = raw_scale.contiguous()
                 attn.wo_a.weight_scale_inv.format_ue8m0 = False
 
+    def _install_rotation_masks(self) -> None:
+        for layer_id, mask in serving_layer_masks().items():
+            if self.model.start_layer <= layer_id < self.model.end_layer:
+                self.model.layers[layer_id].self_attn.install_rotation_mask(mask)
+
     def post_load_weights(self, is_nextn=False, weight_names=None):
+        # The fold reads wo_a's checkpoint scale layout, so it runs first.
+        if not is_nextn:
+            self._install_rotation_masks()
         if self.wo_a_fp8:
             self._setup_fp8_wo_a_scales(is_nextn)
 
