@@ -28,7 +28,14 @@ MODES = ("baseline", "remnant")
 DEFAULT_DECODE_BATCHES = (8, 16, 24, 28, 32)
 DEFAULT_PREFILL_QUERY_CHUNKS = (128, 512, 1536, 4096, 8192)
 KEEP_COUNTS = tuple(range(64, 512, 64))
-PREFILL_VARIANTS = ("baseline", "packed192", "packed256")
+PREFILL_KEEP_COUNTS = (192, 256)
+
+
+def prefill_variants(keep_counts: tuple[int, ...] = PREFILL_KEEP_COUNTS) -> tuple[str, ...]:
+    return ("baseline", *(f"packed{k}" for k in keep_counts))
+
+
+PREFILL_VARIANTS = prefill_variants()
 PREFILL_STAGES = ("complete",)
 PREFILL_POLICIES = ("warm", "rotating")
 
@@ -106,7 +113,7 @@ class PrefillReadCase:
                     self.swa_page_size,
                 )
             )
-            or self.heads not in (64, 128)
+            or self.heads not in (16, 64, 128)  # 16 is one TP4 rank of 64
             or self.query_length < 1
             or self.history_length < max(2048, self.query_length + 127)
             or self.topk != 512
@@ -223,6 +230,13 @@ def parse_modes(value: str) -> tuple[str, ...]:
     return result
 
 
+def parse_prefill_keep_counts(value: str) -> tuple[int, ...]:
+    result = tuple(positive_ints(value, "--prefill-keep-counts"))
+    if list(result) != sorted(result) or any(k not in KEEP_COUNTS for k in result):
+        raise ValueError(f"--prefill-keep-counts: ascending values from {KEEP_COUNTS}")
+    return result
+
+
 def benchmark_modes(keep_count: int = 256, modes: str | None = None) -> tuple[str, ...]:
     """Resolve supported paths before allocating or capturing GPU buffers."""
     if type(keep_count) is not int or keep_count not in KEEP_COUNTS:
@@ -245,12 +259,18 @@ paired_ratio_summary = _timing.paired_ratio_summary
 
 def paired_ratios(samples: dict[str, list[float]]) -> dict:
     result = {}
-    for numerator, denominator in (
+    pairs = [
         ("remnant", "baseline"),
         ("packed192", "baseline"),
         ("packed256", "baseline"),
         ("packed192", "packed256"),
-    ):
+    ]
+    pairs += [
+        (key, "baseline")
+        for key in samples
+        if key.startswith("packed") and (key, "baseline") not in pairs
+    ]
+    for numerator, denominator in pairs:
         if numerator in samples and denominator in samples:
             result[f"{numerator}_over_{denominator}"] = paired_ratio_summary(
                 samples[numerator], samples[denominator]
@@ -380,7 +400,12 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--prefill-repeats", type=int, default=20)
     p.add_argument("--output")
     p.add_argument("--profile-mode", choices=MODES)
-    p.add_argument("--profile-path", choices=PREFILL_VARIANTS)
+    p.add_argument("--profile-path", choices=prefill_variants(KEEP_COUNTS))
+    p.add_argument(
+        "--prefill-keep-counts",
+        default=",".join(map(str, PREFILL_KEEP_COUNTS)),
+        help="Packed prefill-read variants timed beside the baseline",
+    )
     p.add_argument(
         "--profile-replay-id",
         help="Owning profiler identity for deterministic application replay",
@@ -400,8 +425,13 @@ def selected_cases(args) -> list:
             raise ValueError(
                 "prefill-read compares baseline/packed192/packed256 together; use --profile-path"
             )
+        variants = prefill_variants(parse_prefill_keep_counts(args.prefill_keep_counts))
+        if args.profile_path and args.profile_path not in variants:
+            raise ValueError("--profile-path must be one of the timed prefill variants")
     elif args.profile_path:
         raise ValueError("--profile-path requires --suite prefill-read")
+    elif parse_prefill_keep_counts(args.prefill_keep_counts) != PREFILL_KEEP_COUNTS:
+        raise ValueError("--prefill-keep-counts requires --suite prefill-read")
     if args.profile_replay_id and not args.profile_path:
         raise ValueError("--profile-replay-id requires a prefill --profile-path")
     modes = (
@@ -631,24 +661,21 @@ def case_suite(case: DecodeCase | StoreCase | PrefillReadCase) -> str:
     return "decode" if isinstance(case, DecodeCase) else "store"
 
 
-def prefill_path_layouts() -> dict:
-    return {
+def prefill_path_layouts(keep_counts: tuple[int, ...] = PREFILL_KEEP_COUNTS) -> dict:
+    layouts = {
         "baseline": {
             "implementation": "baseline",
             "packed_keep_count": None,
             "record_bytes": 584,
-        },
-        "packed192": {
-            "implementation": "remnant",
-            "packed_keep_count": 192,
-            "record_bytes": 264,
-        },
-        "packed256": {
-            "implementation": "remnant",
-            "packed_keep_count": 256,
-            "record_bytes": 328,
-        },
+        }
     }
+    for keep_count in keep_counts:
+        layouts[f"packed{keep_count}"] = {
+            "implementation": "remnant",
+            "packed_keep_count": keep_count,
+            "record_bytes": keep_count + 72,
+        }
+    return layouts
 
 
 def selected_profile_matrix(

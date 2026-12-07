@@ -8,7 +8,10 @@ source-matched CPU build. DeepSeek decode and post-compressor store accept
 V4.1 baseline uses upstream's 584-byte H100 global-cache path. Remnant uses
 FlashMLA to store or read packed pages. The V4 prefill suite compares complete
 calls for baseline and the 192- and 256-coordinate Remnant profiles on
-identical inputs. Each profile uses its own numerical reference. New prefill
+identical inputs. Each profile uses its own numerical reference. Pass
+`--prefill-keep-counts 64,128,192` to time other packed widths in the same
+call, and `--heads 16` for one TP4 rank; the timing judge accepts only the
+default matrix. New prefill
 records identify FlashMLA as the Remnant backend. Pass the CPU-built baseline
 store binary with `--baseline-store-library` or set
 `REMNANT_BASELINE_STORE_LIBRARY`.

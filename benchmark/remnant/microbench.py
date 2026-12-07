@@ -43,6 +43,7 @@ from sglang.benchmark.remnant.cases import (
     FP4_DECODE_MODES,
     FP4_DECODE_PROTOCOL,
     PREFILL_BACKEND,
+    PREFILL_KEEP_COUNTS,
     PREFILL_PROTOCOL,
     PROTOCOL,
     RESULT_SCHEMA_VERSION,
@@ -56,6 +57,7 @@ from sglang.benchmark.remnant.cases import (
     case_suite,
     matrix_digest,
     paired_ratios,
+    parse_prefill_keep_counts,
     parser,
     prefill_path_layouts,
     selected_cases,
@@ -831,6 +833,7 @@ def prefill_compressed_selection(selected, physical, available):
 def prefill_read_operations(
     case: PrefillReadCase,
     seed: int,
+    keep_counts: tuple[int, ...] = PREFILL_KEEP_COUNTS,
 ) -> tuple[list[Operation], dict]:
     """Production C4/SWA preparation and sparse prefill, with variant-owned banks.
 
@@ -951,7 +954,7 @@ def prefill_read_operations(
         )
     )
     operations = []
-    for label, layout in prefill_path_layouts().items():
+    for label, layout in prefill_path_layouts(keep_counts).items():
         mode = layout["implementation"]
         keep_count = layout["packed_keep_count"] or 256
         configure(mode, keep_count)
@@ -1051,7 +1054,7 @@ def prefill_read_operations(
     return operations, {
         "common_inputs_sha256": common_hash,
         "prefill_backend": PREFILL_BACKEND,
-        "path_layouts": prefill_path_layouts(),
+        "path_layouts": prefill_path_layouts(keep_counts),
         "c4_rows": rows, "swa_rows": swa_rows, "cache_policy": case.cache_policy, "buffer_banks": banks,
         "workspace_bytes": {"baseline": (rows + swa_rows) * 1024, "remnant": 0},
         "validation": {"sampled_query_ids": sample_ids.tolist(), "attention_reference": "Torch softmax including sink"},
@@ -1348,7 +1351,7 @@ def main() -> None:
                 if can_write:
                     write_results(payload, base)
                 operations, identity = (
-                    factory(case, args.seed)
+                    factory(case, args.seed, parse_prefill_keep_counts(args.prefill_keep_counts))
                     if is_prefill
                     else factory(case, args.seed, args.keep_count, modes)
                 )

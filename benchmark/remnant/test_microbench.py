@@ -2580,3 +2580,29 @@ def test_v41_fp4_oracle_nonfinite_and_signed_zero_codes():
     assert payloads[:2].eq(0).all()
     assert payloads[2:4, 0].tolist() == [0x27, 0x2F]
     assert payloads[4, :2].tolist() == [0x80, 0x80]
+
+
+def test_prefill_keep_counts_select_the_timed_variants():
+    """The 64-step mask profile needs K64 and K128 rows beside the defaults."""
+    assert cases.prefill_path_layouts() == {
+        "baseline": {"implementation": "baseline", "packed_keep_count": None, "record_bytes": 584},
+        "packed192": {"implementation": "remnant", "packed_keep_count": 192, "record_bytes": 264},
+        "packed256": {"implementation": "remnant", "packed_keep_count": 256, "record_bytes": 328},
+    }
+    counts = cases.parse_prefill_keep_counts("64,128,192,256")
+    assert cases.prefill_variants(counts) == ("baseline", "packed64", "packed128", "packed192", "packed256")
+    assert cases.prefill_path_layouts(counts)["packed64"] == {
+        "implementation": "remnant", "packed_keep_count": 64, "record_bytes": 136}
+    args = cases.parser().parse_args(
+        ["--suite", "prefill-read", "--heads", "16", "--prefill-keep-counts", "64,128",
+         "--query-chunks", "512", "--profile-path", "packed128", "--case",
+         "prefill_h16_s143360_q512_warm_complete"])
+    assert [c.heads for c in cases.selected_cases(args)] == [16]
+    ratios = cases.paired_ratios({"baseline": [2.0, 2.0], "packed64": [1.0, 1.0]})
+    assert ratios["packed64_over_baseline"]["mean"] == 0.5
+    for bad in (["--suite", "prefill-read", "--prefill-keep-counts", "128,64"],
+                ["--suite", "prefill-read", "--prefill-keep-counts", "100"],
+                ["--suite", "prefill-read", "--prefill-keep-counts", "64", "--profile-path", "packed192"],
+                ["--suite", "decode", "--prefill-keep-counts", "64"]):
+        with pytest.raises(ValueError):
+            cases.selected_cases(cases.parser().parse_args(bad))
