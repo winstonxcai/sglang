@@ -3,6 +3,9 @@
 Author: Winston Cai.
 """
 
+import hashlib
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -166,3 +169,93 @@ def test_profile_round_trip_and_hash(tmp_path):
 def test_profile_rejections(bad, message):
     with pytest.raises(ValueError, match=message):
         build_mask_profile(bad, "0" * 64)
+
+
+# Layers 0 and 2 own a compressed cache; the profile must cover exactly those.
+MODEL = SimpleNamespace(model_type="deepseek_v4", compress_ratios=[4, 0, 4, 128])
+
+
+def served_profile(tmp_path, layers=(0, 2)):
+    record = payload(192)["layers"][2]
+    path = tmp_path / "profile.pt"
+    torch.save({"format": FORMAT, "layers": {layer: record for layer in layers}}, path)
+    return str(path), hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def serving_args(path, digest, **changes):
+    options = dict(
+        kv_cache_format="remnant",
+        kv_cache_mask_profile=path,
+        kv_cache_mask_profile_sha256=digest,
+    )
+    options.update(changes)
+    return SimpleNamespace(**options)
+
+
+def test_a_mask_profile_sets_the_keep_counts_and_the_cache_identity(tmp_path):
+    path, digest = served_profile(tmp_path)
+    profile = config.resolve_cache_profile(serving_args(path, digest), MODEL)
+    assert profile.count_for(0) == profile.count_for(2) == 192
+    assert profile.mask_profile == (path, digest)
+    # Rows written under another profile must not compare as the same cache.
+    plain = config.resolve_cache_profile(
+        SimpleNamespace(
+            kv_cache_format="remnant", kv_cache_layer_keep_counts={0: 192, 2: 192}
+        ),
+        MODEL,
+    )
+    assert plain.counts == profile.counts and plain != profile
+
+
+@pytest.mark.parametrize(
+    "changes, message",
+    [
+        ({"kv_cache_keep_count": 128}, "keep-count"),
+        ({"kv_cache_layer_keep_counts": {0: 64}}, "keep-count"),
+        ({"kv_cache_mask_profile_sha256": None}, "go together"),
+        ({"kv_cache_mask_profile_sha256": "0" * 64}, "hash"),
+        ({"kv_cache_format": "baseline"}, "require --kv-cache-format remnant"),
+        ({"disaggregation_mode": "decode"}, "--disaggregation-mode"),
+        (
+            {"disaggregation_decode_enable_offload_kvcache": True},
+            "--disaggregation-decode-enable-offload-kvcache",
+        ),
+        ({"enable_prefill_cp": True}, "--enable-prefill-cp"),
+        ({"speculative_algorithm": "EAGLE"}, "--speculative-algorithm"),
+        ({"enable_hierarchical_cache": True}, "HiCache"),
+    ],
+)
+def test_serving_modes_a_mask_profile_rejects(tmp_path, changes, message):
+    path, digest = served_profile(tmp_path)
+    with pytest.raises(ValueError, match=message):
+        config.resolve_cache_profile(serving_args(path, digest, **changes), MODEL)
+
+
+def test_a_mask_profile_must_cover_exactly_the_compressed_layers(tmp_path):
+    path, digest = served_profile(tmp_path, layers=(0,))
+    with pytest.raises(ValueError, match="compressed layers are \\[0, 2\\]"):
+        config.resolve_cache_profile(serving_args(path, digest), MODEL)
+    glm = SimpleNamespace(
+        model_type="glm5_next_text", num_hidden_layers=4, full_attention_layer_ids=[0, 2]
+    )
+    path, digest = served_profile(tmp_path)
+    with pytest.raises(ValueError, match="DeepSeek V4 only"):
+        config.resolve_cache_profile(serving_args(path, digest), glm)
+
+
+def test_the_tensor_reader_is_opt_in_and_for_deepseek_v4_remnant_only():
+    remnant = SimpleNamespace(kv_cache_format="remnant", kv_cache_reader="tensor")
+    assert config.resolve_cache_profile(remnant, MODEL).mask_profile is None
+    glm = SimpleNamespace(
+        model_type="glm5_next_text", num_hidden_layers=4, full_attention_layer_ids=[0, 2]
+    )
+    with pytest.raises(ValueError, match="DeepSeek V4 only"):
+        config.resolve_cache_profile(remnant, glm)
+    with pytest.raises(ValueError, match="require --kv-cache-format remnant"):
+        config.validate_serving_options(
+            SimpleNamespace(kv_cache_format="baseline", kv_cache_reader="tensor")
+        )
+    with pytest.raises(ValueError, match="kv_cache_reader"):
+        config.validate_serving_options(
+            SimpleNamespace(kv_cache_format="remnant", kv_cache_reader="fast")
+        )

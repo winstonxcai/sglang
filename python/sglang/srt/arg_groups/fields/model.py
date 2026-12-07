@@ -82,6 +82,28 @@ class Model(msgspec.Struct):
             type_parser=str,
         ),
     ] = None
+    kv_cache_mask_profile: A[
+        Optional[str],
+        Arg(
+            help="Rotation-mask profile file for Remnant on DeepSeek V4. It holds each "
+            "compressed layer's rotation, selection bias and keep count, so it "
+            "replaces the keep-count options. Rows are stored in the rotated basis "
+            "and the rotation is folded into wq_b and wo_a at load."
+        ),
+    ] = None
+    kv_cache_mask_profile_sha256: A[
+        Optional[str],
+        Arg(help="SHA-256 of the rotation-mask profile file. Required with it."),
+    ] = None
+    kv_cache_reader: A[
+        str,
+        Arg(
+            help="Reader of Remnant rows on DeepSeek V4. reference is FlashMLA's "
+            "remnant_attention. tensor decodes packed rows on tensor cores and "
+            "expands them for the stock sparse prefill.",
+            choices=["reference", "tensor"],
+        ),
+    ] = "reference"
 
     load_format: A[
         str,

@@ -273,6 +273,9 @@ model_fields.body = [
             "kv_cache_format",
             "kv_cache_keep_count",
             "kv_cache_layer_keep_counts",
+            "kv_cache_mask_profile",
+            "kv_cache_mask_profile_sha256",
+            "kv_cache_reader",
         }
     )
 ]

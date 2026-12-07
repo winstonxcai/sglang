@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from typing import Any
 
 CACHE_FORMATS = ("baseline", "remnant")
+# reference is FlashMLA's remnant_attention; tensor is the tensor-core reader.
+CACHE_READERS = ("reference", "tensor")
 
 
 def model_family_of(args: Any) -> str:
@@ -109,6 +111,8 @@ class CacheProfile:
     family: str
     owners: tuple[int, ...]
     counts: tuple[int, ...]
+    # (path, sha256) of the rotation-mask profile every row is written under.
+    mask_profile: tuple[str, str] | None = None
 
     def count_for(self, layer_id: int) -> int:
         if not 0 <= layer_id < len(self.owners) or self.owners[layer_id] < 0:
@@ -163,6 +167,47 @@ def profile_of(args: Any) -> CacheProfile | None:
     return getattr(args, "_remnant_cache_profile", None)
 
 
+def _mask_profile_conflicts(args: Any) -> list[str]:
+    """Serving modes that move rows between processes or are untested with a mask profile."""
+    conflicts = []
+    if getattr(args, "disaggregation_mode", "null") not in (None, "null"):
+        conflicts.append("--disaggregation-mode")
+    if getattr(args, "disaggregation_decode_enable_offload_kvcache", False):
+        conflicts.append("--disaggregation-decode-enable-offload-kvcache")
+    if getattr(args, "enable_prefill_cp", False):
+        conflicts.append("--enable-prefill-cp")
+    if getattr(args, "speculative_algorithm", None) is not None:
+        conflicts.append("--speculative-algorithm")
+    return conflicts
+
+
+def _validate_mask_options(args: Any, mode: str, keep_options: bool) -> None:
+    path = getattr(args, "kv_cache_mask_profile", None)
+    digest = getattr(args, "kv_cache_mask_profile_sha256", None)
+    reader = getattr(args, "kv_cache_reader", "reference")
+    if reader not in CACHE_READERS:
+        raise ValueError(f"kv_cache_reader must be one of {CACHE_READERS}")
+    if mode == "baseline" and (path is not None or reader != "reference"):
+        raise ValueError(
+            "Mask-profile and reader options require --kv-cache-format remnant"
+        )
+    if (path is None) != (digest is None):
+        raise ValueError(
+            "--kv-cache-mask-profile and --kv-cache-mask-profile-sha256 go together"
+        )
+    if path is None:
+        return
+    if keep_options:
+        raise ValueError(
+            "A mask profile carries each layer's keep count; drop the keep-count options"
+        )
+    conflicts = _mask_profile_conflicts(args)
+    if conflicts:
+        raise ValueError(
+            "--kv-cache-mask-profile does not support " + ", ".join(conflicts)
+        )
+
+
 def validate_serving_options(args: Any) -> None:
     mode = getattr(args, "kv_cache_format", "baseline")
     validate_cache_format(mode)
@@ -173,10 +218,29 @@ def validate_serving_options(args: Any) -> None:
     if count is not None:
         validate_keep_count(count)
     parse_layer_keep_counts(overrides)
+    _validate_mask_options(args, mode, count is not None or overrides is not None)
     if mode == "remnant" and getattr(args, "enable_hierarchical_cache", False):
         raise ValueError(
             "Remnant does not support HiCache (--enable-hierarchical-cache)"
         )
+
+
+def _mask_keep_counts(args: Any, family: str, owners: list[int]) -> dict[int, int]:
+    """Keep count of each cache-owning layer, read from the rotation-mask profile."""
+    from sglang.srt.remnant.mask_profile import load_mask_profile
+
+    if family != "dsv4":
+        raise ValueError("--kv-cache-mask-profile supports DeepSeek V4 only")
+    counts = load_mask_profile(
+        args.kv_cache_mask_profile, args.kv_cache_mask_profile_sha256
+    ).keep_counts()
+    expected = [layer for layer, owner in enumerate(owners) if owner == layer]
+    if sorted(counts) != expected:
+        raise ValueError(
+            f"mask profile covers layers {sorted(counts)}, the model's "
+            f"compressed layers are {expected}"
+        )
+    return counts
 
 
 def resolve_cache_profile(args: Any, hf_config: Any) -> CacheProfile | None:
@@ -189,6 +253,9 @@ def resolve_cache_profile(args: Any, hf_config: Any) -> CacheProfile | None:
     overrides = dict(
         parse_layer_keep_counts(getattr(args, "kv_cache_layer_keep_counts", None))
     )
+    mask_path = getattr(args, "kv_cache_mask_profile", None)
+    if getattr(args, "kv_cache_reader", "reference") == "tensor" and family != "dsv4":
+        raise ValueError("--kv-cache-reader tensor supports DeepSeek V4 only")
     if family == "glm53":
         owner_ids = set(config.full_attention_layer_ids)
         owners = [i if i in owner_ids else -1 for i in range(config.num_hidden_layers)]
@@ -214,10 +281,15 @@ def resolve_cache_profile(args: Any, hf_config: Any) -> CacheProfile | None:
     for layer in overrides:
         if layer >= len(owners) or owners[layer] != layer:
             raise ValueError(f"Layer {layer} does not own a Remnant cache in {family}")
+    mask_profile = None
+    if mask_path is not None:
+        overrides = _mask_keep_counts(args, family, owners)
+        mask_profile = (mask_path, args.kv_cache_mask_profile_sha256)
     return CacheProfile(
         family,
         tuple(owners),
         tuple(overrides.get(i, count) for i in range(len(owners))),
+        mask_profile,
     )
 
 

@@ -7,10 +7,12 @@ belongs in the cache identity, because rows written under one D cannot be read
 under another.
 """
 
+import functools
 import hashlib
-from dataclasses import dataclass
+import io
 from pathlib import Path
 
+import msgspec
 import torch
 
 from . import config
@@ -19,16 +21,14 @@ FORMAT = "remnant-rotation-mask-v1"
 ORTHOGONALITY_TOLERANCE = 1.0e-3
 
 
-@dataclass(frozen=True)
-class LayerMask:
+class LayerMask(msgspec.Struct, frozen=True, kw_only=True):
     keep_count: int
     encoder: torch.Tensor  # E, [448, 448], write side
     decoder: torch.Tensor  # D, [448, 448], orthogonal, folded into projections
     bias: torch.Tensor  # [512], added to log|f| before selection
 
 
-@dataclass(frozen=True)
-class MaskProfile:
+class MaskProfile(msgspec.Struct, frozen=True, kw_only=True):
     sha256: str
     layers: dict[int, LayerMask]
 
@@ -83,5 +83,11 @@ def load_mask_profile(path: str, expected_sha256: str | None = None) -> MaskProf
         raise ValueError(
             f"mask profile hash is {digest}, expected {expected_sha256}"
         )
-    payload = torch.load(path, map_location="cpu", weights_only=True)
+    payload = torch.load(io.BytesIO(data), map_location="cpu", weights_only=True)
     return build_mask_profile(payload, digest)
+
+
+@functools.lru_cache(maxsize=1)
+def serving_mask_profile(path: str, sha256: str) -> MaskProfile:
+    """The one profile of this server process, read from disk once."""
+    return load_mask_profile(path, sha256)
