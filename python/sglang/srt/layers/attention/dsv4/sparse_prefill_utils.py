@@ -283,6 +283,9 @@ class CompressedGather:
     flat_token_ids: torch.Tensor  # (total gathered rows,) int32
     compressed_base: torch.Tensor  # (num_reqs,) int32
     swa_base: torch.Tensor  # (num_reqs,) int32
+    # (total gathered rows,) int32 request-local compressed index of each row;
+    # a packed row's RoPE position is 4 times it. None for c128.
+    raw_ids: Optional[torch.Tensor] = None
     # Tail stays at the -1 sentinel because the valid prefix length is
     # chunk-invariant per request; subsequent layers only overwrite that prefix.
     combined_indices: Optional[torch.Tensor] = None
@@ -579,6 +582,7 @@ class SparsePrefillChunkCache:
             flat_token_ids=flat_ids,
             compressed_base=compressed_base,
             swa_base=swa_base,
+            raw_ids=positions.to(torch.int32),
         )
         self.compressed[compress_ratio] = gather
         return gather

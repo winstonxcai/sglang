@@ -22,9 +22,14 @@ class TestRemnantBackend(CustomTestCase):
     def test_packed_prefill_and_decode_read_pages(self):
         for extend in (False, True):
             with self.subTest(extend=extend):
-                self._check_attention_dispatch(extend)
+                self._check_attention_dispatch(extend, tensor=False)
 
-    def _check_attention_dispatch(self, extend):
+    def test_the_tensor_reader_takes_packed_decode_and_sparse_prefill(self):
+        for extend in (False, True):
+            with self.subTest(extend=extend):
+                self._check_attention_dispatch(extend, tensor=True)
+
+    def _check_attention_dispatch(self, extend, *, tensor):
         core = mock.Mock(spec=DSV4AttnMetadata)
         core.c4_sparse_page_indices = torch.zeros((1, 64), dtype=torch.int32)
         core.c4_sparse_raw_indices = torch.ones((1, 64), dtype=torch.int32)
@@ -54,6 +59,8 @@ class TestRemnantBackend(CustomTestCase):
             trtllm_attn=False,
             is_dsv41=False,
             _use_sparse_prefill=lambda *args, **kwargs: extend,
+            packed_tensor_reader=tensor,
+            takes_sparse_prefill=lambda *args, **kwargs: extend,
             forward_metadata=SimpleNamespace(
                 core_attn_metadata=core, late_layer_tail=None
             ),
@@ -65,7 +72,10 @@ class TestRemnantBackend(CustomTestCase):
         batch.forward_mode.is_extend_without_speculative.return_value = extend
         q = torch.ones((1, 64, 512), dtype=torch.bfloat16)
         flashmla = mock.Mock(return_value=(q.unsqueeze(1), torch.zeros((1, 64))))
+        decode = mock.Mock(return_value=(q.unsqueeze(1), torch.zeros((1, 64, 1))))
+        backend._forward_prefill_sparse = mock.Mock(return_value=q)
         with (
+            mock.patch.object(module, "decode_packed_rows", decode),
             mock.patch.object(
                 module,
                 "get_platform",
@@ -100,8 +110,28 @@ class TestRemnantBackend(CustomTestCase):
                 attn_sink=torch.zeros(64),
             )
         self.assertTrue(torch.equal(output, q))
-        call = flashmla.call_args.args
-        self.assertEqual(call[-1], 128)
-        self.assertIs(call[6], pool.get_packed_buffers.return_value[0])
-        self.assertTrue(torch.equal(call[9].squeeze(1), core.c4_sparse_raw_indices))
         pool.get_extra_key_buffer.assert_not_called()
+        if not tensor:
+            call = flashmla.call_args.args
+            self.assertEqual(call[-1], 128)
+            self.assertIs(call[6], pool.get_packed_buffers.return_value[0])
+            self.assertTrue(
+                torch.equal(call[9].squeeze(1), core.c4_sparse_raw_indices)
+            )
+            decode.assert_not_called()
+            return
+        flashmla.assert_not_called()
+        if extend:
+            # The stock sparse prefill reads the rows after they are expanded.
+            self.assertEqual(
+                backend._forward_prefill_sparse.call_args.kwargs["compress_ratio"], 4
+            )
+            decode.assert_not_called()
+            return
+        backend._forward_prefill_sparse.assert_not_called()
+        call = decode.call_args.kwargs
+        self.assertIs(call["values"], pool.get_packed_buffers.return_value[0])
+        self.assertTrue(
+            torch.equal(call["raw_ids"].squeeze(1), core.c4_sparse_raw_indices)
+        )
+        self.assertEqual(tuple(call["freqs"].shape), (16, 32, 2))

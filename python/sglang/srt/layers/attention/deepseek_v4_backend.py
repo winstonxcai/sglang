@@ -42,6 +42,10 @@ from sglang.kernels.ops.attention.dsv4.metadata_kernel import (
     init_compression_metadata as _init_compression_metadata_triton,
 )
 from sglang.kernels.ops.attention.dsv4.online_c128_mtp import OnlineC128MTPController
+from sglang.kernels.ops.attention.dsv4.packed_rows import (
+    decode_packed_rows,
+    expand_packed_rows,
+)
 from sglang.kernels.ops.attention.dsv4_attn_metadata_kernels import (
     BuildCausalSwaPageIndices,
     BuildPageTablePositions,
@@ -1212,6 +1216,10 @@ class DeepseekV4AttnBackend(
         # is selected; later attention calls never reinterpret the environment.
         self._q8kv8_sparse_prefill = use_dsv4_q8kv8_sparse_prefill(
             self.dsv4_prefill_backend
+        )
+        # Packed C4 rows go to the tensor-core reader instead of remnant_attention.
+        self.packed_tensor_reader = (
+            _sg_lr.packed_enabled() and get_model().kv_cache_reader == "tensor"
         )
         if self._q8kv8_sparse_prefill and get_model().cache_model_family == "dsv41" and get_model().kv_cache_format == "remnant":
             raise ValueError("Explicit V4.1 FP4 requires BF16 sparse prefill")
@@ -2605,6 +2613,29 @@ class DeepseekV4AttnBackend(
                 self.forward_metadata.core_attn_metadata.request_window_layout
             )
 
+    def takes_sparse_prefill(
+        self, forward_batch: ForwardBatch, *, num_qo_tokens: int
+    ) -> bool:
+        """Whether this call gathers its rows into the sparse prefill workspace."""
+        # The tail stays dense: its window floor lives in swa_page_indices,
+        # which the sparse chunk cache ignores.
+        return (
+            self._use_sparse_prefill(forward_batch, num_qo_tokens=num_qo_tokens)
+            and self.forward_metadata.late_layer_tail is None
+            and self.token_to_kv_pool.request_window is None
+        )
+
+    def expands_packed_prefill(
+        self, forward_batch: ForwardBatch, *, num_qo_tokens: int
+    ) -> bool:
+        """Whether a packed C4 layer is read by the stock sparse prefill.
+
+        The model sizes its query for that kernel's padded head count when so.
+        """
+        return self.packed_tensor_reader and self.takes_sparse_prefill(
+            forward_batch, num_qo_tokens=num_qo_tokens
+        )
+
     def _use_sparse_prefill(
         self, forward_batch: ForwardBatch, *, num_qo_tokens: int
     ) -> bool:
@@ -3781,6 +3812,37 @@ class DeepseekV4AttnBackend(
             profile = _sg_lr.deepseek_profile_for_layer(
                 get_model().remnant_profile, layer_id
             )
+            if profile is not None and self.packed_tensor_reader:
+                assert compress_ratio == 4
+                if self.takes_sparse_prefill(forward_batch, num_qo_tokens=q.shape[0]):
+                    return self._forward_prefill_sparse(
+                        q=q,
+                        layer_id=layer_id,
+                        compress_ratio=compress_ratio,
+                        forward_batch=forward_batch,
+                        token_to_kv_pool=token_to_kv_pool,
+                        core_attn_metadata=core_attn_metadata,
+                        attn_sink=attn_sink,
+                    )
+                values, bitmap, scales = token_to_kv_pool.get_packed_buffers(layer_id)
+                out, _ = decode_packed_rows(
+                    q=q,
+                    window=swa_k_cache,
+                    window_ids=swa_page_indices,
+                    window_lengths=swa_topk_lengths,
+                    values=values,
+                    bitmap=bitmap,
+                    scales=scales,
+                    slot_ids=extra_indices,
+                    raw_ids=raw_indices,
+                    lengths=extra_topk_lengths,
+                    freqs=torch.view_as_real(
+                        token_to_kv_pool.get_packed_freqs(layer_id)
+                    ),
+                    scale=self.softmax_scale,
+                    sink=attn_sink,
+                )
+                return out.squeeze(1)
             if profile is not None:
                 from sgl_kernel.flash_mla import remnant_attention
 
@@ -3821,13 +3883,7 @@ class DeepseekV4AttnBackend(
                     f"{extra_indices.shape=}'s last dimension is not aligned to 64"
                 )
 
-            # The tail stays dense: its window floor lives in swa_page_indices,
-            # which the sparse chunk cache ignores.
-            if (
-                self._use_sparse_prefill(forward_batch, num_qo_tokens=q.shape[0])
-                and self.forward_metadata.late_layer_tail is None
-                and token_to_kv_pool.request_window is None
-            ):
+            if self.takes_sparse_prefill(forward_batch, num_qo_tokens=q.shape[0]):
                 if self._q8kv8_sparse_prefill:
                     return self._forward_prefill_sparse_q8kv8(
                         q=q,
@@ -4005,6 +4061,7 @@ class DeepseekV4AttnBackend(
         extra_k_cache = None
         extra_page_size = None
         flat_token_ids = None
+        packed = compress_ratio == 4 and self.packed_tensor_reader
         if compress_ratio == 0:
             workspace = self.sparse_prefill_workspace.get(cache.swa_token_ids.shape[0])
             combined_indices = cache.c0_combined_indices
@@ -4012,7 +4069,8 @@ class DeepseekV4AttnBackend(
             swa_slice = workspace
         else:
             extra_page_size = token_to_kv_pool.get_extra_key_page_size(layer_id)
-            extra_k_cache = token_to_kv_pool.get_extra_key_buffer(layer_id)
+            if not packed:
+                extra_k_cache = token_to_kv_pool.get_extra_key_buffer(layer_id)
             flat_token_ids, combined_indices, combined_lens = cache.layer_inputs(
                 compress_ratio, core_attn_metadata, extra_page_size
             )
@@ -4023,7 +4081,18 @@ class DeepseekV4AttnBackend(
             compressed_slice = workspace[:n_compressed]
             swa_slice = workspace[n_compressed:]
 
-        if compressed_slice is not None:
+        if packed:
+            values, bitmap, scales = token_to_kv_pool.get_packed_buffers(layer_id)
+            expand_packed_rows(
+                out=compressed_slice,
+                values=values,
+                bitmap=bitmap,
+                scales=scales,
+                slot_ids=flat_token_ids,
+                raw_ids=cache.compressed[compress_ratio].raw_ids,
+                freqs=torch.view_as_real(token_to_kv_pool.get_packed_freqs(layer_id)),
+            )
+        elif compressed_slice is not None:
             dequantize_k_cache_paged(
                 extra_k_cache,
                 flat_token_ids,

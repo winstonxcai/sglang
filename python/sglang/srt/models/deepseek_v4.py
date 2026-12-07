@@ -880,6 +880,15 @@ class MqaAttentionBase(nn.Module):
         ), (
             f"compress_ratio: expected one of (0, 1, 2, 4, 128), got {self.compress_ratio}"
         )
+        if (
+            self.compress_ratio == 4
+            and self.n_local_heads > 16
+            and get_model().kv_cache_reader == "tensor"
+        ):
+            raise ValueError(
+                "--kv-cache-reader tensor reads at most 16 heads per GPU; "
+                f"this rank holds {self.n_local_heads}"
+            )
 
         assert self.head_dim == config.head_dim
         assert config.num_key_value_heads == 1
@@ -1084,11 +1093,21 @@ class MqaAttentionBase(nn.Module):
             _mask_fold.weight_digest(codes, scales, self.wo_a_folded),
         )
 
-    def _kernel_num_heads(self, num_tokens: int) -> int:
+    def _kernel_num_heads(
+        self, num_tokens: int, forward_batch: ForwardBatch, attn_backend
+    ) -> int:
         if get_platform().is_sm90 and deepseek_profile_for_layer(
             get_model().remnant_profile, self.layer_id
         ) is not None:
-            return self.n_local_heads
+            # Packed rows expanded for the stock sparse prefill take its padded
+            # width below; every other Remnant read takes the local heads.
+            if not (
+                get_model().kv_cache_reader == "tensor"
+                and attn_backend.expands_packed_prefill(
+                    forward_batch, num_qo_tokens=num_tokens
+                )
+            ):
+                return self.n_local_heads
 
         if self.attn_tp_size == 1:
             return self.n_local_heads
@@ -2381,7 +2400,7 @@ class MQALayer(MqaAttentionBase):
             kernel_num_heads = (
                 self.n_local_heads
                 if _is_hip and not unified and _hip.skip_head_pad(self)
-                else self._kernel_num_heads(x.shape[0])
+                else self._kernel_num_heads(x.shape[0], forward_batch, attn_backend)
             )
             if kernel_num_heads != self.n_local_heads:
                 # Backends without an exact-head specialization retain the existing
