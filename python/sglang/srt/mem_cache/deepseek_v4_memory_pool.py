@@ -15,6 +15,7 @@ from sglang.kernels.ops.attention.dsa import index_buf_accessor
 from sglang.kernels.ops.attention.dsv4 import (
     clear_unaccepted_c128_draft_states,
     fused_k_norm_rope_flashmla,
+    fused_norm_rope_inplace,
     fused_store_cache,
 )
 from sglang.kernels.ops.attention.dsv4 import (
@@ -36,6 +37,8 @@ from sglang.srt.layers.attention.hip_flash_mla import resolve_hip_flashmla_backe
 from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
 from sglang.srt.mem_cache.deepseek_v4_compress_state import CompressStatePool
 from sglang.srt.mem_cache.memory_pool import KVCache
+from sglang.srt.remnant.fold import rotate_window_rows
+from sglang.srt.remnant.mask_profile import serving_layer_masks
 from sglang.srt.runtime_context import get_exec, get_model, get_platform, get_spec
 from sglang.srt.utils import ceil_div, is_gfx95_supported, is_hip
 
@@ -1112,6 +1115,8 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
     # object.__new__ stubs (disagg wire test) skip __init__; False is the env
     # default, so the fp8 PD/HiCache refuses don't AttributeError on them.
     _unified_kv_fp8 = False
+    # Likewise for those stubs: no layer has a rotation mask.
+    window_decoders: dict[int, torch.Tensor] = {}
 
     def __init__(
         self,
@@ -1265,6 +1270,12 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
 
         self.swa_size = swa_size
         self.swa_page_size = swa_page_size
+        # FP32 [448, 448] decoder of each rotation-mask layer; its window rows
+        # are stored times this matrix. Empty without a mask profile.
+        self.window_decoders = {
+            layer_id: mask.decoder.to(device)
+            for layer_id, mask in serving_layer_masks().items()
+        }
         # The allocator keeps 256-token logical pages; FlashInfer's SM120 DSV4 kernel
         # reads 64-token physical pages, and flat token indices are valid in both.
         swa_kv_page_size = (
@@ -2289,6 +2300,9 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         swa_loc: torch.Tensor,
         cache_k: torch.Tensor,
     ) -> None:
+        decoder = self.window_decoders.get(layer_id)
+        if decoder is not None:
+            cache_k = rotate_window_rows(cache_k, decoder)
         return fused_store_cache(
             input=cache_k,
             cache=self.get_swa_raw_buffer(layer_id),
@@ -2321,6 +2335,14 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                 swa_loc,
                 self.swa_kv_pool.get_key_buffer(self._swa_local_layer_id(layer_id)),
             )
+            return
+        if layer_id in self.window_decoders:
+            # The rotation sits between the norm and the FP8 rounding, so the
+            # fused kernel below cannot write a rotation-mask layer's rows.
+            assert q is None, "a rotation-mask layer does not fuse query RoPE"
+            rows = kv.clone(memory_format=torch.contiguous_format)
+            fused_norm_rope_inplace(rows, kv_weight, eps, freqs_cis, positions)
+            self.set_swa_key_buffer_radix_fused(layer_id, swa_loc, rows)
             return
         fused_k_norm_rope_flashmla(
             kv=kv,

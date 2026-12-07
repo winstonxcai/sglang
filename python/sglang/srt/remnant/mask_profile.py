@@ -91,3 +91,14 @@ def load_mask_profile(path: str, expected_sha256: str | None = None) -> MaskProf
 def serving_mask_profile(path: str, sha256: str) -> MaskProfile:
     """The one profile of this server process, read from disk once."""
     return load_mask_profile(path, sha256)
+
+
+def serving_layer_masks() -> dict[int, LayerMask]:
+    """This server's rotation masks by absolute layer; empty without a mask profile."""
+    from sglang.srt.runtime_context import get_model
+
+    profile = get_model().remnant_profile
+    if profile is None or profile.mask_profile is None:
+        return {}
+    path, sha256 = profile.mask_profile
+    return serving_mask_profile(path, sha256).layers

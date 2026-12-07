@@ -7,6 +7,8 @@ output sum(p k) are then read from s once D transpose multiplies each head's 448
 non-RoPE rows of wq_b and D multiplies each head's 448 non-RoPE columns of wo_a.
 The folded wq_b goes back to block FP8. The folded wo_a stays BF16: rounding it
 to FP8 again costs about 5% of attention-output error on the trained profile.
+The two writes move rows into s: compressed rows through E with the norm weight
+folded in, window rows through D.
 """
 
 import hashlib
@@ -77,6 +79,26 @@ def folded_output_weight(
     """Block-FP8 wo_a of one TP rank, folded, as BF16 [groups * rank, group heads * 512]."""
     weight = dequantize_blocks(codes, scales)
     return fold_output_weight(weight, decoder.to(weight.device)).to(torch.bfloat16)
+
+
+def write_encoder(*, encoder: torch.Tensor, norm_weight: torch.Tensor) -> torch.Tensor:
+    """FP32 [512, 512] M with features = rmsnorm(row) @ M.
+
+    The compressor's norm weight scales the rows of E transpose on the 448
+    non-RoPE coordinates and stands alone on the RoPE diagonal.
+    """
+    weight = norm_weight.float()
+    nope = config.NOPE_DIM
+    matrix = torch.diag(weight)
+    matrix[:nope, :nope] = weight[:nope, None] * encoder.to(weight.device).float().T
+    return matrix
+
+
+def rotate_window_rows(keys: torch.Tensor, decoder: torch.Tensor) -> torch.Tensor:
+    """FP32 window rows in the stored basis: the 448 non-RoPE values times D."""
+    rows = keys.float()
+    nope = config.NOPE_DIM
+    return torch.cat((rows[..., :nope] @ decoder, rows[..., nope:]), dim=-1)
 
 
 def weight_digest(*tensors: torch.Tensor) -> str:
