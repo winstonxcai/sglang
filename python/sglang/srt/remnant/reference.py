@@ -1,4 +1,4 @@
-"""Pure Torch TopMag pruning and packed row-format references.
+"""Pure Torch TopMag and rotation-mask row-format references.
 
 Author: Winston Cai.
 
@@ -116,3 +116,90 @@ def unpack_rows_ref(
     scale = torch.exp2(scales.to(torch.int32).float() - 127)
     scale = scale.repeat_interleave(config.TILE_SIZE, dim=-1)
     return torch.where(bits, q * scale, torch.zeros_like(q)).to(torch.bfloat16)
+
+
+# --- rotation mask: learned-basis exactly-K rows -----------------------------
+# Write: f = [E u_448, u_rope]; keep the K largest of log|f| + bias; rescale the
+# kept energy to the full row's; then the same BF16, UE8M0 and E4M3 codec.
+# Read:  k = [D s_448, s_rope]. D is orthogonal and folds into the query and
+# output projections, so no reader multiplies by it at serving time.
+ROTATION_ENERGY_EPS = 1.0e-12
+
+
+def rotation_features(
+    latent: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_eps: float,
+    encoder: torch.Tensor,
+) -> torch.Tensor:
+    """FP32 features of full rows: RMSNorm of all 512 values, then E on the first 448."""
+    if latent.shape[-1] != config.HEAD_DIM:
+        raise ValueError("rotation mask rows must have 512 coordinates")
+    if encoder.shape != (config.NOPE_DIM, config.NOPE_DIM):
+        raise ValueError("rotation mask encoder must be 448 by 448")
+    x = latent.float()
+    u = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + norm_eps)
+    u = u * norm_weight.float()
+    rotated = u[..., : config.NOPE_DIM] @ encoder.float().T
+    return torch.cat((rotated, u[..., config.NOPE_DIM :]), -1)
+
+
+def rotation_keep_mask(
+    features: torch.Tensor, bias: torch.Tensor, keep_count: int
+) -> torch.Tensor:
+    """Keep the K largest log|f| + bias per row. Ties keep the lower coordinate."""
+    config.validate_keep_count(keep_count)
+    score = features.float().abs().clamp_min(1.0e-30).log() + bias.float()
+    kept = score.argsort(dim=-1, descending=True, stable=True)[..., :keep_count]
+    mask = torch.zeros(features.shape, dtype=torch.bool, device=features.device)
+    mask.scatter_(dim=-1, index=kept, value=True)
+    return mask
+
+
+def rotation_pack_rows_ref(
+    latent: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_eps: float,
+    encoder: torch.Tensor,
+    bias: torch.Tensor,
+    *,
+    keep_count: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Rotation-mask row reference with the packed layout of ``pack_rows_ref``."""
+    features = rotation_features(latent, norm_weight, norm_eps, encoder)
+    keep_mask = rotation_keep_mask(features, bias, keep_count)
+    kept = features.masked_fill(~keep_mask, 0.0)
+    gain = torch.sqrt(
+        (features.square().sum(-1, keepdim=True) + ROTATION_ENERGY_EPS)
+        / (kept.square().sum(-1, keepdim=True) + ROTATION_ENERGY_EPS)
+    )
+    quantized, scales = _ue8m0_quantize((kept * gain).to(torch.bfloat16))
+    columns = torch.nonzero(keep_mask, as_tuple=False)[:, 1].reshape(
+        latent.shape[0], keep_count
+    )
+    codes = quantized.view(torch.uint8).gather(1, columns)
+    bitmaps = mask_to_bitmap(keep_mask).view(torch.uint64)
+    return codes, bitmaps, scales
+
+
+def rotation_decode_rows_ref(
+    values: torch.Tensor,
+    bitmaps: torch.Tensor,
+    scales: torch.Tensor,
+    decoder: torch.Tensor,
+) -> torch.Tensor:
+    """Pre-RoPE BF16 keys in the model's own basis: k = [D s_448, s_rope].
+
+    Serving never runs this product. It checks that reading the stored row with
+    D folded into the projections equals reading these keys without the fold.
+    """
+    stored = unpack_rows_ref(values, bitmaps, scales).float()
+    keys = stored[:, : config.NOPE_DIM] @ decoder.float().T
+    return torch.cat((keys, stored[:, config.NOPE_DIM :]), -1).to(torch.bfloat16)
+
+
+def rotate_window_rows_ref(keys: torch.Tensor, decoder: torch.Tensor) -> torch.Tensor:
+    """Window rows in the stored basis: the first 448 values times D transpose."""
+    x = keys.float()
+    rotated = x[..., : config.NOPE_DIM] @ decoder.float()
+    return torch.cat((rotated, x[..., config.NOPE_DIM :]), -1)
