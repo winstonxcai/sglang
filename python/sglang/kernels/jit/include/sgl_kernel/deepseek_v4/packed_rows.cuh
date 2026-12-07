@@ -48,21 +48,36 @@ __device__ __forceinline__ uint64_t generic_bf16x4(uint32_t codes, uint32_t scal
   return out;
 }
 
+// For 16 <= scale <= 246 the factor and every product are normal BF16 or
+// zero, so the BF16 multiply is exact; other scales round once in float.
+__device__ __forceinline__ bool exact_bf16_scale(uint32_t scale) { return scale - 16u <= 230u; }
+
+// 2^(scale - 127) in both halves; the scale byte is its BF16 exponent field.
+__device__ __forceinline__ __nv_bfloat162 bf16_scale_factor(uint32_t scale) {
+  const uint32_t bits = (scale << 7) * 0x10001u;
+  return *reinterpret_cast<const __nv_bfloat162*>(&bits);
+}
+
+/// \brief Eight E4M3 codes sharing one UE8M0 scale as BF16, low code first.
+__device__ __forceinline__ ulonglong2 codes8_to_bf16(uint2 codes, uint32_t scale) {
+  if (!exact_bf16_scale(scale)) {
+    return ulonglong2{generic_bf16x4(codes.x, scale), generic_bf16x4(codes.y, scale)};
+  }
+  const __nv_bfloat162 factor = bf16_scale_factor(scale);
+  return ulonglong2{scaled_bf16x4(codes.x, factor), scaled_bf16x4(codes.y, factor)};
+}
+
 /// \brief Sixteen E4M3 codes sharing one UE8M0 scale as BF16, low code first.
 __device__ __forceinline__ void codes16_to_bf16(
     uint32_t c0, uint32_t c1, uint32_t c2, uint32_t c3, uint32_t scale, ulonglong2& first, ulonglong2& second) {
-  // For 16 <= scale <= 246 the factor and every product are normal BF16 or
-  // zero, so the BF16 multiply is exact; other scales round once in float.
-  if (scale - 16u > 230u) {
+  if (!exact_bf16_scale(scale)) {
     first.x = generic_bf16x4(c0, scale);
     first.y = generic_bf16x4(c1, scale);
     second.x = generic_bf16x4(c2, scale);
     second.y = generic_bf16x4(c3, scale);
     return;
   }
-  // 2^(scale - 127) has the scale byte as its BF16 exponent field.
-  const uint32_t factor_bits = (scale << 7) * 0x10001u;
-  const __nv_bfloat162 factor = *reinterpret_cast<const __nv_bfloat162*>(&factor_bits);
+  const __nv_bfloat162 factor = bf16_scale_factor(scale);
   first.x = scaled_bf16x4(c0, factor);
   first.y = scaled_bf16x4(c1, factor);
   second.x = scaled_bf16x4(c2, factor);

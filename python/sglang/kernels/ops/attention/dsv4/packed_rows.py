@@ -76,9 +76,11 @@ def expand_packed_rows(
     out of range becomes zero.
 
     * ``out``: BF16 ``[rows, 1, 512]``, 16-byte aligned; may be a workspace slice.
+      Rows on 64-byte boundaries are written as whole cache sectors.
     * ``values``: uint8 ``[pages, page_size, keep]``, ``keep`` in 64..448 step 64.
     * ``bitmap``: uint64 ``[pages, page_size, 8]``, MSB-first within each word.
-    * ``scales``: uint8 ``[pages, page_size, 8]`` UE8M0, one per 64 coordinates.
+    * ``scales``: uint8 ``[pages, page_size, 8]`` UE8M0, one per 64 coordinates;
+      8-byte aligned.
     * ``slot_ids``, ``raw_ids``: int32 ``[rows]``.
     * ``freqs``: float32 ``[positions, 32, 2]`` as (cos, sin).
     """

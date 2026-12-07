@@ -29,19 +29,18 @@ struct PackedRowsExpandParams {
   int64_t rows, slots, frequency_rows;
 };
 
-// Thread (row, part) expands 128 coordinates; the four lanes of a row then
-// share its 64 RoPE coordinates through shared memory.
+// Lane `part` of a row expands octets 4j + part, so each store instruction
+// covers 64 contiguous bytes of the row and no 32-byte sector is written twice.
 template <int Keep>
 __global__ __launch_bounds__(kExpandThreads) void expand_packed_rows_kernel(
     const __grid_constant__ PackedRowsExpandParams p) {
   using namespace deepseek_v4::packed_rows;
-  constexpr int stage_bytes = Keep + kStageGuard;
+  // Per row: Keep value bytes, the zero guard, then the eight bitmap words.
+  constexpr int stage_bytes = Keep + kStageGuard + 64;
   __shared__ __align__(16) uint8_t scratch[kExpandRowsPerBlock * stage_bytes];
-  __shared__ __align__(16) uint8_t tails[kExpandRowsPerBlock * 128];
 
   const int row = threadIdx.x / 4, part = threadIdx.x % 4;
   const int64_t index = static_cast<int64_t>(blockIdx.x) * kExpandRowsPerBlock + row;
-  // No lane returns early: every lane takes part in the warp shuffles below.
   const bool live = index < p.rows;
   int64_t slot = -1, position = -1;
   if (live) {
@@ -50,38 +49,46 @@ __global__ __launch_bounds__(kExpandThreads) void expand_packed_rows_kernel(
   }
   const bool valid = live && slot >= 0 && slot < p.slots && position >= 0 && position < p.frequency_rows;
   uint8_t* staged = scratch + row * stage_bytes;
-  const RowPart quarter = stage_row_part<Keep>(p.values, p.bitmap, p.scales, slot, valid, staged, part);
-  __syncwarp();
-  ulonglong2* out = reinterpret_cast<ulonglong2*>(p.out + index * p.out_stride + part * 256);
-  ulonglong2* tail = reinterpret_cast<ulonglong2*>(tails + row * 128);
+  uint64_t scales = 0;
   if (valid) {
+    const uint4* src = reinterpret_cast<const uint4*>(p.values + slot * Keep);
 #pragma unroll
-    for (int fragment = 0; fragment < 8; ++fragment) {
-      ulonglong2 first, second;
-      expand_fragment<Keep>(staged, quarter, fragment, first, second);
-      if (fragment >= 4 && part == 3) {
-        tail[(fragment - 4) * 2] = first;
-        tail[(fragment - 4) * 2 + 1] = second;
-      } else {
-        out[fragment * 2] = first;
-        out[fragment * 2 + 1] = second;
+    for (int i = 0; i < Keep / 64; ++i) {
+      reinterpret_cast<uint4*>(staged)[4 * i + part] = __ldg(src + 4 * i + part);
+    }
+    reinterpret_cast<ulonglong2*>(staged + Keep + kStageGuard)[part] =
+        __ldg(reinterpret_cast<const ulonglong2*>(p.bitmap + slot * 8) + part);
+    scales = __ldg(reinterpret_cast<const uint64_t*>(p.scales + slot * 8));
+    if (part == 0) *reinterpret_cast<uint4*>(staged + Keep) = uint4{0, 0, 0, 0};
+  }
+  __syncwarp();
+  ulonglong2* out = reinterpret_cast<ulonglong2*>(p.out + index * p.out_stride);
+  if (valid) {
+    const uint64_t* words = reinterpret_cast<const uint64_t*>(staged + Keep + kStageGuard);
+    const float4* f = reinterpret_cast<const float4*>(p.freqs + position * 64 + part * 8);
+    int before = 0;  // Retained coordinates in earlier words.
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      const uint64_t word = words[w];
+      const uint32_t scale = static_cast<uint32_t>(scales >> (8 * w)) & 0xff;
+#pragma unroll
+      for (int half = 0; half < 2; ++half) {
+        const int octet = half * 4 + part;
+        const int rank = before + __popcll(word & ~(~0ull >> (8 * octet)));
+        const uint32_t mask = static_cast<uint32_t>(word >> (56 - 8 * octet)) & 0xff;
+        ulonglong2 value = codes8_to_bf16(glm_expand8<true, Keep>(staged, rank, mask), scale);
+        if (w == 7) {
+          // Coordinates 448..511 are stored before RoPE; an octet is four pairs.
+          value.x = rotate_bf16x4(value.x, __ldg(f + half * 8));
+          value.y = rotate_bf16x4(value.y, __ldg(f + half * 8 + 1));
+        }
+        out[w * 8 + octet] = value;
       }
+      before += __popcll(word);
     }
   } else if (live) {
 #pragma unroll
-    for (int i = 0; i < 16; ++i) out[i] = ulonglong2{0, 0};
-  }
-  __syncwarp();
-  if (valid) {
-    ulonglong2 first = tail[part * 2], second = tail[part * 2 + 1];
-    const float4* f = reinterpret_cast<const float4*>(p.freqs + position * 64 + part * 16);
-    first.x = rotate_bf16x4(first.x, __ldg(f));
-    first.y = rotate_bf16x4(first.y, __ldg(f + 1));
-    second.x = rotate_bf16x4(second.x, __ldg(f + 2));
-    second.y = rotate_bf16x4(second.y, __ldg(f + 3));
-    ulonglong2* rotated = reinterpret_cast<ulonglong2*>(p.out + index * p.out_stride + 896 + part * 32);
-    rotated[0] = first;
-    rotated[1] = second;
+    for (int j = 0; j < 16; ++j) out[4 * j + part] = ulonglong2{0, 0};
   }
 }
 
@@ -95,7 +102,7 @@ void launch_expand_packed_rows(const PackedRowsExpandParams& params, DLDevice de
 /// \param out BF16 [rows, 1, 512], 16-byte aligned; invalid rows become zero.
 /// \param values uint8 [pages, page_size, keep], keep in 64..448 step 64.
 /// \param bitmap uint64 [pages, page_size, 8], MSB-first per word.
-/// \param scales uint8 [pages, page_size, 8].
+/// \param scales uint8 [pages, page_size, 8], 8-byte aligned.
 /// \param slot_ids int32 [rows] physical slots.
 /// \param raw_ids int32 [rows] compressed indices; the RoPE position is 4x.
 /// \param freqs float32 [positions, 32, 2].
@@ -125,7 +132,7 @@ void expand_packed_rows(
       .verify(out);
   TensorMatcher({P, S, K}).with_dtype<uint8_t>().with_device(device_).ensure_alignment(16).verify(values);
   TensorMatcher({P, S, 8}).with_dtype<uint64_t>().with_device(device_).ensure_alignment(16).verify(bitmap);
-  TensorMatcher({P, S, 8}).with_dtype<uint8_t>().with_device(device_).verify(scales);
+  TensorMatcher({P, S, 8}).with_dtype<uint8_t>().with_device(device_).ensure_alignment(8).verify(scales);
   TensorMatcher({N}).with_dtype<int32_t>().with_device(device_).verify(slot_ids);
   TensorMatcher({N}).with_dtype<int32_t>().with_device(device_).verify(raw_ids);
   TensorMatcher({F, 32, 2}).with_dtype<float>().with_device(device_).verify(freqs);
