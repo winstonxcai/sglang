@@ -1,0 +1,574 @@
+// Author: Winston Cai.
+// DeepSeek V4 decode attention that reads packed C4 rows, on SM90 tensor cores.
+// One block owns a (query, split): it expands 64 KV rows at a time into a
+// swizzled BF16 tile, then scores and accumulates them with WGMMA.
+#pragma once
+
+#include <cute/tensor.hpp>
+#include <cutlass/arch/barrier.h>
+#include <cutlass/bfloat16.h>
+
+#include <sgl_kernel/tensor.h>
+#include <sgl_kernel/utils.h>
+
+#include <sgl_kernel/runtime.cuh>
+#include <sgl_kernel/utils.cuh>
+
+#include <sgl_kernel/deepseek_v4/packed_rows.cuh>
+
+#include <tvm/ffi/container/tensor.h>
+
+#include <bit>
+#include <cstdint>
+#include <math_constants.h>
+
+namespace sglang {
+
+namespace deepseek_v4::packed_decode {
+
+using namespace cute;
+using bf16 = cutlass::bfloat16_t;
+
+constexpr int kDim = 512;
+constexpr int kTile = 64;      // KV rows per tile; the stock SM90 decode uses the same tile.
+constexpr int kHeads = 16;     // WGMMA N extent; fewer heads are zero padded.
+constexpr int kThreads = 256;  // Thread (row, part): 64 rows by four 128-coordinate parts.
+constexpr int kMaxSplits = 32;
+constexpr int kPartial = kDim + 2;  // Per head: 512 numerators, maximum, sum.
+constexpr int kWindowRow = 576;     // 448 E4M3 bytes then 64 BF16; scales follow all rows of a page.
+constexpr float kLog2e = 1.4426950408889634f;
+
+struct Params {
+  const uint8_t* q;       // BF16 [queries, heads, 512]
+  const uint8_t* window;  // 584-byte SWA pages
+  int64_t window_page_stride, window_pages, window_page_size;
+  const int32_t* window_ids;      // [queries, window_width]
+  const int32_t* window_lengths;  // [queries]
+  int64_t window_width;
+  const uint8_t* values;    // [slots, keep] E4M3 bytes
+  const uint64_t* bitmap;   // [slots, 8]
+  const uint8_t* scales;    // [slots, 8] UE8M0
+  const int32_t* slot_ids;  // [queries, width] physical slots
+  const int32_t* raw_ids;   // [queries, width] compressed indices; RoPE position is 4x
+  const int32_t* lengths;   // [queries]
+  int64_t width, slots;
+  const float* freqs;  // [frequency_rows, 32, 2] (cos, sin)
+  int64_t frequency_rows;
+  const float* sink;  // [heads] or null
+  float scale_log2e;
+  float* partials;  // [queries, splits, heads, kPartial]; null when splits == 1
+  uint16_t* out;    // BF16 [queries, heads, 512]
+  float* lse;       // [queries, heads]
+  int32_t heads, splits;
+};
+
+__host__ __device__ __forceinline__ int64_t tile_count(int64_t length) {
+  return (length + kTile - 1) / kTile;
+}
+
+// Contiguous partitions; the first remainder partitions own one more tile.
+__device__ __forceinline__ int64_t split_begin(int64_t tiles, int split, int splits) {
+  const int64_t remainder = tiles % splits;
+  return (tiles / splits) * split + (split < remainder ? split : remainder);
+}
+
+__device__ __forceinline__ int64_t clamp_length(int64_t requested, int64_t width) {
+  return requested < 0 ? 0 : (requested < width ? requested : width);
+}
+
+// Normalizer of one head once every partition is merged; also writes its LSE.
+__device__ __forceinline__ float finish_head(const Params& p, int64_t query, int head, float maximum, float sum) {
+  p.lse[query * p.heads + head] = sum ? maximum / kLog2e + logf(sum) : CUDART_INF_F;
+  if (!sum) return 0.f;
+  const float sink_weight = p.sink ? exp2f(p.sink[head] * kLog2e - maximum) : 0.f;
+  return 1.f / (sum + sink_weight);
+}
+
+template <int Keep>
+struct Decode {
+  // K-major SW128 tiles: 64 coordinates (128 bytes) of one row are contiguous.
+  using KLayout =
+      decltype(tile_to_shape(GMMA::Layout_K_SW128_Atom<bf16>{}, Shape<Int<kTile>, Int<kDim>>{}, Step<_1, _2>{}));
+  using QLayout =
+      decltype(tile_to_shape(GMMA::Layout_K_SW128_Atom<bf16>{}, Shape<Int<kHeads>, Int<kDim>>{}, Step<_1, _2>{}));
+  using PLayout = decltype(tile_to_shape(GMMA::Layout_K_SW128_Atom<bf16>{}, Shape<Int<kHeads>, Int<kTile>>{}));
+  // The same bytes as KLayout with coordinates as M, for the value product.
+  using VLayout =
+      decltype(tile_to_shape(GMMA::Layout_MN_SW128_Atom<bf16>{}, Shape<Int<kDim>, Int<kTile>>{}, Step<_2, _1>{}));
+
+  // scores[row, head] = K[row, :] . Q[head, :]
+  using ScoreMma = decltype(make_tiled_mma(SM90_64x16x16_F32BF16BF16_SS<GMMA::Major::K, GMMA::Major::K>{}));
+  // numerators[coordinate, head] += V[coordinate, row] * P[head, row]
+  using ValueMma = decltype(make_tiled_mma(SM90_64x16x16_F32BF16BF16_SS<GMMA::Major::MN, GMMA::Major::K>{}));
+
+  static constexpr int kStageBytes = Keep + packed_rows::kStageGuard;
+
+  struct SharedStorage {
+    array_aligned<bf16, cosize_v<KLayout>, 128> k;
+    array_aligned<bf16, cosize_v<QLayout>, 128> q;
+    array_aligned<bf16, cosize_v<PLayout>, 128> p;
+    array_aligned<uint8_t, kTile * kStageBytes, 16> staged;
+    float exchange[4][kHeads];  // Per-warp tile maxima, then per-warp sums.
+    uint8_t valid[kTile];
+  };
+
+  template <typename TK>
+  static __device__ __forceinline__ void store16(TK& sK, int row, int col, ulonglong2 first, ulonglong2 second) {
+    *reinterpret_cast<ulonglong2*>(&sK(row, col)) = first;
+    *reinterpret_cast<ulonglong2*>(&sK(row, col + 8)) = second;
+  }
+
+  template <typename TQ>
+  static __device__ __forceinline__ void load_query(const Params& p, TQ& sQ, int64_t query) {
+    const uint4* q = reinterpret_cast<const uint4*>(p.q + query * p.heads * kDim * 2);
+#pragma unroll
+    for (int pass = 0; pass < kHeads * kDim / 8 / kThreads; ++pass) {
+      const int chunk = threadIdx.x + pass * kThreads;
+      const int head = chunk / 64;
+      const uint4 value = head < p.heads ? __ldg(q + chunk) : uint4{0, 0, 0, 0};
+      *reinterpret_cast<uint4*>(&sQ(head, (chunk % 64) * 8)) = value;
+    }
+  }
+
+  // SWA rows: 448 E4M3 coordinates with a scale per 64, then 64 BF16 with RoPE applied.
+  template <typename TK>
+  static __device__ __forceinline__ void
+  expand_window_tile(const Params& p, TK& sK, uint8_t* valid_rows, int64_t query, int64_t first_row, int64_t length) {
+    const int row = threadIdx.x / 4, part = threadIdx.x % 4;
+    const int64_t index = first_row + row;
+    int64_t slot = -1;
+    if (index < length) slot = p.window_ids[query * p.window_width + index];
+    const bool valid = slot >= 0 && slot / p.window_page_size < p.window_pages;
+    if (part == 0) valid_rows[row] = valid;
+    if (!valid) {
+#pragma unroll
+      for (int fragment = 0; fragment < 8; ++fragment) {
+        store16(sK, row, part * 128 + fragment * 16, ulonglong2{0, 0}, ulonglong2{0, 0});
+      }
+      return;
+    }
+    const uint8_t* page = p.window + (slot / p.window_page_size) * p.window_page_stride;
+    const int64_t page_row = slot % p.window_page_size;
+    const uint8_t* data = page + page_row * kWindowRow;
+    const uint64_t scales =
+        __ldg(reinterpret_cast<const uint64_t*>(page + p.window_page_size * kWindowRow + page_row * 8));
+#pragma unroll
+    for (int fragment = 0; fragment < 8; ++fragment) {
+      const int d = part * 128 + fragment * 16;
+      ulonglong2 first, second;
+      if (d < 448) {
+        const uint4 codes = __ldg(reinterpret_cast<const uint4*>(data + d));
+        const uint32_t scale = static_cast<uint32_t>(scales >> (8 * (d / 64))) & 0xff;
+        packed_rows::codes16_to_bf16(codes.x, codes.y, codes.z, codes.w, scale, first, second);
+      } else {
+        const ulonglong2* tail = reinterpret_cast<const ulonglong2*>(data + 448 + (d - 448) * 2);
+        first = __ldg(tail);
+        second = __ldg(tail + 1);
+      }
+      store16(sK, row, d, first, second);
+    }
+  }
+
+  // Packed C4 rows; the four lanes of a row then rotate its last 64 coordinates in place.
+  template <typename TK>
+  static __device__ __forceinline__ void expand_packed_tile(
+      const Params& p, TK& sK, uint8_t* staged_rows, uint8_t* valid_rows, int64_t query, int64_t first_row,
+      int64_t length) {
+    using namespace packed_rows;
+    const int row = threadIdx.x / 4, part = threadIdx.x % 4;
+    const int64_t index = first_row + row;
+    int64_t slot = -1, position = -1;
+    if (index < length) {
+      slot = p.slot_ids[query * p.width + index];
+      position = static_cast<int64_t>(p.raw_ids[query * p.width + index]) * 4;
+    }
+    const bool valid = slot >= 0 && slot < p.slots && position >= 0 && position < p.frequency_rows;
+    if (part == 0) valid_rows[row] = valid;
+    uint8_t* staged = staged_rows + row * kStageBytes;
+    // Every lane takes part in the shuffles of stage_row_part, valid or not.
+    const RowPart quarter = stage_row_part<Keep>(p.values, p.bitmap, p.scales, slot, valid, staged, part);
+    __syncwarp();
+#pragma unroll
+    for (int fragment = 0; fragment < 8; ++fragment) {
+      ulonglong2 first{0, 0}, second{0, 0};
+      if (valid) expand_fragment<Keep>(staged, quarter, fragment, first, second);
+      store16(sK, row, part * 128 + fragment * 16, first, second);
+    }
+    __syncwarp();
+    if (valid) {
+      ulonglong2* low = reinterpret_cast<ulonglong2*>(&sK(row, 448 + part * 16));
+      ulonglong2* high = reinterpret_cast<ulonglong2*>(&sK(row, 448 + part * 16 + 8));
+      ulonglong2 first = *low, second = *high;
+      const float4* f = reinterpret_cast<const float4*>(p.freqs + position * 64 + part * 16);
+      first.x = rotate_bf16x4(first.x, __ldg(f));
+      first.y = rotate_bf16x4(first.y, __ldg(f + 1));
+      second.x = rotate_bf16x4(second.x, __ldg(f + 2));
+      second.y = rotate_bf16x4(second.y, __ldg(f + 3));
+      *low = first;
+      *high = second;
+    }
+  }
+
+  // One in-order chain of k=16 steps; `first` clears the accumulator.
+  template <typename Mma, typename TA, typename TB, typename TC>
+  static __device__ __forceinline__ void
+  multiply(Mma& mma, const TA& a, const TB& b, TC& acc, GMMA::ScaleOut first) {
+    ThrMMA thr = mma.get_slice(threadIdx.x);
+    Tensor fa = thr.partition_fragment_A(a);
+    Tensor fb = thr.partition_fragment_B(b);
+    static_assert(size<2>(fa) == size<2>(fb));
+    warpgroup_fence_operand(acc);
+    warpgroup_arrive();
+    mma.accumulate_ = first;
+    CUTE_UNROLL
+    for (int k = 0; k < size<2>(fa); ++k) {
+      cute::gemm(mma, fa(_, _, k), fb(_, _, k), acc);
+      mma.accumulate_ = GMMA::ScaleOut::One;
+    }
+    warpgroup_commit_batch();
+    warpgroup_wait<0>();
+    warpgroup_fence_operand(acc);
+  }
+
+  static __device__ __forceinline__ void run(const Params& p) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+    const int64_t query = blockIdx.x;
+    const int split = blockIdx.y;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    // Warps 0..3 are the WGMMA warpgroup; the rest only expand rows.
+    const bool matrix = tid < 128;
+    // WGMMA m64n16 accumulator: this thread holds rows row0 and row0 + 8,
+    // heads head0 + 8j + c at index 4j + 2 * (row - row0) / 8 + c.
+    const int row0 = warp * 16 + lane / 4, head0 = (lane % 4) * 2;
+
+    extern __shared__ char smem_raw[];
+    SharedStorage& ss = *reinterpret_cast<SharedStorage*>(smem_raw);
+    Tensor sK = make_tensor(make_smem_ptr(ss.k.data()), KLayout{});
+    Tensor sV = make_tensor(make_smem_ptr(ss.k.data()), VLayout{});
+    Tensor sQ = make_tensor(make_smem_ptr(ss.q.data()), QLayout{});
+    Tensor sP = make_tensor(make_smem_ptr(ss.p.data()), PLayout{});
+
+    load_query(p, sQ, query);
+    const int64_t window = clamp_length(p.window_lengths[query], p.window_width);
+    const int64_t history = clamp_length(p.lengths[query], p.width);
+    // History starts on a fresh tile, as the stock decode does after its last SWA tile.
+    const int64_t window_tiles = tile_count(window);
+    const int64_t tiles = window_tiles + tile_count(history);
+    const int64_t begin = split_begin(tiles, split, p.splits);
+    const int64_t end = split_begin(tiles, split + 1, p.splits);
+
+    ScoreMma score_mma;
+    ValueMma value_mma;
+    Tensor scores = partition_fragment_C(score_mma, Shape<Int<kTile>, Int<kHeads>>{});
+    Tensor numerators = partition_fragment_C(value_mma, Shape<Int<kDim>, Int<kHeads>>{});
+    clear(numerators);
+    // Same finite initial maximum as the stock SM90 decode.
+    float maximum[4] = {-1.e30f, -1.e30f, -1.e30f, -1.e30f};
+    float sum[4] = {0.f, 0.f, 0.f, 0.f};
+
+    for (int64_t tile = begin; tile < end; ++tile) {
+      if (tile < window_tiles) {
+        expand_window_tile(p, sK, ss.valid, query, tile * kTile, window);
+      } else {
+        expand_packed_tile(p, sK, ss.staged.data(), ss.valid, query, (tile - window_tiles) * kTile, history);
+      }
+      // WGMMA reads shared memory through the async proxy; fence the plain stores.
+      cutlass::arch::fence_view_async_shared();
+      __syncthreads();
+      if (matrix) {
+        multiply(score_mma, sK, sQ, scores, GMMA::ScaleOut::Zero);
+        const bool valid0 = ss.valid[row0], valid1 = ss.valid[row0 + 8];
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+          const int at = (h / 2) * 4 + (h % 2);
+          const float s0 = valid0 ? scores(at) * p.scale_log2e : -CUDART_INF_F;
+          const float s1 = valid1 ? scores(at + 2) * p.scale_log2e : -CUDART_INF_F;
+          scores(at) = s0;
+          scores(at + 2) = s1;
+          float best = fmaxf(s0, s1);
+          // Lanes with the same lane % 4 hold the same heads.
+#pragma unroll
+          for (int delta = 4; delta < 32; delta *= 2) {
+            best = fmaxf(best, __shfl_xor_sync(0xffffffffu, best, delta));
+          }
+          if (lane < 4) ss.exchange[warp][head0 + (h / 2) * 8 + (h % 2)] = best;
+        }
+      }
+      __syncthreads();
+      if (matrix) {
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+          const int at = (h / 2) * 4 + (h % 2), head = head0 + (h / 2) * 8 + (h % 2);
+          const float tile_maximum = fmaxf(
+              fmaxf(ss.exchange[0][head], ss.exchange[1][head]), fmaxf(ss.exchange[2][head], ss.exchange[3][head]));
+          const float next = fmaxf(maximum[h], tile_maximum);
+          const float rescale = exp2f(maximum[h] - next);
+          // exp2f(-inf) is zero, so a masked row weighs nothing.
+          const float p0 = exp2f(scores(at) - next), p1 = exp2f(scores(at + 2) - next);
+          sum[h] = fmaf(sum[h], rescale, p0 + p1);
+          maximum[h] = next;
+          // The value product uses the BF16-rounded weight; the normalizer the exact one.
+          *reinterpret_cast<uint16_t*>(&sP(head, row0)) = __bfloat16_as_ushort(__float2bfloat16_rn(p0));
+          *reinterpret_cast<uint16_t*>(&sP(head, row0 + 8)) = __bfloat16_as_ushort(__float2bfloat16_rn(p1));
+#pragma unroll
+          for (int panel = 0; panel < kDim / 64; ++panel) {
+            numerators(at, panel, 0) *= rescale;
+            numerators(at + 2, panel, 0) *= rescale;
+          }
+        }
+        cutlass::arch::fence_view_async_shared();
+      }
+      __syncthreads();
+      if (matrix) multiply(value_mma, sV, sP, numerators, GMMA::ScaleOut::One);
+      // The next tile overwrites the operands of this warpgroup's products.
+      __syncthreads();
+    }
+
+    if (matrix) {
+#pragma unroll
+      for (int h = 0; h < 4; ++h) {
+        float total = sum[h];
+#pragma unroll
+        for (int delta = 4; delta < 32; delta *= 2) {
+          total += __shfl_xor_sync(0xffffffffu, total, delta);
+        }
+        if (lane < 4) ss.exchange[warp][head0 + (h / 2) * 8 + (h % 2)] = total;
+      }
+    }
+    __syncthreads();
+    if (!matrix) return;
+    float* partial_rows =
+        p.partials ? p.partials + ((query * p.splits + split) * p.heads) * kPartial : nullptr;
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+      const int at = (h / 2) * 4 + (h % 2), head = head0 + (h / 2) * 8 + (h % 2);
+      if (head >= p.heads) continue;
+      const float total = ss.exchange[0][head] + ss.exchange[1][head] + ss.exchange[2][head] + ss.exchange[3][head];
+      if (partial_rows) {
+        float* partial = partial_rows + head * kPartial;
+        if (tid < 4) {
+          partial[kDim] = total ? maximum[h] : -CUDART_INF_F;
+          partial[kDim + 1] = total;
+        }
+#pragma unroll
+        for (int panel = 0; panel < kDim / 64; ++panel) {
+          partial[panel * 64 + row0] = numerators(at, panel, 0);
+          partial[panel * 64 + row0 + 8] = numerators(at + 2, panel, 0);
+        }
+      } else {
+        // Every thread recomputes the normalizer; only one of them writes the LSE.
+        float inverse = 0.f;
+        if (tid < 4) {
+          inverse = finish_head(p, query, head, maximum[h], total);
+        } else if (total) {
+          const float sink_weight = p.sink ? exp2f(p.sink[head] * kLog2e - maximum[h]) : 0.f;
+          inverse = 1.f / (total + sink_weight);
+        }
+        uint16_t* out = p.out + (query * p.heads + head) * kDim;
+#pragma unroll
+        for (int panel = 0; panel < kDim / 64; ++panel) {
+          out[panel * 64 + row0] = __bfloat16_as_ushort(__float2bfloat16_rn(numerators(at, panel, 0) * inverse));
+          out[panel * 64 + row0 + 8] = __bfloat16_as_ushort(__float2bfloat16_rn(numerators(at + 2, panel, 0) * inverse));
+        }
+      }
+    }
+#else
+    if (cute::thread0()) {
+      CUTE_INVALID_CONTROL_PATH("packed_rows_decode only supports sm90");
+    }
+#endif
+  }
+};
+
+template <int Keep>
+__global__ __launch_bounds__(kThreads, 2) void packed_decode_kernel(const __grid_constant__ Params p) {
+  Decode<Keep>::run(p);
+}
+
+// Merge the partitions of one (query, head): one lane per partition.
+__global__ __launch_bounds__(128) void packed_decode_combine_kernel(const __grid_constant__ Params p) {
+  const int64_t query = blockIdx.x;
+  const int head = blockIdx.y;
+  const int64_t stride = static_cast<int64_t>(p.heads) * kPartial;
+  const float* partials = p.partials + (query * p.splits * p.heads + head) * kPartial;
+  __shared__ float weights[kMaxSplits];
+  __shared__ float inverse;
+  if (threadIdx.x < 32) {
+    const int split = threadIdx.x;
+    const bool live = split < p.splits;
+    const float own = live ? partials[split * stride + kDim] : -CUDART_INF_F;
+    float maximum = own;
+#pragma unroll
+    for (int delta = 16; delta > 0; delta /= 2) {
+      maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, delta));
+    }
+    // An empty partition has a maximum of -inf and weighs exactly zero.
+    const float weight = own == -CUDART_INF_F ? 0.f : exp2f(own - maximum);
+    weights[split] = weight;
+    float sum = live ? weight * partials[split * stride + kDim + 1] : 0.f;
+#pragma unroll
+    for (int delta = 16; delta > 0; delta /= 2) {
+      sum += __shfl_xor_sync(0xffffffffu, sum, delta);
+    }
+    if (split == 0) inverse = finish_head(p, query, head, maximum, sum);
+  }
+  __syncthreads();
+  uint16_t* out = p.out + (query * p.heads + head) * kDim;
+  for (int d = threadIdx.x; d < kDim; d += blockDim.x) {
+    float result = 0.f;
+    for (int split = 0; split < p.splits; ++split) {
+      result = fmaf(weights[split], partials[split * stride + d], result);
+    }
+    out[d] = __bfloat16_as_ushort(__float2bfloat16_rn(result * inverse));
+  }
+}
+
+template <int Keep>
+void launch(const Params& params, int64_t queries, DLDevice device) {
+  constexpr std::size_t smem_bytes = sizeof(typename Decode<Keep>::SharedStorage);
+  host::RuntimeDeviceCheck(cudaFuncSetAttribute(
+      packed_decode_kernel<Keep>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes)));
+  const dim3 grid(static_cast<uint32_t>(queries), static_cast<uint32_t>(params.splits));
+  host::LaunchKernel(grid, kThreads, device, smem_bytes)(packed_decode_kernel<Keep>, params);
+  if (params.splits > 1) {
+    const dim3 heads(static_cast<uint32_t>(queries), static_cast<uint32_t>(params.heads));
+    host::LaunchKernel(heads, 128, device)(packed_decode_combine_kernel, params);
+  }
+}
+
+}  // namespace deepseek_v4::packed_decode
+
+/// \brief Decode attention over SWA rows and packed C4 rows.
+/// \param out BF16 [queries, 1, heads, 512].
+/// \param lse float32 [queries, heads, 1], natural log.
+/// \param partials float32 [queries, splits, heads, 514] scratch, or none for one
+///        partition per query; splits is at most 32.
+/// \param q BF16 [queries, 1, heads, 512], heads at most 16.
+/// \param window uint8 [pages, page_size, 1, 584] SWA pages.
+/// \param window_ids int32 [queries, 1, window_width] SWA slots.
+/// \param window_lengths int32 [queries].
+/// \param values uint8 [pages, page_size, keep], keep in 64..448 step 64.
+/// \param bitmap uint64 [pages, page_size, 8], MSB-first per word.
+/// \param scales uint8 [pages, page_size, 8].
+/// \param slot_ids int32 [queries, 1, width] physical slots.
+/// \param raw_ids int32 [queries, 1, width] compressed indices; the RoPE position is 4x.
+/// \param lengths int32 [queries].
+/// \param freqs float32 [positions, 32, 2].
+/// \param sink float32 [heads] attention sink logits, or none.
+/// \param scale Softmax scale.
+void packed_rows_decode(
+    tvm::ffi::TensorView out,
+    tvm::ffi::TensorView lse,
+    tvm::ffi::Optional<tvm::ffi::TensorView> partials,
+    tvm::ffi::TensorView q,
+    tvm::ffi::TensorView window,
+    tvm::ffi::TensorView window_ids,
+    tvm::ffi::TensorView window_lengths,
+    tvm::ffi::TensorView values,
+    tvm::ffi::TensorView bitmap,
+    tvm::ffi::TensorView scales,
+    tvm::ffi::TensorView slot_ids,
+    tvm::ffi::TensorView raw_ids,
+    tvm::ffi::TensorView lengths,
+    tvm::ffi::TensorView freqs,
+    tvm::ffi::Optional<tvm::ffi::TensorView> sink,
+    double scale) {
+  using namespace host;
+  namespace decode = deepseek_v4::packed_decode;
+
+  auto B = SymbolicSize{"queries"};
+  auto H = SymbolicSize{"heads"};
+  auto W = SymbolicSize{"window_width"};
+  auto T = SymbolicSize{"width"};
+  auto WP = SymbolicSize{"window_pages"};
+  auto WS = SymbolicSize{"window_page_size"};
+  auto P = SymbolicSize{"pages"};
+  auto S = SymbolicSize{"page_size"};
+  auto K = SymbolicSize{"keep"};
+  auto F = SymbolicSize{"positions"};
+  auto N = SymbolicSize{"splits"};
+  auto device_ = SymbolicDevice{};
+  device_.set_options<kDLCUDA>();
+
+  TensorMatcher({B, 1, H, 512}).with_dtype<bf16_t>().with_device(device_).ensure_alignment(16).verify(q);
+  TensorMatcher({B, 1, H, 512}).with_dtype<bf16_t>().with_device(device_).verify(out);
+  TensorMatcher({B, H, 1}).with_dtype<float>().with_device(device_).verify(lse);
+  TensorMatcher({WP, WS, 1, 584})
+      .with_strides({-1, 584, -1, 1})
+      .with_dtype<uint8_t>()
+      .with_device(device_)
+      .verify(window);
+  TensorMatcher({B, 1, W}).with_dtype<int32_t>().with_device(device_).verify(window_ids);
+  TensorMatcher({B}).with_dtype<int32_t>().with_device(device_).verify(window_lengths);
+  TensorMatcher({P, S, K}).with_dtype<uint8_t>().with_device(device_).ensure_alignment(16).verify(values);
+  TensorMatcher({P, S, 8}).with_dtype<uint64_t>().with_device(device_).ensure_alignment(16).verify(bitmap);
+  TensorMatcher({P, S, 8}).with_dtype<uint8_t>().with_device(device_).verify(scales);
+  TensorMatcher({B, 1, T}).with_dtype<int32_t>().with_device(device_).verify(slot_ids);
+  TensorMatcher({B, 1, T}).with_dtype<int32_t>().with_device(device_).verify(raw_ids);
+  TensorMatcher({B}).with_dtype<int32_t>().with_device(device_).verify(lengths);
+  TensorMatcher({F, 32, 2}).with_dtype<float>().with_device(device_).verify(freqs);
+  if (partials.has_value()) {
+    TensorMatcher({B, N, H, decode::kPartial}).with_dtype<float>().with_device(device_).verify(partials.value());
+  }
+  if (sink.has_value()) TensorMatcher({H}).with_dtype<float>().with_device(device_).verify(sink.value());
+
+  const int64_t splits = partials.has_value() ? N.unwrap() : 1;
+  RuntimeCheck(H.unwrap() <= decode::kHeads, "at most 16 heads per call, got ", H.unwrap());
+  RuntimeCheck(splits >= 1 && splits <= decode::kMaxSplits, "splits must be 1..32, got ", splits);
+  // The kernel loads rows, scales and (cos, sin) pairs as 16-byte vectors.
+  RuntimeCheck(std::bit_cast<uintptr_t>(freqs.data_ptr()) % 16 == 0, "freqs must be 16-byte aligned");
+  RuntimeCheck(
+      std::bit_cast<uintptr_t>(window.data_ptr()) % 16 == 0 && window.stride(0) % 16 == 0,
+      "window pages must be 16-byte aligned");
+
+  const auto params = decode::Params{
+      .q = static_cast<const uint8_t*>(q.data_ptr()),
+      .window = static_cast<const uint8_t*>(window.data_ptr()),
+      .window_page_stride = window.stride(0),
+      .window_pages = WP.unwrap(),
+      .window_page_size = WS.unwrap(),
+      .window_ids = static_cast<const int32_t*>(window_ids.data_ptr()),
+      .window_lengths = static_cast<const int32_t*>(window_lengths.data_ptr()),
+      .window_width = W.unwrap(),
+      .values = static_cast<const uint8_t*>(values.data_ptr()),
+      .bitmap = static_cast<const uint64_t*>(bitmap.data_ptr()),
+      .scales = static_cast<const uint8_t*>(scales.data_ptr()),
+      .slot_ids = static_cast<const int32_t*>(slot_ids.data_ptr()),
+      .raw_ids = static_cast<const int32_t*>(raw_ids.data_ptr()),
+      .lengths = static_cast<const int32_t*>(lengths.data_ptr()),
+      .width = T.unwrap(),
+      .slots = P.unwrap() * S.unwrap(),
+      .freqs = static_cast<const float*>(freqs.data_ptr()),
+      .frequency_rows = F.unwrap(),
+      .sink = sink.has_value() ? static_cast<const float*>(sink.value().data_ptr()) : nullptr,
+      .scale_log2e = static_cast<float>(scale) * decode::kLog2e,
+      .partials = partials.has_value() && splits > 1 ? static_cast<float*>(partials.value().data_ptr()) : nullptr,
+      .out = static_cast<uint16_t*>(out.data_ptr()),
+      .lse = static_cast<float*>(lse.data_ptr()),
+      .heads = static_cast<int32_t>(H.unwrap()),
+      .splits = static_cast<int32_t>(splits),
+  };
+  const int64_t queries = B.unwrap();
+  if (queries == 0) return;
+  const auto device = device_.unwrap();
+  switch (K.unwrap()) {
+    case 64:
+      return decode::launch<64>(params, queries, device);
+    case 128:
+      return decode::launch<128>(params, queries, device);
+    case 192:
+      return decode::launch<192>(params, queries, device);
+    case 256:
+      return decode::launch<256>(params, queries, device);
+    case 320:
+      return decode::launch<320>(params, queries, device);
+    case 384:
+      return decode::launch<384>(params, queries, device);
+    case 448:
+      return decode::launch<448>(params, queries, device);
+    default:
+      RuntimeCheck(false, "keep must be a multiple of 64 in 64..448, got ", K.unwrap());
+  }
+}
+
+}  // namespace sglang

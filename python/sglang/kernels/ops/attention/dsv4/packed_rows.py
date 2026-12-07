@@ -12,14 +12,51 @@ from sglang.kernels.ops.attention.dsv4.utils import make_name
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
+DECODE_TILE = 64  # KV rows a decode block scores at once.
+DECODE_MAX_SPLITS = 32
+DECODE_PARTIAL = 514  # Per head: 512 numerators, maximum, sum.
+# Two decode blocks fit on one H100 SM for every keep count.
+DECODE_BLOCKS_PER_SM = 2
+
 
 @cache_once
-def _jit_packed_rows_expand_module() -> Module:
+def _jit_packed_rows_module() -> Module:
     return load_jit(
-        make_name("packed_rows_expand"),
-        cuda_files=["deepseek_v4/packed_rows_expand.cuh"],
-        cuda_wrappers=[("expand_packed_rows", "expand_packed_rows")],
+        make_name("packed_rows"),
+        # The decode source includes CuTe, which must come first.
+        cuda_files=[
+            "deepseek_v4/packed_rows_decode.cuh",
+            "deepseek_v4/packed_rows_expand.cuh",
+        ],
+        cuda_wrappers=[
+            ("packed_rows_decode", "packed_rows_decode"),
+            ("expand_packed_rows", "expand_packed_rows"),
+        ],
+        extra_cuda_cflags=[
+            "-DNDEBUG",
+            "-DCUTE_USE_PACKED_TUPLE=1",
+            "-DCUTLASS_ENABLE_TENSOR_CORE_MMA=1",
+        ],
+        extra_dependencies=["cutlass"],
     )
+
+
+@cache_once
+def _sm_count(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
+
+
+def decode_splits(
+    *, queries: int, window_width: int, width: int, sm_count: int
+) -> int:
+    """Partitions per query for the packed-row decode.
+
+    Depends on shapes only, never on the live lengths, so a CUDA graph replays
+    the same launch.
+    """
+    tiles = -(-window_width // DECODE_TILE) + -(-width // DECODE_TILE)
+    blocks = DECODE_BLOCKS_PER_SM * sm_count
+    return max(1, min(tiles, DECODE_MAX_SPLITS, blocks // max(queries, 1)))
 
 
 def expand_packed_rows(
@@ -45,7 +82,76 @@ def expand_packed_rows(
     * ``slot_ids``, ``raw_ids``: int32 ``[rows]``.
     * ``freqs``: float32 ``[positions, 32, 2]`` as (cos, sin).
     """
-    _jit_packed_rows_expand_module().expand_packed_rows(
+    _jit_packed_rows_module().expand_packed_rows(
         out, values, bitmap, scales, slot_ids, raw_ids, freqs
     )
     return out
+
+
+def decode_packed_rows(
+    *,
+    q: torch.Tensor,
+    window: torch.Tensor,
+    window_ids: torch.Tensor,
+    window_lengths: torch.Tensor,
+    values: torch.Tensor,
+    bitmap: torch.Tensor,
+    scales: torch.Tensor,
+    slot_ids: torch.Tensor,
+    raw_ids: torch.Tensor,
+    lengths: torch.Tensor,
+    freqs: torch.Tensor,
+    scale: float,
+    sink: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Decode attention over SWA rows followed by packed C4 rows, on SM90.
+
+    Returns ``(out, lse)``: BF16 ``[queries, 1, heads, 512]`` and the natural-log
+    LSE as float32 ``[queries, heads, 1]``. A row past its length, or whose slot
+    or RoPE position is out of range, weighs nothing.
+
+    * ``q``: BF16 ``[queries, 1, heads, 512]``, at most 16 heads.
+    * ``window``: uint8 ``[pages, page_size, 1, 584]`` SWA pages, 16-byte aligned.
+    * ``window_ids``: int32 ``[queries, 1, window_width]`` SWA slots.
+    * ``window_lengths``, ``lengths``: int32 ``[queries]``.
+    * ``values``, ``bitmap``, ``scales``: as in `expand_packed_rows`.
+    * ``slot_ids``, ``raw_ids``: int32 ``[queries, 1, width]``; the RoPE position
+      of a row is ``4 * raw_ids``.
+    * ``freqs``: float32 ``[positions, 32, 2]`` as (cos, sin), 16-byte aligned.
+    * ``sink``: float32 ``[heads]`` attention sink logits, or None.
+    """
+    queries, _, heads, _ = q.shape
+    out = torch.empty_like(q)
+    lse = torch.empty((queries, heads, 1), dtype=torch.float32, device=q.device)
+    splits = decode_splits(
+        queries=queries,
+        window_width=window_ids.shape[-1],
+        width=slot_ids.shape[-1],
+        sm_count=_sm_count(q.device.index),
+    )
+    partials = None
+    if splits > 1:
+        partials = torch.empty(
+            (queries, splits, heads, DECODE_PARTIAL),
+            dtype=torch.float32,
+            device=q.device,
+        )
+    _jit_packed_rows_module().packed_rows_decode(
+        out,
+        lse,
+        partials,
+        q,
+        window,
+        window_ids,
+        window_lengths,
+        values,
+        bitmap,
+        scales,
+        slot_ids,
+        raw_ids,
+        lengths,
+        freqs,
+        sink,
+        scale,
+    )
+    return out, lse
