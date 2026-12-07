@@ -2598,6 +2598,10 @@ def test_prefill_keep_counts_select_the_timed_variants():
          "--query-chunks", "512", "--profile-path", "packed128", "--case",
          "prefill_h16_s143360_q512_warm_complete"])
     assert [c.heads for c in cases.selected_cases(args)] == [16]
+    # Serving pads a TP rank's heads to the stock kernels' 64-head block.
+    assert [cases.padded_native_heads(h) for h in (16, 64, 65, 128)] == [64, 64, 128, 128]
+    with pytest.raises(ValueError):
+        cases.padded_native_heads(129)
     ratios = cases.paired_ratios({"baseline": [2.0, 2.0], "packed64": [1.0, 1.0]})
     assert ratios["packed64_over_baseline"]["mean"] == 0.5
     for bad in (["--suite", "prefill-read", "--prefill-keep-counts", "128,64"],

@@ -56,6 +56,7 @@ from sglang.benchmark.remnant.cases import (
     case_seed,
     case_suite,
     matrix_digest,
+    padded_native_heads as cases_padded_heads,
     paired_ratios,
     parse_prefill_keep_counts,
     parser,
@@ -225,6 +226,24 @@ def baseline_reference(
         .to(torch.bfloat16)
     )
     return torch.cat((nope, rotated.float()), dim=-1)
+
+
+def native_query(q: torch.Tensor, sink: torch.Tensor | None = None):
+    """Serving's TP head padding: (scratch, padded sink, real heads) or (q, sink, None).
+
+    The stock SM90 kernels take 64 or 128 query heads; a TP rank with fewer
+    copies its heads into a zeroed 64-head scratch on every call.
+    """
+    heads = q.shape[-2]
+    padded = cases_padded_heads(heads)
+    if padded == heads:
+        return q, sink, None
+    scratch = torch.zeros((*q.shape[:-2], padded, q.shape[-1]), device=q.device, dtype=q.dtype)
+    padded_sink = None
+    if sink is not None:
+        padded_sink = torch.zeros(padded, device=sink.device, dtype=sink.dtype)
+        padded_sink[:heads] = sink
+    return scratch, padded_sink, heads
 
 
 def attention_reference(q, swa, rows, physical, lengths):
@@ -602,6 +621,7 @@ def decode_operations(
         )
         matched = rotate_tail(decoded, raw_rows * 4, freqs)
     operations = []
+    native_q, _, real_heads = native_query(q)
     for mode in modes:
         configure(mode, keep_count)
         mla_meta = flash_mla.get_mla_metadata()[0]
@@ -611,8 +631,10 @@ def decode_operations(
                     q, baseline_view(swa_storage), swa_indices, swa_lengths, physical, lengths,
                     *caches[mode], raw, torch.view_as_real(freqs), None, 512**-0.5, keep_count,
                 )
-            return flash_mla.flash_mla_with_kvcache(
-                q,
+            if real_heads is not None:
+                native_q[..., :real_heads, :].copy_(q)
+            out, lse = flash_mla.flash_mla_with_kvcache(
+                native_q,
                 baseline_view(swa_storage),
                 None,
                 None,
@@ -626,6 +648,8 @@ def decode_operations(
                 extra_indices_in_kvcache=physical,
                 extra_k_cache=baseline_view(baseline_cache),
             )
+            # Output is [B,Q,H,512] and LSE [B,H,Q].
+            return (out, lse) if real_heads is None else (out[:, :, :real_heads], lse[:, :real_heads])
 
         def reference(mode=mode):
             dense = decode_baseline(baseline_cache)[:rows] if mode == "baseline" else matched
@@ -676,6 +700,7 @@ def decode_operations(
         "packed_keep_count": keep_count,
         "packed_record_bytes": keep_count + 72,
         "baseline_layout": "unpruned upstream layout",
+        "baseline_query_heads": native_q.shape[-2],
         "page_size": PAGE_SIZE,
     }
 
@@ -954,6 +979,7 @@ def prefill_read_operations(
         )
     )
     operations = []
+    native_q, native_sink, real_heads = native_query(q, sink)
     for label, layout in prefill_path_layouts(keep_counts).items():
         mode = layout["implementation"]
         keep_count = layout["packed_keep_count"] or 256
@@ -1010,7 +1036,12 @@ def prefill_read_operations(
                 workspace = workspaces[bank]
                 dequantize_k_cache_paged(sources[bank], physical, PAGE_SIZE, out=workspace[:rows])
                 dequantize_k_cache_paged(swa_sources[bank], swa_ids, case.swa_page_size, out=workspace[rows:])
-                return flash_mla.flash_mla_sparse_fwd(q, workspace, indices, 512**-0.5, 512, sink, lengths)
+                if real_heads is not None:
+                    native_q[:, :real_heads].copy_(q)
+                result = flash_mla.flash_mla_sparse_fwd(
+                    native_q, workspace, indices, 512**-0.5, 512, native_sink, lengths)
+                # Output is [Q,H,512]; maximum logits and LSE are [Q,H].
+                return result if real_heads is None else tuple(t[:, :real_heads] for t in result)
             return flash_mla.remnant_attention(
                 q[:, None],
                 local_views[bank],
@@ -1055,6 +1086,7 @@ def prefill_read_operations(
         "common_inputs_sha256": common_hash,
         "prefill_backend": PREFILL_BACKEND,
         "path_layouts": prefill_path_layouts(keep_counts),
+        "baseline_query_heads": native_q.shape[-2],
         "c4_rows": rows, "swa_rows": swa_rows, "cache_policy": case.cache_policy, "buffer_banks": banks,
         "workspace_bytes": {"baseline": (rows + swa_rows) * 1024, "remnant": 0},
         "validation": {"sampled_query_ids": sample_ids.tolist(), "attention_reference": "Torch softmax including sink"},

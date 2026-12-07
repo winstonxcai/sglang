@@ -138,6 +138,13 @@ class PrefillReadCase:
         return "prefill"
 
 
+def padded_native_heads(heads: int) -> int:
+    """Query heads the stock SM90 attention kernels run for a rank with `heads`."""
+    if not 1 <= heads <= 128:
+        raise ValueError(f"unsupported query heads: {heads}")
+    return 64 if heads <= 64 else 128
+
+
 def prefill_read_cases(
     heads: tuple[int, ...] = (64, 128),
     histories: tuple[int, ...] = (143360,),

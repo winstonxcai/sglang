@@ -11,7 +11,9 @@ calls for baseline and the 192- and 256-coordinate Remnant profiles on
 identical inputs. Each profile uses its own numerical reference. Pass
 `--prefill-keep-counts 64,128,192` to time other packed widths in the same
 call, and `--heads 16` for one TP4 rank; the timing judge accepts only the
-default matrix. New prefill
+default matrix. With fewer than 64 heads the baseline pads the query
+to 64 inside the timed call, as serving does for the stock SM90 kernels, and
+the packed reader runs the real head count. New prefill
 records identify FlashMLA as the Remnant backend. Pass the CPU-built baseline
 store binary with `--baseline-store-library` or set
 `REMNANT_BASELINE_STORE_LIBRARY`.
