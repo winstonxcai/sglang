@@ -223,3 +223,11 @@ upstream dispatch. All models accept `--kv-cache-keep-count` and
 counts are 64..448 in steps of 64. V4.1 baseline uses stock SM90 584-byte
 global rows. GLM Remnant infers FP8 E4M3 and TileLang. Vision-capable GLM
 checkpoints require `--language-model-only`. Remnant rejects HiCache.
+
+`sanitize_rotation_kernels.py` launches every rotation-mask kernel once per
+edge case, for compute-sanitizer. Under a sanitizer each Torch launch costs
+about 0.3 s on an H100, so the rotation-mask tests, whose references run
+hundreds of Torch ops, take minutes per case. The driver builds its inputs on
+the CPU, copies them once and checks no values: the tests do that unsanitized.
+Run it under each tool with `--kernel-name` limited to the packed-row and
+rotation kernels.

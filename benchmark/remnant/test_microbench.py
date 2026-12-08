@@ -2728,3 +2728,20 @@ def test_decode_splits_follow_shapes_and_fill_the_device():
 
     for queries, expected in ((8, 9), (32, 8), (512, 1)):
         assert decode_splits(queries=queries, window_width=64, width=512, sm_count=132) == expected
+
+
+def test_the_sanitizer_driver_reaches_every_rotation_mask_kernel():
+    """A new packed-row entry point needs a launch in the sanitizer driver, or no sanitizer sees it."""
+    import ast
+
+    source = ast.parse((ROOT / "python/sglang/kernels/ops/attention/dsv4/packed_rows.py").read_text())
+    launchers = {
+        node.name for node in source.body
+        if isinstance(node, ast.FunctionDef) and not node.name.startswith("_")
+        and any(isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+                and call.func.id.startswith("_jit_") for call in ast.walk(node))
+    }
+    driver = ast.parse((Path(__file__).parent / "sanitize_rotation_kernels.py").read_text())
+    table = next(node.value for node in driver.body
+                 if isinstance(node, ast.Assign) and node.targets[0].id == "CASES")
+    assert launchers and {key.value for key in table.keys} == launchers
