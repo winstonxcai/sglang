@@ -8,6 +8,7 @@
 #include <sgl_kernel/mbarrier.cuh>
 #include <sgl_kernel/utils.cuh>
 
+#include <sgl_kernel/deepseek_v4/rotation_cluster.cuh>
 #include <sgl_kernel/deepseek_v4/rotation_tile.cuh>
 
 #include <tvm/ffi/container/tensor.h>
@@ -174,13 +175,9 @@ __global__ __launch_bounds__(kDim) void store_rotation_rows_kernel(const __grid_
 
 // ===== Fused decode write: features, selection and packing in one launch =====
 
-// A cluster's blocks split the 448 encoder rows; each reads one contiguous slice.
-constexpr int kClusterBlocks = 16;
-constexpr int kSliceRows = tile::kNope / kClusterBlocks;
-constexpr int kSliceQuads = tile::kNope / 4;
-constexpr int kRowGroups = 4;
-constexpr uint32_t kSliceBytes = kSliceRows * tile::kNope * sizeof(float);
-static_assert(kSliceRows * kClusterBlocks == tile::kNope && kSliceQuads * kRowGroups <= kDim);
+namespace cluster = rotation_cluster;
+constexpr int kClusterBlocks = cluster::kBlocks;
+constexpr int kSliceRows = cluster::kSliceRows;
 
 struct FusedParams {
   const float* rows;       // [rows, 512] latents before RMSNorm
@@ -219,43 +216,6 @@ __device__ __forceinline__ bool score_among_largest(uint32_t score, int keep, ui
   return score > threshold || (equal && tie < need);
 }
 
-// Relaxed: a release here costs a full memory barrier, and nothing it would order is read across blocks.
-__device__ __forceinline__ void cluster_arrive() {
-  asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
-}
-
-__device__ __forceinline__ void cluster_wait() {
-  asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
-}
-
-__device__ __forceinline__ void bulk_load(void* destination, const void* source, uint32_t bytes, uint64_t* barrier) {
-  asm volatile(
-      "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];" ::"r"(
-          device::ptx::to_shared(destination)),
-      "l"(source),
-      "r"(bytes),
-      "r"(device::ptx::to_shared(barrier))
-      : "memory");
-}
-
-__device__ __forceinline__ uint32_t peer_address(const void* local, int rank) {
-  uint32_t address;
-  asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(address) : "r"(device::ptx::to_shared(local)), "r"(rank));
-  return address;
-}
-
-// Stores four floats into a peer's shared memory and credits the peer's barrier with their bytes.
-__device__ __forceinline__ void push(uint32_t destination, float4 value, uint32_t barrier) {
-  asm volatile(
-      "st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.f32 [%0], {%1, %2, %3, %4}, [%5];" ::"r"(destination),
-      "f"(value.x),
-      "f"(value.y),
-      "f"(value.z),
-      "f"(value.w),
-      "r"(barrier)
-      : "memory");
-}
-
 // A cluster of 16 blocks writes `Rows` decode rows. Block b multiplies encoder
 // rows 28b..28b+27 into partial features of every row and pushes row r's to block
 // r, which sums them and packs the row as store_rotation_rows_kernel does.
@@ -283,15 +243,9 @@ __global__ __launch_bounds__(kDim, 1) void encode_store_rotation_rows_kernel(con
   }
   __syncthreads();
   // Peers push only after this arrival, once the barriers above are initialized.
-  cluster_arrive();
-  if (d == 0) {
-    device::ptx::mbar_arrive_expect_tx(&loaded, kSliceBytes);
-    if (rank < Rows) device::ptx::mbar_arrive_expect_tx(&gathered, sizeof(inbox));
-  }
-  __syncwarp();
-  if (d < kSliceRows) {
-    bulk_load(slice + d * tile::kNope, p.encoder + static_cast<int64_t>(base + d) * kDim, tile::kNope * 4, &loaded);
-  }
+  cluster::cluster_arrive();
+  if (d == 0 && rank < Rows) device::ptx::mbar_arrive_expect_tx(&gathered, sizeof(inbox));
+  if (warp == 0) cluster::load_slice(slice, p.encoder, kDim, rank, &loaded);
   // Weights only until here: with PDL the previous kernel may still be writing the rows.
   const float bias = p.selection[d];
   const float diagonal = d >= tile::kNope ? __ldg(p.encoder + static_cast<int64_t>(d) * kDim + d) : 0.f;
@@ -317,39 +271,16 @@ __global__ __launch_bounds__(kDim, 1) void encode_store_rotation_rows_kernel(con
   __syncthreads();
   device::ptx::mbar_wait_parity(&loaded, 0);
 
-  if (d < kSliceQuads * kRowGroups) {
-    constexpr int kPerThread = (Rows + kRowGroups - 1) / kRowGroups;
-    const int quad = d % kSliceQuads, group = d / kSliceQuads;
-    float4 sums[kPerThread];
-#pragma unroll
-    for (int i = 0; i < kPerThread; ++i)
-      sums[i] = {0.f, 0.f, 0.f, 0.f};
-#pragma unroll
-    for (int k = 0; k < kSliceRows; ++k) {
-      const float4 w = reinterpret_cast<const float4*>(slice)[k * kSliceQuads + quad];
-#pragma unroll
-      for (int i = 0; i < kPerThread; ++i) {
-        const int r = group + i * kRowGroups;
-        if (r < Rows) {
-          const float value = inputs[r][k];
-          sums[i].x = fmaf(value, w.x, sums[i].x);
-          sums[i].y = fmaf(value, w.y, sums[i].y);
-          sums[i].z = fmaf(value, w.z, sums[i].z);
-          sums[i].w = fmaf(value, w.w, sums[i].w);
-        }
-      }
-    }
-    cluster_wait();
-#pragma unroll
-    for (int i = 0; i < kPerThread; ++i) {
-      const int r = group + i * kRowGroups;
-      if (r < Rows) push(peer_address(&inbox[rank][4 * quad], r), sums[i], peer_address(&gathered, r));
-    }
+  if (d < tile::kNope) {
+    float4 sums[cluster::kPerThread<Rows>];
+    cluster::slice_partials<Rows>(slice, inputs, sums);
+    cluster::cluster_wait();
+    cluster::push_partials<Rows>(sums, inbox, &gathered, rank);
   } else {
-    cluster_wait();
+    cluster::cluster_wait();
   }
   // Every block stays until each row's block holds all of its partials.
-  cluster_arrive();
+  cluster::cluster_arrive();
 
   if (rank < Rows) device::ptx::mbar_wait_parity(&gathered, 0);
   float feature = 0.f;
@@ -409,38 +340,7 @@ __global__ __launch_bounds__(kDim, 1) void encode_store_rotation_rows_kernel(con
     if (!(d & 63)) p.scales[slot * kWords + d / 64] = static_cast<uint8_t>(exponent + 127);
     if (kept) p.values[slot * p.keep + rank_in_row] = __nv_fp8_e4m3(ldexpf(value, -exponent)).__x;
   }
-  cluster_wait();
-}
-
-template <int Rows, typename Location>
-auto prepared_kernel() {
-  const auto kernel = encode_store_rotation_rows_kernel<Rows, Location>;
-  [[maybe_unused]] static const bool ready = [kernel] {
-    host::RuntimeDeviceCheck(cudaFuncSetAttribute(kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
-    host::RuntimeDeviceCheck(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSliceBytes));
-    return true;
-  }();
-  return kernel;
-}
-
-// Clusters of 16 the GPU holds at once; fewer than SMs / 16 where a GPC is short of 16 SMs.
-template <typename Location>
-int resident_clusters() {
-  static const int clusters = [] {
-    cudaLaunchAttribute attribute = {};
-    attribute.id = cudaLaunchAttributeClusterDimension;
-    attribute.val.clusterDim = {kClusterBlocks, 1, 1};
-    cudaLaunchConfig_t config = {};
-    config.gridDim = dim3{kClusterBlocks, 1, 1};
-    config.blockDim = dim3{kDim, 1, 1};
-    config.dynamicSmemBytes = kSliceBytes;
-    config.attrs = &attribute;
-    config.numAttrs = 1;
-    int count = 0;
-    host::RuntimeDeviceCheck(cudaOccupancyMaxActiveClusters(&count, prepared_kernel<kClusterBlocks, Location>(), &config));
-    return std::max(count, 1);
-  }();
-  return clusters;
+  cluster::cluster_wait();
 }
 
 // Rows a cluster writes: as few as keep every row's cluster on the GPU at once.
@@ -450,9 +350,9 @@ void launch_encode_store(const FusedParams& params, int64_t rows, int clusters, 
     if ((rows + Rows - 1) / Rows > clusters) return launch_encode_store<Location, Rows * 2>(params, rows, clusters, device);
   }
   const auto blocks = static_cast<uint32_t>((rows + Rows - 1) / Rows * kClusterBlocks);
-  host::LaunchKernel(blocks, kDim, device, kSliceBytes)
+  host::LaunchKernel(blocks, kDim, device, cluster::kSliceBytes)
       .enable_cluster(dim3{kClusterBlocks, 1, 1})
-      .enable_pdl()(prepared_kernel<Rows, Location>(), params);
+      .enable_pdl()(cluster::prepared<encode_store_rotation_rows_kernel<Rows, Location>>(), params);
 }
 
 }  // namespace deepseek_v4::packed_store
@@ -516,9 +416,9 @@ void encode_store_rotation_rows(
   };
   const auto device = device_.unwrap();
   if (location_dtype.is_type<int32_t>()) {
-    store::launch_encode_store<int32_t>(params, N.unwrap(), store::resident_clusters<int32_t>(), device);
+    store::launch_encode_store<int32_t>(params, N.unwrap(), store::cluster::resident_clusters<store::encode_store_rotation_rows_kernel<store::kClusterBlocks, int32_t>>(), device);
   } else {
-    store::launch_encode_store<int64_t>(params, N.unwrap(), store::resident_clusters<int64_t>(), device);
+    store::launch_encode_store<int64_t>(params, N.unwrap(), store::cluster::resident_clusters<store::encode_store_rotation_rows_kernel<store::kClusterBlocks, int64_t>>(), device);
   }
 }
 

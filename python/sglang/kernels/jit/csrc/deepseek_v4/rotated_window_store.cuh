@@ -1,6 +1,6 @@
 // Author: Winston Cai.
-// Window (SWA) rows of a DeepSeek V4 rotation-mask layer. One launch does the
-// RMSNorm, RoPE on the tail, the 448 non-RoPE values times the decoder and the
+// Window (SWA) rows of a DeepSeek V4 rotation-mask layer. One cluster launch does
+// the RMSNorm, RoPE on the tail, the 448 non-RoPE values times the decoder and the
 // V4 FP8 row; a second kernel stores values a GEMM has already rotated.
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
@@ -11,12 +11,14 @@
 
 #include <sgl_kernel/deepseek_v4/fp8_utils.cuh>
 #include <sgl_kernel/deepseek_v4/kv_layout.cuh>
+#include <sgl_kernel/deepseek_v4/rotation_cluster.cuh>
 #include <sgl_kernel/deepseek_v4/rotation_tile.cuh>
 
 #include <tvm/ffi/container/tensor.h>
 
 #include <bit>
 #include <cmath>
+#include <cooperative_groups.h>
 #include <cstdint>
 #include <cuda_bf16.h>
 
@@ -24,6 +26,7 @@ namespace sglang {
 namespace deepseek_v4::rotated_window {
 
 using namespace rotation_tile;
+namespace cluster = rotation_cluster;
 using Layout = KVLayoutTraits<KVLayout::V4>;
 
 constexpr int kWarps = kThreads / 32;
@@ -38,7 +41,7 @@ struct Params {
   const void* locations;  // [tokens] int32 or int64 window slots
   const float* decoder;   // [448, 448] D; a row stores its first 448 values @ D
   uint8_t* cache;         // [pages, page_bytes]
-  int64_t row_stride, page_bytes, slots;
+  int64_t tokens, row_stride, page_bytes, slots;
   int32_t page_bits;
   float eps;
   bool wide_positions, wide_locations;
@@ -72,62 +75,135 @@ SGL_DEVICE Row row_at(uint8_t* cache, int64_t slot, int32_t page_bits, int64_t p
   };
 }
 
-// Block (token, tile): tiles 0..6 each write 64 rotated values and their scale,
-// tile 7 writes the RoPE tail. A token without a slot writes nothing.
-__global__ __launch_bounds__(kThreads) void store_rotated_window_rows_kernel(const __grid_constant__ Params p) {
-  const int64_t token = blockIdx.x / (kTiles + 1);
-  const int tile = blockIdx.x % (kTiles + 1);
-  const int t = threadIdx.x;
-  const int64_t slot = index_at(p.locations, p.wide_locations, token);
-  if (slot < 0 || slot >= p.slots) return;
+// A cluster of 16 blocks writes `Tokens` rows. Block b normalizes every row,
+// multiplies its values at decoder rows 28b..28b+27 into partials of every
+// output and pushes row r's to block r, which sums, quantizes and stores the row.
+template <int Tokens>
+__global__ __launch_bounds__(kThreads, 1) void store_rotated_window_rows_kernel(const __grid_constant__ Params p) {
+  extern __shared__ __align__(128) float slice[];  // [28, 448] decoder rows
+  __shared__ float inputs[Tokens][cluster::kSliceRows];
+  __shared__ __align__(16) float inbox[cluster::kBlocks][kNope];  // Partials of this block's row.
+  __shared__ __align__(8) uint64_t loaded, gathered;
+  __shared__ float factors[Tokens];
+  __shared__ float peaks[kWarps];
 
-  __shared__ float normed[kDim];
-  __shared__ float sums[kWarps];
-  __shared__ float4 partial[kThreads];
+  const int rank = static_cast<int>(cooperative_groups::this_cluster().block_rank());
+  const int64_t first = static_cast<int64_t>(blockIdx.x / cluster::kBlocks) * Tokens;
+  const int t = threadIdx.x, lane = t & 31, warp = t / 32;
+  const int base = rank * cluster::kSliceRows;
 
-  const float x = __bfloat162float(p.rows[token * p.row_stride + t]);
-  float sum = x * x;
-#pragma unroll
-  for (int offset = 16; offset; offset /= 2)
-    sum += __shfl_down_sync(0xffffffffu, sum, offset);
-  if ((t & 31) == 0) sums[t / 32] = sum;
-  __syncthreads();
-  float total = sums[t & (kWarps - 1)];
-#pragma unroll
-  for (int offset = kWarps / 2; offset; offset /= 2)
-    total += __shfl_down_sync(0xffffffffu, total, offset);
-  total = __shfl_sync(0xffffffffu, total, 0);
-  const float factor = device::math::rsqrt(total / kDim + p.eps);
-  // Rounded to BF16 here, as the two-launch path rounds its normed rows.
-  normed[t] = __bfloat162float(__float2bfloat16_rn(x * factor * __bfloat162float(p.weight[t])));
-  __syncthreads();
-
-  const Row row = row_at(p.cache, slot, p.page_bits, p.page_bytes);
-  if (tile == kTiles) {
-    if (t < (kDim - kNope) / 2) {
-      const int64_t position = index_at(p.positions, p.wide_positions, token);
-      const float2 freq = reinterpret_cast<const float2*>(p.freqs + position * (kDim - kNope))[t];
-      const float real = normed[kNope + 2 * t], imag = normed[kNope + 2 * t + 1];
-      reinterpret_cast<bf16x2_t*>(row.data + kNope)[t] =
-          __floats2bfloat162_rn(real * freq.x - imag * freq.y, real * freq.y + imag * freq.x);
-    }
-    return;
+  if (t == 0) {
+    device::ptx::mbar_init(&loaded, 1);
+    device::ptx::mbar_init(&gathered, 1);
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
   }
+  __syncthreads();
+  // Peers push only after this arrival, once the barriers above are initialized.
+  cluster::cluster_arrive();
+  if (t == 0 && rank < Tokens) device::ptx::mbar_arrive_expect_tx(&gathered, sizeof(inbox));
+  if (warp == 0) cluster::load_slice(slice, p.decoder, kNope, rank, &loaded);
+  // Weights only until here: with PDL the previous kernel may still be writing the rows.
+  const float slice_weight = t < Tokens * cluster::kSliceRows
+      ? __bfloat162float(p.weight[base + t % cluster::kSliceRows])
+      : 0.f;
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 
-  // Threads 0..15 hold the tile's 64 values, which share one scale.
-  const float4 value = tile_outputs(p.decoder, kNope, tile, normed, partial);
-  float peak = fmaxf(fmaxf(fabsf(value.x), fabsf(value.y)), fmaxf(fabsf(value.z), fabsf(value.w)));
+  // Warp w finds row w's RMSNorm factor.
+  if (warp < Tokens) {
+    const int64_t token = first + warp;
+    float sum = 0.f;
+    if (token < p.tokens) {
+      const bf16_t* row = p.rows + token * p.row_stride;
 #pragma unroll
-  for (int step = 16; step; step /= 2)
-    peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, step));
-  if (t >= kQuads) return;
-  const int32_t scale = fp8::cast_to_ue8m0(fmaxf(1e-4f, peak) / kFP8E4M3Max);
-  const float inverse = fp8::inv_scale_ue8m0(scale);
-  // Pairs go through the stock pack, so the bytes match its rounding.
-  auto* codes = reinterpret_cast<fp8x2_e4m3_t*>(row.data) + (tile * kTile + 4 * t) / 2;
-  codes[0] = fp8::pack_fp8(value.x * inverse, value.y * inverse);
-  codes[1] = fp8::pack_fp8(value.z * inverse, value.w * inverse);
-  if (t == 0) row.scale[tile] = static_cast<uint8_t>(scale);
+      for (int i = 0; i < kDim / 32; ++i) {
+        const float x = __bfloat162float(row[lane + 32 * i]);
+        sum = fmaf(x, x, sum);
+      }
+    }
+#pragma unroll
+    for (int offset = 16; offset; offset /= 2)
+      sum += __shfl_xor_sync(0xffffffffu, sum, offset);
+    if (lane == 0) factors[warp] = device::math::rsqrt(sum / kDim + p.eps);
+  }
+  __syncthreads();
+  // Rounded to BF16, as the two-launch path rounds its normed rows.
+  if (t < Tokens * cluster::kSliceRows) {
+    const int r = t / cluster::kSliceRows, k = t % cluster::kSliceRows;
+    const int64_t token = first + r;
+    inputs[r][k] = token < p.tokens
+        ? __bfloat162float(__float2bfloat16_rn(
+              __bfloat162float(p.rows[token * p.row_stride + base + k]) * factors[r] * slice_weight))
+        : 0.f;
+  }
+  __syncthreads();
+  device::ptx::mbar_wait_parity(&loaded, 0);
+
+  if (t < kNope) {
+    float4 sums[cluster::kPerThread<Tokens>];
+    cluster::slice_partials<Tokens>(slice, inputs, sums);
+    cluster::cluster_wait();
+    cluster::push_partials<Tokens>(sums, inbox, &gathered, rank);
+  } else {
+    cluster::cluster_wait();
+  }
+  // Every block stays until each row's block holds all of its partials.
+  cluster::cluster_arrive();
+
+  const int64_t token = first + rank;
+  const int64_t slot = rank < Tokens && token < p.tokens ? index_at(p.locations, p.wide_locations, token) : -1;
+  if (slot >= 0 && slot < p.slots) {
+    const Row row = row_at(p.cache, slot, p.page_bits, p.page_bytes);
+    if (t >= kNope) {
+      if (t < kNope + (kDim - kNope) / 2) {
+        const int pair = t - kNope;
+        const int64_t position = index_at(p.positions, p.wide_positions, token);
+        const float2 freq = reinterpret_cast<const float2*>(p.freqs + position * (kDim - kNope))[pair];
+        const bf16x2_t raw = reinterpret_cast<const bf16x2_t*>(p.rows + token * p.row_stride + kNope)[pair];
+        const float real = __bfloat162float(__float2bfloat16_rn(__low2float(raw) * factors[rank] *
+                                                                __bfloat162float(p.weight[kNope + 2 * pair])));
+        const float imag = __bfloat162float(__float2bfloat16_rn(__high2float(raw) * factors[rank] *
+                                                                __bfloat162float(p.weight[kNope + 2 * pair + 1])));
+        reinterpret_cast<bf16x2_t*>(row.data + kNope)[pair] =
+            __floats2bfloat162_rn(real * freq.x - imag * freq.y, real * freq.y + imag * freq.x);
+      }
+    } else {
+      device::ptx::mbar_wait_parity(&gathered, 0);
+      float value = 0.f;
+#pragma unroll
+      for (int b = 0; b < cluster::kBlocks; ++b)
+        value += inbox[b][t];
+      float peak = fabsf(value);
+#pragma unroll
+      for (int step = 16; step; step /= 2)
+        peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, step));
+      if (lane == 0) peaks[warp] = peak;
+      // Only the 14 warps of the first 448 threads sync here.
+      asm volatile("bar.sync 1, %0;" ::"n"(kNope) : "memory");
+      peak = fmaxf(peaks[t / kTile * 2], peaks[t / kTile * 2 + 1]);
+      const int32_t scale = fp8::cast_to_ue8m0(fmaxf(1e-4f, peak) / kFP8E4M3Max);
+      const float inverse = fp8::inv_scale_ue8m0(scale);
+      const float next = __shfl_down_sync(0xffffffffu, value, 1);
+      // Pairs go through the stock pack, so the bytes match its rounding.
+      if (!(t & 1)) reinterpret_cast<fp8x2_e4m3_t*>(row.data)[t / 2] = fp8::pack_fp8(value * inverse, next * inverse);
+      if (!(t % kTile)) row.scale[t / kTile] = static_cast<uint8_t>(scale);
+    }
+  } else if (rank < Tokens) {
+    device::ptx::mbar_wait_parity(&gathered, 0);
+  }
+  cluster::cluster_wait();
+}
+
+// Rows a cluster writes: as few as keep every row's cluster on the GPU at once.
+template <int Tokens = 1>
+void launch_rows(const Params& params, int64_t tokens, int clusters, DLDevice device) {
+  if constexpr (Tokens < cluster::kBlocks) {
+    if ((tokens + Tokens - 1) / Tokens > clusters) return launch_rows<Tokens * 2>(params, tokens, clusters, device);
+  }
+  const auto blocks = static_cast<uint32_t>((tokens + Tokens - 1) / Tokens * cluster::kBlocks);
+  host::LaunchKernel(blocks, kThreads, device, cluster::kSliceBytes)
+      .enable_cluster(dim3{cluster::kBlocks, 1, 1})
+      .enable_pdl()(cluster::prepared<store_rotated_window_rows_kernel<Tokens>>(), params);
 }
 
 // One block per token and two values per thread, quantized as the stock
@@ -222,6 +298,7 @@ void store_rotated_window_rows(
       .locations = locations.data_ptr(),
       .decoder = static_cast<const float*>(decoder.data_ptr()),
       .cache = static_cast<uint8_t*>(cache.data_ptr()),
+      .tokens = N.unwrap(),
       .row_stride = rows.stride(0),
       .page_bytes = B.unwrap(),
       .slots = P.unwrap() * page_size,
@@ -230,8 +307,9 @@ void store_rotated_window_rows(
       .wide_positions = position_dtype.is_type<int64_t>(),
       .wide_locations = location_dtype.is_type<int64_t>(),
   };
-  const auto blocks = static_cast<uint32_t>(N.unwrap() * (window::kTiles + 1));
-  LaunchKernel(blocks, window::kThreads, device_.unwrap())(window::store_rotated_window_rows_kernel, params);
+  const int clusters =
+      window::cluster::resident_clusters<window::store_rotated_window_rows_kernel<window::cluster::kBlocks>>();
+  window::launch_rows(params, N.unwrap(), clusters, device_.unwrap());
 }
 
 /// \brief Store rotated window values into V4 FlashMLA pages.
