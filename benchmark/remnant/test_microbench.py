@@ -2693,7 +2693,11 @@ def test_tensor_decode_reader_needs_decode_cases_in_groups_of_sixteen_heads():
                 ["--suite", "prefill-read", "--heads", "16", "--decode-reader", "tensor"],
                 ["--suite", "decode", "--heads", "16", "--decode-row-formats", "packed,native"],
                 ["--suite", "decode", "--heads", "16", "--decode-reader", "tensor",
-                 "--decode-row-formats", "native"]):
+                 "--decode-row-formats", "native"],
+                # Six paths cannot share 100 balanced rounds; refuse before a GPU starts.
+                ["--suite", "decode", "--heads", "16", "--decode-reader", "tensor", "--rounds", "100",
+                 "--round-order", "balanced", "--decode-keep-counts", "64,128,192,256",
+                 "--decode-row-formats", "packed,native"]):
         with pytest.raises(ValueError):
             cases.selected_cases(cases.parser().parse_args(bad))
 

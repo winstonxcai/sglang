@@ -609,6 +609,11 @@ def selected_cases(args) -> list:
     row_formats = parse_decode_row_formats(args.decode_row_formats)
     if row_formats != ("packed",) and args.decode_reader != "tensor":
         raise ValueError("--decode-row-formats native needs --decode-reader tensor")
+    if args.suite == "decode" and args.round_order == "balanced":
+        counts = args.decode_keep_counts.split(",") if args.decode_keep_counts else [""]
+        paths = len(modes) - 1 + len(counts) + len(row_formats) - 1
+        if args.rounds % paths:
+            raise ValueError(f"--round-order balanced: {args.rounds} rounds do not divide among {paths} paths")
     policies = parse_decode_policies(args.decode_policies)
     if args.decode_keep_counts or policies != ("warm",):
         if args.suite not in ("all", "decode"):
