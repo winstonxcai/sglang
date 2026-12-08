@@ -300,19 +300,26 @@ __global__ __launch_bounds__(kDim, 1) void encode_store_rotation_rows_kernel(con
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
   }
   __syncthreads();
-  if (d == 0) {
-    device::ptx::mbar_arrive_expect_tx(&loaded, kSliceBytes);
-    for (int k = 0; k < kSliceRows; ++k)
-      bulk_load(slice + k * tile::kNope, p.encoder + static_cast<int64_t>(base + k) * kDim, tile::kNope * 4, &loaded);
+  if (d == 0) device::ptx::mbar_arrive_expect_tx(&loaded, kSliceBytes);
+  __syncwarp();
+  if (d < kSliceRows) {
+    bulk_load(slice + d * tile::kNope, p.encoder + static_cast<int64_t>(base + d) * kDim, tile::kNope * 4, &loaded);
   }
+  // Weights only until here: with PDL the previous kernel may still be writing the rows.
+  const float bias = p.selection[d];
+  const float diagonal = d >= tile::kNope ? __ldg(p.encoder + static_cast<int64_t>(d) * kDim + d) : 0.f;
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+
+  const int64_t own = first + rank;
+  const bool owns = rank < Rows && own < p.row_count;
+  const int seq = owns ? p.plan[own * 4] : -1;
+  const int64_t slot = seq >= 0 && !(seq & 3) ? static_cast<int64_t>(static_cast<const Location*>(p.locations)[own]) : -1;
+  const float x = owns ? p.rows[own * kDim + d] : 0.f;
   if (d < Rows * kSliceRows) {
     const int r = d / kSliceRows;
     const int64_t row = first + r;
     inputs[r][d % kSliceRows] = row < p.row_count ? p.rows[row * kDim + base + d % kSliceRows] : 0.f;
   }
-  const int64_t own = first + rank;
-  const bool owns = rank < Rows && own < p.row_count;
-  const float x = owns ? p.rows[own * kDim + d] : 0.f;
   float square = x * x;
 #pragma unroll
   for (int offset = 16; offset; offset /= 2)
@@ -366,16 +373,14 @@ __global__ __launch_bounds__(kDim, 1) void encode_store_rotation_rows_kernel(con
         sum += cluster.map_shared_rank(&partial[rank][0], b)[d];
       feature = sum * scale;
     } else {
-      feature = x * scale * __ldg(p.encoder + static_cast<int64_t>(d) * kDim + d);
+      feature = x * scale * diagonal;
     }
   }
   // Peers may leave once every block has read their partials.
   cluster_arrive();
 
-  const int seq = owns ? p.plan[own * 4] : -1;
-  const int64_t slot = seq >= 0 && !(seq & 3) ? static_cast<int64_t>(static_cast<const Location*>(p.locations)[own]) : -1;
   if (slot >= 0 && slot < p.slots) {
-    const float score = fabsf(feature) * p.selection[d];
+    const float score = fabsf(feature) * bias;
     const bool kept = radix_among_largest(__float_as_uint(score), p.keep, select);
 
     const uint32_t bits = __ballot_sync(0xffffffffu, kept);
@@ -455,7 +460,8 @@ void launch_encode_store(const FusedParams& params, int64_t rows, int clusters, 
   }
   const auto blocks = static_cast<uint32_t>((rows + Rows - 1) / Rows * kClusterBlocks);
   host::LaunchKernel(blocks, kDim, device, kSliceBytes)
-      .enable_cluster(dim3{kClusterBlocks, 1, 1})(prepared_kernel<Rows, Location>(), params);
+      .enable_cluster(dim3{kClusterBlocks, 1, 1})
+      .enable_pdl()(prepared_kernel<Rows, Location>(), params);
 }
 
 }  // namespace deepseek_v4::packed_store
