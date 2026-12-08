@@ -131,17 +131,62 @@ struct Decode {
     }
   }
 
+  // A row's slot and, for a C4 row, its RoPE position; -1 past the length.
+  struct RowRef {
+    int64_t slot, position;
+  };
+
+  // Thread (row, part) of a tile. Unsigned, as threadIdx.x is, so row and part stay a shift and a mask.
+  static __device__ __forceinline__ RowRef
+  window_ref(const Params& p, int64_t query, int64_t first_row, int64_t length, uint32_t thread) {
+    const int64_t index = first_row + thread / 4;
+    return {index < length ? p.window_ids[query * p.window_width + index] : -1, -1};
+  }
+
+  static __device__ __forceinline__ RowRef
+  packed_ref(const Params& p, int64_t query, int64_t first_row, int64_t length, uint32_t thread) {
+    const int64_t index = first_row + thread / 4;
+    if (index >= length) return {-1, -1};
+    return {p.slot_ids[query * p.width + index], static_cast<int64_t>(p.raw_ids[query * p.width + index]) * 4};
+  }
+
+  static __device__ __forceinline__ bool window_valid(const Params& p, RowRef ref) {
+    return ref.slot >= 0 && ref.slot / p.window_page_size < p.window_pages;
+  }
+
+  static __device__ __forceinline__ bool packed_valid(const Params& p, RowRef ref) {
+    return ref.slot >= 0 && ref.slot < p.slots && ref.position >= 0 && ref.position < p.frequency_rows;
+  }
+
+  static __device__ __forceinline__ void prefetch_l2(const void* address) {
+    asm volatile("prefetch.global.L2 [%0];" ::"l"(address));
+  }
+
+  // Pull this thread's part of a row toward L2 ahead of its expansion.
+  static __device__ __forceinline__ void prefetch_row(const Params& p, RowRef ref, bool window, uint32_t part) {
+    if (window) {
+      if (!window_valid(p, ref)) return;
+      const uint8_t* page = p.window + (ref.slot / p.window_page_size) * p.window_page_stride;
+      const int64_t page_row = ref.slot % p.window_page_size;
+      prefetch_l2(page + page_row * kWindowRow + part * 128);
+      if (part == 0) prefetch_l2(page + page_row * kWindowRow + 512);
+      if (part == 1) prefetch_l2(page + p.window_page_size * kWindowRow + page_row * 8);
+      return;
+    }
+    if (!packed_valid(p, ref)) return;
+    if (part * 128 < Keep) prefetch_l2(p.values + ref.slot * Keep + part * 128);
+    if (part == 0) prefetch_l2(p.bitmap + ref.slot * 8);
+    if (part == 1) prefetch_l2(p.scales + ref.slot * 8);
+    prefetch_l2(p.freqs + ref.position * 64 + part * 16);
+  }
+
   // SWA rows: 448 E4M3 coordinates with a scale per 64, then 64 BF16 with RoPE applied.
   template <typename TK>
   static __device__ __forceinline__ void
-  expand_window_tile(
-      const Params& p, TK& sK, uint8_t* valid_rows, int64_t query, int64_t first_row, int64_t length, uint32_t thread) {
-    // Unsigned, as threadIdx.x is, so row and part stay a shift and a mask.
+  expand_window_tile(const Params& p, TK& sK, uint8_t* valid_rows, RowRef ref, uint32_t thread) {
     const int row = thread / 4, part = thread % 4;
-    const int64_t index = first_row + row;
-    int64_t slot = -1;
-    if (index < length) slot = p.window_ids[query * p.window_width + index];
-    const bool valid = slot >= 0 && slot / p.window_page_size < p.window_pages;
+    const int64_t slot = ref.slot;
+    const bool valid = window_valid(p, ref);
     if (part == 0) valid_rows[row] = valid;
     if (!valid) {
 #pragma unroll
@@ -175,17 +220,11 @@ struct Decode {
   // Packed C4 rows; the four lanes of a row then rotate its last 64 coordinates in place.
   template <typename TK>
   static __device__ __forceinline__ void expand_packed_tile(
-      const Params& p, TK& sK, uint8_t* staged_rows, uint8_t* valid_rows, int64_t query, int64_t first_row,
-      int64_t length, uint32_t thread) {
+      const Params& p, TK& sK, uint8_t* staged_rows, uint8_t* valid_rows, RowRef ref, uint32_t thread) {
     using namespace packed_rows;
     const int row = thread / 4, part = thread % 4;
-    const int64_t index = first_row + row;
-    int64_t slot = -1, position = -1;
-    if (index < length) {
-      slot = p.slot_ids[query * p.width + index];
-      position = static_cast<int64_t>(p.raw_ids[query * p.width + index]) * 4;
-    }
-    const bool valid = slot >= 0 && slot < p.slots && position >= 0 && position < p.frequency_rows;
+    const int64_t slot = ref.slot, position = ref.position;
+    const bool valid = packed_valid(p, ref);
     if (part == 0) valid_rows[row] = valid;
     uint8_t* staged = staged_rows + row * kStageBytes;
     // Every lane takes part in the shuffles of stage_row_part, valid or not.
@@ -271,9 +310,10 @@ struct Decode {
 
     for (int64_t tile = begin; tile < end; ++tile) {
       if (tile < window_tiles) {
-        expand_window_tile(p, sK, ss.valid, query, tile * kTile, window, threadIdx.x);
+        expand_window_tile(p, sK, ss.valid, window_ref(p, query, tile * kTile, window, threadIdx.x), threadIdx.x);
       } else {
-        expand_packed_tile(p, sK, ss.staged.data(), ss.valid, query, (tile - window_tiles) * kTile, history, threadIdx.x);
+        const RowRef ref = packed_ref(p, query, (tile - window_tiles) * kTile, history, threadIdx.x);
+        expand_packed_tile(p, sK, ss.staged.data(), ss.valid, ref, threadIdx.x);
       }
       // WGMMA reads shared memory through the async proxy; fence the plain stores.
       cutlass::arch::fence_view_async_shared();
@@ -467,23 +507,29 @@ struct DecodeWide {
   static __device__ __forceinline__ void
   produce(const Params& p, SharedStorage& ss, int64_t query, int64_t begin, int64_t end, int64_t window_tiles,
           int64_t window, int64_t history) {
+    static_assert(kProducers == kTile * 4, "one producer thread per (row, part) of a tile");
     const uint32_t thread = threadIdx.x - kConsumers;
+    auto ref = [&](int64_t tile) {
+      if (tile >= end) return typename Base::RowRef{-1, -1};
+      if (tile < window_tiles) return Base::window_ref(p, query, tile * kTile, window, thread);
+      return Base::packed_ref(p, query, (tile - window_tiles) * kTile, history, thread);
+    };
+    // Indices two tiles ahead and rows one tile ahead load while this tile expands.
+    typename Base::RowRef current = ref(begin), next = ref(begin + 1);
     for (int64_t tile = begin; tile < end; ++tile) {
       const int64_t i = tile - begin;
       const int b = i & 1;
+      const typename Base::RowRef after = ref(tile + 2);
+      Base::prefetch_row(p, next, tile + 1 < window_tiles, thread % 4);
       if (i >= 2) named_sync(kBarrierEmpty + b, kWideThreads);
       Tensor sK = make_tensor(make_smem_ptr(ss.k[b].data()), KLayout{});
-      // The producers cover the 64 rows by four parts.
-#pragma unroll
-      for (int pass = 0; pass < kTile * 4 / kProducers; ++pass) {
-        const uint32_t lane_thread = thread + pass * kProducers;
-        if (tile < window_tiles) {
-          Base::expand_window_tile(p, sK, ss.valid[b], query, tile * kTile, window, lane_thread);
-        } else {
-          Base::expand_packed_tile(
-              p, sK, ss.staged.data(), ss.valid[b], query, (tile - window_tiles) * kTile, history, lane_thread);
-        }
+      if (tile < window_tiles) {
+        Base::expand_window_tile(p, sK, ss.valid[b], current, thread);
+      } else {
+        Base::expand_packed_tile(p, sK, ss.staged.data(), ss.valid[b], current, thread);
       }
+      current = next;
+      next = after;
       // WGMMA reads shared memory through the async proxy; fence the plain stores.
       cutlass::arch::fence_view_async_shared();
       named_arrive(kBarrierFull + b, kWideThreads);
