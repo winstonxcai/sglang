@@ -276,7 +276,7 @@ __device__ __forceinline__ void bulk_load(void* destination, const void* source,
 // A cluster of 16 blocks writes `Rows` decode rows. Block b multiplies encoder
 // rows 28b..28b+27 into partial features of every row; block r < Rows then sums
 // row r's partials over the cluster and packs it as store_rotation_rows_kernel does.
-template <int Rows, typename Location>
+template <int Rows, typename Location, int Stop = 0>
 __global__ __launch_bounds__(kDim, 1) void encode_store_rotation_rows_kernel(const __grid_constant__ FusedParams p) {
   extern __shared__ __align__(128) float slice[];  // [kSliceRows, 448] encoder rows
   __shared__ float inputs[Rows][kSliceRows];
@@ -321,6 +321,7 @@ __global__ __launch_bounds__(kDim, 1) void encode_store_rotation_rows_kernel(con
   if (d < 256) select.histogram[0][d] = 0;
   __syncthreads();
   device::ptx::mbar_wait_parity(&loaded, 0);
+  if constexpr (Stop == 1) return;
 
   if (d < kSliceQuads * kRowGroups) {
     constexpr int kPerThread = (Rows + kRowGroups - 1) / kRowGroups;
@@ -351,6 +352,7 @@ __global__ __launch_bounds__(kDim, 1) void encode_store_rotation_rows_kernel(con
     }
   }
   cluster.sync();
+  if constexpr (Stop == 2) return;
 
   float feature = 0.f;
   if (owns) {
@@ -371,6 +373,11 @@ __global__ __launch_bounds__(kDim, 1) void encode_store_rotation_rows_kernel(con
   }
   // Peers may leave once every block has read their partials.
   cluster_arrive();
+  if constexpr (Stop == 3) {
+    cluster_wait();
+    if (feature == 12345.f) p.scales[0] = 1;
+    return;
+  }
 
   const int seq = owns ? p.plan[own * 4] : -1;
   const int64_t slot = seq >= 0 && !(seq & 3) ? static_cast<int64_t>(static_cast<const Location*>(p.locations)[own]) : -1;
@@ -416,9 +423,9 @@ __global__ __launch_bounds__(kDim, 1) void encode_store_rotation_rows_kernel(con
   cluster_wait();
 }
 
-template <int Rows, typename Location>
+template <int Rows, typename Location, int Stop = 0>
 auto prepared_kernel() {
-  const auto kernel = encode_store_rotation_rows_kernel<Rows, Location>;
+  const auto kernel = encode_store_rotation_rows_kernel<Rows, Location, Stop>;
   [[maybe_unused]] static const bool ready = [kernel] {
     host::RuntimeDeviceCheck(cudaFuncSetAttribute(kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
     host::RuntimeDeviceCheck(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSliceBytes));
@@ -454,6 +461,12 @@ void launch_encode_store(const FusedParams& params, int64_t rows, int clusters, 
     if ((rows + Rows - 1) / Rows > clusters) return launch_encode_store<Location, Rows * 2>(params, rows, clusters, device);
   }
   const auto blocks = static_cast<uint32_t>((rows + Rows - 1) / Rows * kClusterBlocks);
+  host::LaunchKernel(blocks, kDim, device, kSliceBytes)
+      .enable_cluster(dim3{kClusterBlocks, 1, 1})(prepared_kernel<Rows, Location, 1>(), params);
+  host::LaunchKernel(blocks, kDim, device, kSliceBytes)
+      .enable_cluster(dim3{kClusterBlocks, 1, 1})(prepared_kernel<Rows, Location, 2>(), params);
+  host::LaunchKernel(blocks, kDim, device, kSliceBytes)
+      .enable_cluster(dim3{kClusterBlocks, 1, 1})(prepared_kernel<Rows, Location, 3>(), params);
   host::LaunchKernel(blocks, kDim, device, kSliceBytes)
       .enable_cluster(dim3{kClusterBlocks, 1, 1})(prepared_kernel<Rows, Location>(), params);
 }
