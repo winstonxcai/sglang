@@ -409,7 +409,8 @@ __global__ __launch_bounds__(kDim, 1) void encode_store_rotation_rows_kernel(con
 
   if (slot >= 0 && slot < p.slots) {
     const float score = fabsf(feature) * bias;
-    const bool kept = radix_among_largest(__float_as_uint(score), p.keep, select);
+    const uint64_t key = (static_cast<uint64_t>(__float_as_uint(score)) << 9) | static_cast<uint64_t>(kDim - 1 - d);
+    const bool kept = among_largest(key, p.keep);
 
     const uint32_t bits = __ballot_sync(0xffffffffu, kept);
     const float energy = feature * feature;
