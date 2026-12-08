@@ -437,7 +437,7 @@ int resident_clusters() {
     config.attrs = &attribute;
     config.numAttrs = 1;
     int count = 0;
-    host::RuntimeDeviceCheck(cudaOccupancyMaxActiveClusters(&count, prepared_kernel<16, Location>(), &config));
+    host::RuntimeDeviceCheck(cudaOccupancyMaxActiveClusters(&count, prepared_kernel<kClusterBlocks, Location>(), &config));
     return std::max(count, 1);
   }();
   return clusters;
@@ -446,7 +446,7 @@ int resident_clusters() {
 // Rows a cluster writes: as few as keep every row's cluster on the GPU at once.
 template <typename Location, int Rows = 1>
 void launch_encode_store(const FusedParams& params, int64_t rows, int clusters, DLDevice device) {
-  if constexpr (Rows < 16) {
+  if constexpr (Rows < kClusterBlocks) {
     if ((rows + Rows - 1) / Rows > clusters) return launch_encode_store<Location, Rows * 2>(params, rows, clusters, device);
   }
   const auto blocks = static_cast<uint32_t>((rows + Rows - 1) / Rows * kClusterBlocks);
