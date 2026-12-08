@@ -2680,14 +2680,36 @@ def test_prefill_reader_selects_how_packed_variants_read_rows():
             cases.selected_cases(cases.parser().parse_args(bad))
 
 
-def test_tensor_decode_reader_needs_decode_cases_of_sixteen_heads():
+def test_tensor_decode_reader_needs_decode_cases_in_groups_of_sixteen_heads():
     args = cases.parser().parse_args(["--suite", "decode", "--heads", "16", "--decode-reader", "tensor"])
     assert {case.heads for case in cases.selected_cases(args)} == {16}
     assert cases.parser().parse_args([]).decode_reader == "scalar"
-    for bad in (["--suite", "decode", "--decode-reader", "tensor"],
-                ["--suite", "prefill-read", "--heads", "16", "--decode-reader", "tensor"]):
+    # 64 heads run unpadded on both sides: the stock kernel takes them, the reader in four groups.
+    args = cases.parser().parse_args(["--suite", "decode", "--heads", "16,64", "--decode-reader", "tensor",
+                                      "--decode-row-formats", "packed,native"])
+    assert {case.heads for case in cases.selected_cases(args)} == {16, 64}
+    assert [cases.tensor_head_groups(h) for h in (8, 16, 64, 128)] == [1, 1, 4, 8]
+    for bad in (["--suite", "decode", "--heads", "24", "--decode-reader", "tensor"],
+                ["--suite", "prefill-read", "--heads", "16", "--decode-reader", "tensor"],
+                ["--suite", "decode", "--heads", "16", "--decode-row-formats", "packed,native"],
+                ["--suite", "decode", "--heads", "16", "--decode-reader", "tensor",
+                 "--decode-row-formats", "native"]):
         with pytest.raises(ValueError):
             cases.selected_cases(cases.parser().parse_args(bad))
+
+
+def test_head_groups_fold_into_queries_and_back():
+    torch = pytest.importorskip("torch")
+    q = torch.randn(3, 1, 64, 8)
+    folded = cases.fold_head_groups(q, 4)
+    assert folded.shape == (12, 1, 16, 8)
+    # Group g of query b is heads 16g..16g+15 of that query.
+    assert torch.equal(folded[1 * 4 + 2, 0], q[1, 0, 32:48])
+    ids = torch.arange(6).reshape(3, 1, 2)
+    assert torch.equal(cases.fold_head_groups(ids, 4)[5], ids[1])
+    lse = folded[..., :1].reshape(12, 16, 1)
+    out, restored = cases.unfold_head_groups(folded, lse, 4)
+    assert torch.equal(out, q) and torch.equal(restored, q[:, 0, :, :1])
 
 
 def test_decode_keep_counts_and_rotating_buffers_select_decode_cases():

@@ -60,9 +60,11 @@ from sglang.benchmark.remnant.cases import (
     case_seed,
     case_suite,
     decode_banks,
+    fold_head_groups,
     matrix_digest,
     padded_native_heads as cases_padded_heads,
     paired_ratios,
+    parse_decode_row_formats,
     parse_keep_counts,
     parse_prefill_keep_counts,
     parser,
@@ -70,6 +72,8 @@ from sglang.benchmark.remnant.cases import (
     selected_cases,
     store_layout,
     summary,
+    tensor_head_groups,
+    unfold_head_groups,
     verify_profile_replay,
     write_results,
 )
@@ -580,6 +584,7 @@ def decode_operations(
     modes: tuple[str, ...] | None = None,
     reader: str = "scalar",
     keep_counts: tuple[int, ...] = (),
+    row_formats: tuple[str, ...] = ("packed",),
 ) -> tuple[list[Operation], dict]:
     modes = benchmark_modes(keep_count, None if modes is None else ",".join(modes))
     # (mode, count, label): `keep_counts` times the packed mode once per count.
@@ -673,8 +678,17 @@ def decode_operations(
     operations = []
     native_q, _, real_heads = native_query(q)
     freqs_real = torch.view_as_real(freqs)
+    # Past 16 heads the tensor reader takes each group of 16 as its own query.
+    groups = tensor_head_groups(case.heads) if reader == "tensor" else 1
+    folded = {
+        name: fold_head_groups(value, groups)
+        for name, value in dict(
+            q=q, swa_indices=swa_indices, swa_lengths=swa_lengths,
+            physical=physical, raw=raw, lengths=lengths,
+        ).items()
+    }
     tensor_splits = decode_splits(
-        queries=case.batch,
+        queries=case.batch * groups,
         window_width=case.swa_length,
         width=case.topk,
         sm_count=torch.cuda.get_device_properties(0).multi_processor_count,
@@ -688,18 +702,13 @@ def decode_operations(
         def read(bank, mode=mode, count=count, key=key, mla_meta=mla_meta, tensor=tensor):
             window = baseline_view(swa_banks[bank])
             if tensor:
-                out = torch.empty_like(q)
-                lse = torch.empty((case.batch, case.heads, 1), device="cuda")
-                partials = None
-                if tensor_splits > 1:
-                    partials = torch.empty(
-                        (case.batch, tensor_splits, case.heads, DECODE_PARTIAL), device="cuda"
-                    )
-                PACKED_ROWS_MODULE.packed_rows_decode(
-                    out, lse, partials, q, window, swa_indices, swa_lengths,
-                    *cache_banks[key][bank], physical, raw, lengths, freqs_real, None, 512**-0.5,
+                f = folded
+                return tensor_decode(
+                    q=f["q"], window=window, window_ids=f["swa_indices"],
+                    window_lengths=f["swa_lengths"], packed=cache_banks[key][bank],
+                    slot_ids=f["physical"], raw_ids=f["raw"], lengths=f["lengths"],
+                    freqs=freqs_real, splits=tensor_splits,
                 )
-                return out, lse
             if mode == "remnant":
                 return flash_mla.remnant_attention(
                     q, window, swa_indices, swa_lengths, physical, lengths,
@@ -734,13 +743,15 @@ def decode_operations(
             dense = decode_baseline(baseline_cache)[:rows] if mode == "baseline" else matched[key]
             return attention_reference(q, swa, dense, physical, lengths)
 
-        def validate(mode=mode, count=count, key=key, read=read, call=call, reference=reference):
+        def validate(mode=mode, count=count, key=key, read=read, call=call, reference=reference,
+                     tensor=tensor):
             configure(mode, count)
             expected = reference()
-            check_output(call(), expected, f"{case.name}/{key}")
+            restore = (lambda o: unfold_head_groups(*o, groups)) if tensor else (lambda o: o)
+            check_output(restore(call()), expected, f"{case.name}/{key}")
             if banks > 1:
                 # `call` returned its last copy's output; bank 0 is the checked storage.
-                check_output(read(0), expected, f"{case.name}/{key}")
+                check_output(restore(read(0)), expected, f"{case.name}/{key}")
 
         kernels = ("attention_kernel",) if mode == "remnant" else ("splitkv", "combine")
         if tensor:
@@ -771,6 +782,12 @@ def decode_operations(
                 inner_calls=banks,
             )
         )
+    if "native" in row_formats:
+        operations.append(native_rows_operation(
+            case=case, q=q, swa=swa, swa_banks=swa_banks, baseline_cache=baseline_cache,
+            swa_indices=swa_indices, swa_lengths=swa_lengths, physical=physical, lengths=lengths,
+            rows=rows, groups=groups, splits=tensor_splits, freqs=freqs_real, banks=banks,
+        ))
     identity = {
         "common_inputs_sha256": tensor_hash(
             dict(
@@ -791,6 +808,8 @@ def decode_operations(
         "packed_record_bytes": keep_count + 72,
         "baseline_layout": "unpruned upstream layout",
         "baseline_query_heads": native_q.shape[-2],
+        **({"tensor_head_groups": groups} if reader == "tensor" else {}),
+        **({"decode_row_formats": list(row_formats)} if row_formats != ("packed",) else {}),
         "page_size": PAGE_SIZE,
         "cache_policy": case.cache_policy,
         "buffer_banks": banks,
@@ -799,6 +818,67 @@ def decode_operations(
         del identity["packed_keep_count"], identity["packed_record_bytes"]
         identity["path_layouts"] = prefill_path_layouts(keep_counts, reader)
     return operations, identity
+
+
+def tensor_decode(
+    *, q, window, window_ids, window_lengths, packed, slot_ids, raw_ids, lengths, freqs, splits
+):
+    """One packed-row tensor decode launch (and its combine); q holds 16 heads at most."""
+    queries, _, heads, _ = q.shape
+    out = torch.empty_like(q)
+    lse = torch.empty((queries, heads, 1), device="cuda")
+    partials = None
+    if splits > 1:
+        partials = torch.empty((queries, splits, heads, DECODE_PARTIAL), device="cuda")
+    PACKED_ROWS_MODULE.packed_rows_decode(
+        out, lse, partials, q, window, window_ids, window_lengths,
+        *packed, slot_ids, raw_ids, lengths, freqs, None, 512**-0.5,
+    )
+    return out, lse
+
+
+def native_rows_operation(
+    *, case, q, swa, swa_banks, baseline_cache, swa_indices, swa_lengths, physical, lengths,
+    rows, groups, splits, freqs, banks,
+) -> Operation:
+    """The tensor reader over the stock FP8 C4 rows, isolating the reader from the row format.
+
+    The C4 pages follow the SWA pages in one pool and its rows follow the SWA rows
+    in the window list; with a 64-row window that is the packed path's tile walk.
+    No packed row is read, so a 64-coordinate placeholder fills those arguments.
+    """
+    offset = len(swa_banks[0]) * PAGE_SIZE
+    pools = [torch.cat((swa_bank, baseline_cache)) for swa_bank in swa_banks]
+    window_ids = fold_head_groups(torch.cat((swa_indices, physical + offset), dim=-1), groups)
+    window_lengths = fold_head_groups(swa_lengths + lengths, groups)
+    folded_q = fold_head_groups(q, groups)
+    empty = torch.zeros((len(window_ids), 1, 1), device="cuda", dtype=torch.int32)
+    placeholder = packed_storage(PAGE_SIZE, 64)
+
+    def read(bank):
+        return tensor_decode(
+            q=folded_q, window=baseline_view(pools[bank]), window_ids=window_ids,
+            window_lengths=window_lengths, packed=placeholder, slot_ids=empty, raw_ids=empty,
+            lengths=empty[:, 0, 0], freqs=freqs, splits=splits,
+        )
+
+    def call():
+        for bank in range(banks):
+            output = read(bank)
+        return output
+
+    def validate():
+        configure("remnant", 64)
+        expected = attention_reference(q, swa, decode_baseline(baseline_cache)[:rows], physical, lengths)
+        check_output(unfold_head_groups(*call(), groups), expected, f"{case.name}/native-rows")
+        if banks > 1:
+            check_output(unfold_head_groups(*read(0), groups), expected, f"{case.name}/native-rows")
+
+    kernels = ("packed_decode_kernel",) + (("packed_decode_combine_kernel",) if splits > 1 else ())
+    return Operation(
+        "remnant", call, (pools, window_ids, window_lengths, folded_q, empty, placeholder),
+        validate, kernels, 64, "native-rows", inner_calls=banks,
+    )
 
 
 def store_inputs(case: StoreCase, seed: int):
@@ -1752,6 +1832,7 @@ def main() -> None:
                         parse_keep_counts(args.decode_keep_counts, "--decode-keep-counts")
                         if args.decode_keep_counts
                         else (),
+                        parse_decode_row_formats(args.decode_row_formats),
                     )
                 elif is_rotation:
                     operations, identity = factory(case, args.seed)

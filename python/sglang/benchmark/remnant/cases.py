@@ -33,8 +33,10 @@ PREFILL_KEEP_COUNTS = (192, 256)
 # scalar: remnant_attention reads packed rows itself. expand: packed rows are
 # unpacked into the workspace of the stock sparse prefill kernel.
 PREFILL_READERS = ("scalar", "expand")
-# scalar: remnant_attention. tensor: the packed-row WGMMA decode, 16 heads at most.
+# scalar: remnant_attention. tensor: the packed-row WGMMA decode, 16 heads a launch.
 DECODE_READERS = ("scalar", "tensor")
+# Rows the tensor decode reads: packed C4 rows, and optionally the stock FP8 rows.
+DECODE_ROW_FORMATS = ("packed", "native")
 ROTATION_KEEP_COUNTS = (64, 128, 192)  # The K a rotation-mask profile serves.
 # Copies of a rotation layer's 1 MB matrices that a timed decode write takes in
 # turn; 256 MB pass through the 50 MB L2 of an H100 between two uses of one.
@@ -296,6 +298,36 @@ def parse_decode_policies(value: str) -> tuple[str, ...]:
     return result
 
 
+def parse_decode_row_formats(value: str) -> tuple[str, ...]:
+    result = tuple(value.split(","))
+    if result not in (("packed",), DECODE_ROW_FORMATS):
+        raise ValueError(f"--decode-row-formats: packed, or {','.join(DECODE_ROW_FORMATS)}")
+    return result
+
+
+def tensor_head_groups(heads: int) -> int:
+    """Launch-sized groups of query heads; a group past the first is folded into the query axis."""
+    return 1 if heads <= DECODE_TENSOR_MAX_HEADS else heads // DECODE_TENSOR_MAX_HEADS
+
+
+def fold_head_groups(t, groups: int):
+    """[B, 1, G*h, D] queries become [B*G, 1, h, D]; per-query tensors [B, ...] repeat G times."""
+    if t.dim() == 4 and groups > 1:
+        b, s, heads, d = t.shape
+        return t.reshape(b, s, groups, heads // groups, d).transpose(1, 2).reshape(b * groups, s, heads // groups, d)
+    return t.repeat_interleave(groups, dim=0)
+
+
+def unfold_head_groups(out, lse, groups: int):
+    """Inverse of fold_head_groups for the output [B*G, 1, h, D] and LSE [B*G, h, 1]."""
+    b, s, heads, d = out.shape
+    b //= groups
+    return (
+        out.reshape(b, groups, s, heads, d).transpose(1, 2).reshape(b, s, groups * heads, d),
+        lse.reshape(b, groups * heads, 1),
+    )
+
+
 def decode_banks(case: DecodeCase, record_bytes: int) -> int:
     """Buffer copies a decode case cycles through, given its smallest row record.
 
@@ -503,6 +535,11 @@ def parser() -> argparse.ArgumentParser:
         help="Time the decode suite's remnant mode once per count, as packed<count>",
     )
     p.add_argument(
+        "--decode-row-formats",
+        default="packed",
+        help="packed, or packed,native to also time the tensor reader over the stock rows",
+    )
+    p.add_argument(
         "--decode-policies",
         default="warm",
         help="Decode buffers: warm, or rotating copies that leave the rows out of L2",
@@ -564,10 +601,14 @@ def selected_cases(args) -> list:
     if args.decode_reader == "tensor":
         if args.suite not in ("all", "decode"):
             raise ValueError("--decode-reader requires --suite all or decode")
-        if max(h) > DECODE_TENSOR_MAX_HEADS:
+        if any(head > DECODE_TENSOR_MAX_HEADS and head % DECODE_TENSOR_MAX_HEADS for head in h):
             raise ValueError(
-                f"--decode-reader tensor takes at most {DECODE_TENSOR_MAX_HEADS} heads"
+                f"--decode-reader tensor takes at most {DECODE_TENSOR_MAX_HEADS} heads, "
+                f"or a multiple of {DECODE_TENSOR_MAX_HEADS}"
             )
+    row_formats = parse_decode_row_formats(args.decode_row_formats)
+    if row_formats != ("packed",) and args.decode_reader != "tensor":
+        raise ValueError("--decode-row-formats native needs --decode-reader tensor")
     policies = parse_decode_policies(args.decode_policies)
     if args.decode_keep_counts or policies != ("warm",):
         if args.suite not in ("all", "decode"):
