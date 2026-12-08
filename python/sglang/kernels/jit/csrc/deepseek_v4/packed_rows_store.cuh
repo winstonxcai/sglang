@@ -216,58 +216,6 @@ __device__ __forceinline__ bool score_among_largest(uint32_t score, int keep, ui
   return score > threshold || (equal && tie < need);
 }
 
-// As score_among_largest, searched by warp 0 alone: lane l holds coordinates l + 32 i,
-// so its ballot over i is warp i's word. Writes the kept bits to `kept` [16].
-__device__ __forceinline__ bool warp_among_largest(uint32_t score, int keep, uint32_t* scores, uint32_t* kept) {
-  const int d = threadIdx.x, lane = d & 31;
-  scores[d] = score;
-  __syncthreads();
-  if (d < 32) {
-    uint32_t held[16];
-#pragma unroll
-    for (int i = 0; i < 16; ++i)
-      held[i] = scores[lane + 32 * i];
-    uint32_t threshold = 0;
-    int above = -1;
-    for (int bit = 30; bit >= 0; --bit) {
-      const uint32_t candidate = threshold | (1u << bit);
-      int local = 0;
-#pragma unroll
-      for (int i = 0; i < 16; ++i)
-        local += held[i] >= candidate;
-      const int count = static_cast<int>(__reduce_add_sync(0xffffffffu, static_cast<uint32_t>(local)));
-      if (count >= keep) threshold = candidate;
-      if (count == keep) {
-        above = keep;
-        break;
-      }
-    }
-    if (above >= 0) {
-#pragma unroll
-      for (int i = 0; i < 16; ++i) {
-        const uint32_t bits = __ballot_sync(0xffffffffu, held[i] >= threshold);
-        if (lane == 0) kept[i] = bits;
-      }
-    } else {
-      int local = 0;
-#pragma unroll
-      for (int i = 0; i < 16; ++i)
-        local += held[i] > threshold;
-      int need = keep - static_cast<int>(__reduce_add_sync(0xffffffffu, static_cast<uint32_t>(local)));
-#pragma unroll
-      for (int i = 0; i < 16; ++i) {
-        const uint32_t equal = __ballot_sync(0xffffffffu, held[i] == threshold);
-        const bool tie = held[i] == threshold && __popc(equal & ((1u << lane) - 1u)) < need;
-        const uint32_t bits = __ballot_sync(0xffffffffu, held[i] > threshold || tie);
-        need -= __popc(equal);
-        if (lane == 0) kept[i] = bits;
-      }
-    }
-  }
-  __syncthreads();
-  return (kept[d / 32] >> lane) & 1u;
-}
-
 // A cluster of 16 blocks writes `Rows` decode rows. Block b multiplies encoder
 // rows 28b..28b+27 into partial features of every row and pushes row r's to block
 // r, which sums them and packs the row as store_rotation_rows_kernel does.
@@ -282,8 +230,6 @@ __global__ __launch_bounds__(kDim, 1) void encode_store_rotation_rows_kernel(con
   __shared__ float2 energies[16];
   __shared__ uint32_t halves[16];
   __shared__ float maxima[16];
-  __shared__ uint32_t scores[kDim];
-  __shared__ uint32_t kept_bits[16];
 
   const int rank = static_cast<int>(cooperative_groups::this_cluster().block_rank());
   const int64_t first = static_cast<int64_t>(blockIdx.x / kClusterBlocks) * Rows;
@@ -357,9 +303,9 @@ __global__ __launch_bounds__(kDim, 1) void encode_store_rotation_rows_kernel(con
 
   if (slot >= 0 && slot < p.slots) {
     const float score = fabsf(feature) * bias;
-    const bool kept = warp_among_largest(__float_as_uint(score), p.keep, scores, kept_bits);
+    const bool kept = score_among_largest(__float_as_uint(score), p.keep, ties);
 
-    const uint32_t bits = kept_bits[warp];
+    const uint32_t bits = __ballot_sync(0xffffffffu, kept);
     const float energy = feature * feature;
     float2 sums = {energy, kept ? energy : 0.f};
     float largest = kept ? fabsf(feature) : 0.f;
