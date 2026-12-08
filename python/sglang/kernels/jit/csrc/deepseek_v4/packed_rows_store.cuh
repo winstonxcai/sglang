@@ -255,8 +255,9 @@ __device__ __forceinline__ bool radix_among_largest(uint32_t score, int keep, Se
   return score > prefix || (equal && tie < need);
 }
 
+// Relaxed: a release here costs a full memory barrier, and nothing it would order is read across blocks.
 __device__ __forceinline__ void cluster_arrive() {
-  asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
+  asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
 }
 
 __device__ __forceinline__ void cluster_wait() {
@@ -273,34 +274,56 @@ __device__ __forceinline__ void bulk_load(void* destination, const void* source,
       : "memory");
 }
 
+__device__ __forceinline__ uint32_t peer_address(const void* local, int rank) {
+  uint32_t address;
+  asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(address) : "r"(device::ptx::to_shared(local)), "r"(rank));
+  return address;
+}
+
+// Stores four floats into a peer's shared memory and credits the peer's barrier with their bytes.
+__device__ __forceinline__ void push(uint32_t destination, float4 value, uint32_t barrier) {
+  asm volatile(
+      "st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.f32 [%0], {%1, %2, %3, %4}, [%5];" ::"r"(destination),
+      "f"(value.x),
+      "f"(value.y),
+      "f"(value.z),
+      "f"(value.w),
+      "r"(barrier)
+      : "memory");
+}
+
 // A cluster of 16 blocks writes `Rows` decode rows. Block b multiplies encoder
-// rows 28b..28b+27 into partial features of every row; block r < Rows then sums
-// row r's partials over the cluster and packs it as store_rotation_rows_kernel does.
+// rows 28b..28b+27 into partial features of every row and pushes row r's to block
+// r, which sums them and packs the row as store_rotation_rows_kernel does.
 template <int Rows, typename Location>
 __global__ __launch_bounds__(kDim, 1) void encode_store_rotation_rows_kernel(const __grid_constant__ FusedParams p) {
   extern __shared__ __align__(128) float slice[];  // [kSliceRows, 448] encoder rows
   __shared__ float inputs[Rows][kSliceRows];
-  __shared__ float partial[Rows][tile::kNope];
-  __shared__ __align__(8) uint64_t loaded;
+  __shared__ __align__(16) float inbox[kClusterBlocks][tile::kNope];  // Partials of this block's row.
+  __shared__ __align__(8) uint64_t loaded, gathered;
   __shared__ float squares[16];
   __shared__ SelectScratch select;
   __shared__ float2 energies[16];
   __shared__ uint32_t halves[16];
   __shared__ float maxima[16];
 
-  namespace cg = cooperative_groups;
-  const cg::cluster_group cluster = cg::this_cluster();
-  const int rank = static_cast<int>(cluster.block_rank());
+  const int rank = static_cast<int>(cooperative_groups::this_cluster().block_rank());
   const int64_t first = static_cast<int64_t>(blockIdx.x / kClusterBlocks) * Rows;
   const int d = threadIdx.x, lane = d & 31, warp = d / 32;
   const int base = rank * kSliceRows;
 
   if (d == 0) {
     device::ptx::mbar_init(&loaded, 1);
+    device::ptx::mbar_init(&gathered, 1);
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
   }
   __syncthreads();
-  if (d == 0) device::ptx::mbar_arrive_expect_tx(&loaded, kSliceBytes);
+  // Peers push only after this arrival, once the barriers above are initialized.
+  cluster_arrive();
+  if (d == 0) {
+    device::ptx::mbar_arrive_expect_tx(&loaded, kSliceBytes);
+    if (rank < Rows) device::ptx::mbar_arrive_expect_tx(&gathered, sizeof(inbox));
+  }
   __syncwarp();
   if (d < kSliceRows) {
     bulk_load(slice + d * tile::kNope, p.encoder + static_cast<int64_t>(base + d) * kDim, tile::kNope * 4, &loaded);
@@ -353,14 +376,19 @@ __global__ __launch_bounds__(kDim, 1) void encode_store_rotation_rows_kernel(con
         }
       }
     }
+    cluster_wait();
 #pragma unroll
     for (int i = 0; i < kPerThread; ++i) {
       const int r = group + i * kRowGroups;
-      if (r < Rows) reinterpret_cast<float4*>(partial[r])[quad] = sums[i];
+      if (r < Rows) push(peer_address(&inbox[rank][4 * quad], r), sums[i], peer_address(&gathered, r));
     }
+  } else {
+    cluster_wait();
   }
-  cluster.sync();
+  // Every block stays until each row's block holds all of its partials.
+  cluster_arrive();
 
+  if (rank < Rows) device::ptx::mbar_wait_parity(&gathered, 0);
   float feature = 0.f;
   if (owns) {
     float total = 0.f;
@@ -372,14 +400,12 @@ __global__ __launch_bounds__(kDim, 1) void encode_store_rotation_rows_kernel(con
       float sum = 0.f;
 #pragma unroll
       for (int b = 0; b < kClusterBlocks; ++b)
-        sum += cluster.map_shared_rank(&partial[rank][0], b)[d];
+        sum += inbox[b][d];
       feature = sum * scale;
     } else {
       feature = x * scale * diagonal;
     }
   }
-  // Peers may leave once every block has read their partials.
-  cluster_arrive();
 
   if (slot >= 0 && slot < p.slots) {
     const float score = fabsf(feature) * bias;
