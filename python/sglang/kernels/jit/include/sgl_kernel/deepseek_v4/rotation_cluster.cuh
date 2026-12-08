@@ -24,9 +24,6 @@ constexpr int kSliceQuads = kNope / 4;
 // Threads 0..447 split a slice's 112 output quads four ways over the rows.
 constexpr int kRowGroups = 4;
 constexpr uint32_t kSliceBytes = kSliceRows * kNope * sizeof(float);
-// The slice lands in chunks of 7 rows, each on its own barrier, so the multiply starts on the first.
-constexpr int kChunks = 4;
-constexpr int kChunkRows = kSliceRows / kChunks;
 static_assert(kSliceRows * kBlocks == kNope && kSliceQuads * kRowGroups == kNope && kNope % 32 == 0);
 
 // Relaxed: a release costs a full memory barrier, and the partials travel through mbarriers instead.
@@ -58,11 +55,10 @@ SGL_DEVICE void push(uint32_t destination, float4 value, uint32_t barrier) {
 
 /// \brief Starts the bulk copy of this block's slice: matrix rows `rank * 28` on, 448 floats each.
 ///
-/// Warp 0 calls it after the `kChunks` barriers of `loaded` are initialized;
-/// `loaded[c]` completes when slice rows 7c to 7c + 6 land.
+/// Warp 0 calls it after `loaded` is initialized; `loaded` completes when the slice lands.
 SGL_DEVICE void load_slice(float* slice, const float* matrix, int64_t stride, int rank, uint64_t* loaded) {
   const int lane = threadIdx.x;
-  if (lane < kChunks) device::ptx::mbar_arrive_expect_tx(&loaded[lane], kChunkRows * kNope * sizeof(float));
+  if (lane == 0) device::ptx::mbar_arrive_expect_tx(loaded, kSliceBytes);
   __syncwarp();
   if (lane < kSliceRows) {
     asm volatile(
@@ -70,7 +66,7 @@ SGL_DEVICE void load_slice(float* slice, const float* matrix, int64_t stride, in
             device::ptx::to_shared(slice + lane * kNope)),
         "l"(matrix + static_cast<int64_t>(rank * kSliceRows + lane) * stride),
         "r"(static_cast<uint32_t>(kNope * sizeof(float))),
-        "r"(device::ptx::to_shared(&loaded[lane / kChunkRows]))
+        "r"(device::ptx::to_shared(loaded))
         : "memory");
   }
 }
@@ -82,8 +78,7 @@ constexpr int kPerThread = (Rows + kRowGroups - 1) / kRowGroups;
 /// `group + 4 * i`, for quad = t % 112 and group = t / 112 on threads t below 448.
 /// \param inputs Shared [Rows, 28]: each row's values at this block's slice rows.
 template <int Rows>
-SGL_DEVICE void slice_partials(
-    const float* slice, uint64_t* loaded, const float (*inputs)[kSliceRows], float4 (&sums)[kPerThread<Rows>]) {
+SGL_DEVICE void slice_partials(const float* slice, const float (*inputs)[kSliceRows], float4 (&sums)[kPerThread<Rows>]) {
   const int t = threadIdx.x;
   const int quad = t % kSliceQuads, group = t / kSliceQuads;
 #pragma unroll
@@ -91,7 +86,6 @@ SGL_DEVICE void slice_partials(
     sums[i] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
   for (int k = 0; k < kSliceRows; ++k) {
-    if (k % kChunkRows == 0) device::ptx::mbar_wait_parity(&loaded[k / kChunkRows], 0);
     const float4 w = reinterpret_cast<const float4*>(slice)[k * kSliceQuads + quad];
 #pragma unroll
     for (int i = 0; i < kPerThread<Rows>; ++i) {
