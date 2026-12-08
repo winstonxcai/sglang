@@ -57,6 +57,7 @@ def _jit_packed_rows_store_module() -> Module:
             ("store_rotated_window_rows", "store_rotated_window_rows"),
             ("store_rotated_window_values", "store_rotated_window_values"),
         ],
+        extra_cuda_cflags=["-lineinfo"],
     )
 
 
