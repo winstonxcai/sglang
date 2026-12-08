@@ -15,8 +15,9 @@ if TYPE_CHECKING:
 DECODE_TILE = 64  # KV rows a decode block scores at once.
 DECODE_MAX_SPLITS = 32
 DECODE_PARTIAL = 514  # Per head: 512 numerators, maximum, sum.
-# Two decode blocks fit on one H100 SM for every keep count.
+# Two 16-head decode blocks fit on one H100 SM for every keep count; a wider block takes it alone.
 DECODE_BLOCKS_PER_SM = 2
+DECODE_NARROW_HEADS = 16
 
 
 @cache_once
@@ -64,7 +65,7 @@ def _sm_count(device_index: int) -> int:
 
 
 def decode_splits(
-    *, queries: int, window_width: int, width: int, sm_count: int
+    *, queries: int, heads: int, window_width: int, width: int, sm_count: int
 ) -> int:
     """Partitions per query for the packed-row decode.
 
@@ -72,7 +73,7 @@ def decode_splits(
     the same launch.
     """
     tiles = -(-window_width // DECODE_TILE) + -(-width // DECODE_TILE)
-    blocks = DECODE_BLOCKS_PER_SM * sm_count
+    blocks = (DECODE_BLOCKS_PER_SM if heads <= DECODE_NARROW_HEADS else 1) * sm_count
     return max(1, min(tiles, DECODE_MAX_SPLITS, blocks // max(queries, 1)))
 
 
@@ -144,6 +145,7 @@ def decode_packed_rows(
     lse = torch.empty((queries, heads, 1), dtype=torch.float32, device=q.device)
     splits = decode_splits(
         queries=queries,
+        heads=heads,
         window_width=window_ids.shape[-1],
         width=slot_ids.shape[-1],
         sm_count=_sm_count(q.device.index),

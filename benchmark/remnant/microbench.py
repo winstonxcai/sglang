@@ -689,6 +689,7 @@ def decode_operations(
     }
     tensor_splits = decode_splits(
         queries=case.batch * groups,
+        heads=case.heads // groups,
         window_width=case.swa_length,
         width=case.topk,
         sm_count=torch.cuda.get_device_properties(0).multi_processor_count,

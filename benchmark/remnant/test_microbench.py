@@ -2753,7 +2753,9 @@ def test_decode_splits_follow_shapes_and_fill_the_device():
     from sglang.kernels.ops.attention.dsv4.packed_rows import decode_splits
 
     for queries, expected in ((8, 9), (32, 8), (512, 1)):
-        assert decode_splits(queries=queries, window_width=64, width=512, sm_count=132) == expected
+        assert decode_splits(queries=queries, heads=16, window_width=64, width=512, sm_count=132) == expected
+    # A 64-head block fills its SM alone: 32 queries take 4 splits, one wave on 132 SMs.
+    assert decode_splits(queries=32, heads=64, window_width=64, width=512, sm_count=132) == 4
 
 
 def test_the_sanitizer_driver_reaches_every_rotation_mask_kernel():
