@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from sglang.kernels.ops.attention.dsv4.attn import fused_store_cache
 from sglang.kernels.ops.attention.dsv4.compress import (
     CompressorDecodePlan,
     CompressorPrefillPlan,
@@ -17,8 +18,10 @@ from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
 from sglang.kernels.ops.attention.dsv4.packed_rows import (
     decode_packed_rows,
     expand_packed_rows,
+    store_rotated_window_values,
 )
 from sglang.srt.layers.attention.dsv4.compressor_v2 import _store_rotation_mask_rows
+from sglang.srt.mem_cache import deepseek_v4_memory_pool as pool_module
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.models.deepseek_v4 import MqaAttentionBase
 from sglang.srt.remnant import config, fold
@@ -46,6 +49,8 @@ def layer_mask(count, device, seed=20261208):
     decoder = torch.linalg.qr(
         torch.randn(NOPE, NOPE, generator=generator, dtype=torch.float64)
     )[0].float()
+    # QR returns a transposed view; a loaded profile's decoder is row-major.
+    decoder = decoder.contiguous()
     encoder = decoder.T + 0.02 * torch.randn(NOPE, NOPE, generator=generator)
     bias = 0.5 * torch.randn(config.HEAD_DIM, generator=generator)
     return LayerMask(
@@ -73,24 +78,25 @@ def rotate_tail(rows, positions, freqs):
 
 
 def window_pool(mask, pages):
-    """A pool that owns only layer 0's window pages."""
+    """A pool that owns only layer 0's window pages, with a guard page on each side."""
     pool = object.__new__(DeepSeekV4TokenToKVPool)
     pool.uniform_fp8 = False
     pool.swa_page_size = PAGE
     pool.kv_layout = KVLayout.V4
     pool.window_decoders = {0: mask.decoder}
-    storage = torch.zeros(
-        (pages, -(-PAGE * 584 // 576) * 576), dtype=torch.uint8, device="cuda"
+    backing = torch.zeros(
+        (pages + 2, -(-PAGE * 584 // 576) * 576), dtype=torch.uint8, device="cuda"
     )
+    storage = backing[1:-1]
     pool.get_swa_raw_buffer = lambda layer_id: storage
-    return pool, storage
+    return pool, storage, backing
 
 
-def write_window(pool, kv, weight, freqs, positions):
+def write_window(pool, kv, weight, freqs, positions, locations=None):
     DeepSeekV4TokenToKVPool.set_swa_key_buffer_radix_fused_norm_rope(
         pool,
         layer_id=0,
-        swa_loc=torch.arange(len(kv), device="cuda"),
+        swa_loc=torch.arange(len(kv), device="cuda") if locations is None else locations,
         kv=kv,
         kv_weight=weight,
         eps=EPS,
@@ -120,9 +126,17 @@ def attention(q, keys, valid, sink):
     return torch.softmax(torch.cat((score, sink), -1), -1)[..., :-1] @ keys
 
 
+# Row limits that send every write to the GEMM path, or to the one-launch kernel.
+WINDOW_WRITES = pytest.mark.parametrize(
+    "kernel_rows", [0, 1 << 30], ids=["gemm", "one-launch"]
+)
+
+
 @needs_cuda
-def test_window_rows_are_stored_in_the_mask_basis():
+@WINDOW_WRITES
+def test_window_rows_are_stored_in_the_mask_basis(kernel_rows, monkeypatch):
     """A rotation layer's window row is its normed, RoPE'd key times D, rounded to FP8 once."""
+    monkeypatch.setattr(pool_module, "ROTATED_WINDOW_KERNEL_MAX_ROWS", kernel_rows)
     torch.manual_seed(20261208)
     mask = layer_mask(128, "cuda")
     rows = 3 * PAGE - 5
@@ -130,7 +144,7 @@ def test_window_rows_are_stored_in_the_mask_basis():
     weight = torch.linspace(0.5, 1.5, 512, device="cuda").to(torch.bfloat16)
     positions = torch.arange(rows, device="cuda") * 3 + 11
     freqs = frequencies(int(positions[-1]) + 1)
-    pool, storage = window_pool(mask, pages=3)
+    pool, storage, _ = window_pool(mask, pages=3)
     source = kv.clone()
     write_window(pool, kv, weight, freqs, positions)
     # The model hands in a slice of the fused wq_a/wkv output.
@@ -145,6 +159,63 @@ def test_window_rows_are_stored_in_the_mask_basis():
     # rotation would be off by 140%.
     assert float(error.max()) < 0.05
     torch.testing.assert_close(stored[:, NOPE:], keys[:, NOPE:], atol=2e-2, rtol=2e-2)
+
+
+@needs_cuda
+def test_both_window_writes_store_the_same_rows_and_skip_tokens_without_a_slot(
+    monkeypatch,
+):
+    """Decode and prefill write window rows differently; a token stores one row either way.
+
+    A token outside the window has location -1. The stock store would write it
+    before the first page, so neither write may touch a guard page.
+    """
+    torch.manual_seed(20261209)
+    mask = layer_mask(128, "cuda")
+    rows = 2 * PAGE + 9
+    # The model hands in a strided slice of the fused wq_a/wkv output.
+    kv = torch.randn((rows, 640), device="cuda", dtype=torch.bfloat16)[:, 128:]
+    weight = torch.linspace(0.5, 1.5, 512, device="cuda").to(torch.bfloat16)
+    positions = torch.arange(rows, device="cuda", dtype=torch.int32) * 3 + 11
+    freqs = frequencies(int(positions[-1]) + 1)
+    locations = torch.randperm(3 * PAGE, device="cuda")[:rows].to(torch.int32)
+    locations[::7] = -1
+    stored = {}
+    for name, kernel_rows in (("gemm", 0), ("one-launch", rows)):
+        monkeypatch.setattr(pool_module, "ROTATED_WINDOW_KERNEL_MAX_ROWS", kernel_rows)
+        pool, storage, backing = window_pool(mask, pages=3)
+        write_window(pool, kv, weight, freqs, positions, locations)
+        assert int(backing[0].count_nonzero()) == 0, name
+        assert int(backing[-1].count_nonzero()) == 0, name
+        stored[name] = stored_window_rows(storage)
+    written = torch.zeros(3 * PAGE, dtype=torch.bool, device="cuda")
+    written[locations[locations >= 0].long()] = True
+    assert int(stored["gemm"][~written].count_nonzero()) == 0
+    assert int(stored["one-launch"][~written].count_nonzero()) == 0
+    assert bool(stored["gemm"][written].abs().sum(-1).gt(0).all())
+    # The two sum a value's 448 products in different orders, so one on a
+    # rounding boundary may land an E4M3 step away, or a tile on its next scale.
+    same = stored["gemm"] == stored["one-launch"]
+    assert float(same.float().mean()) > 0.999
+    torch.testing.assert_close(
+        stored["one-launch"], stored["gemm"], rtol=0.13, atol=1e-2
+    )
+
+
+@needs_cuda
+def test_rotated_window_values_store_writes_the_stock_bytes():
+    """The store that skips missing slots quantizes exactly as the stock store does."""
+    torch.manual_seed(20261210)
+    rows = 2 * PAGE + 9
+    values = torch.randn((rows, 512), device="cuda") * 3
+    locations = torch.randperm(3 * PAGE, device="cuda")[:rows].to(torch.int32)
+    _, storage, _ = window_pool(layer_mask(128, "cuda"), pages=3)
+    store_rotated_window_values(
+        values=values, locations=locations, cache=storage, page_size=PAGE
+    )
+    stock = torch.zeros_like(storage)
+    fused_store_cache(values, stock, locations, page_size=PAGE, type="flashmla")
+    assert torch.equal(storage, stock)
 
 
 @needs_cuda
@@ -189,7 +260,7 @@ def test_folded_read_matches_the_model_basis_reference(count, phase):
         selection=mask.bias.exp(),
         buffers=planes,
     )
-    pool, storage = window_pool(mask, pages=batch * window // PAGE)
+    pool, storage, _ = window_pool(mask, pages=batch * window // PAGE)
     write_window(
         pool,
         torch.randn((batch * window, 512), device="cuda", dtype=torch.bfloat16),

@@ -45,8 +45,15 @@ def _jit_packed_rows_module() -> Module:
 def _jit_packed_rows_store_module() -> Module:
     return load_jit(
         make_name("packed_rows_store"),
-        cuda_files=["deepseek_v4/packed_rows_store.cuh"],
-        cuda_wrappers=[("store_rotation_rows", "store_rotation_rows")],
+        cuda_files=[
+            "deepseek_v4/packed_rows_store.cuh",
+            "deepseek_v4/rotated_window_store.cuh",
+        ],
+        cuda_wrappers=[
+            ("store_rotation_rows", "store_rotation_rows"),
+            ("store_rotated_window_rows", "store_rotated_window_rows"),
+            ("store_rotated_window_values", "store_rotated_window_values"),
+        ],
     )
 
 
@@ -200,4 +207,64 @@ def store_rotation_rows(
     """
     _jit_packed_rows_store_module().store_rotation_rows(
         rows, encoder, selection, eps, plan, locations, decode, values, bitmap, scales
+    )
+
+
+def store_rotated_window_rows(
+    *,
+    rows: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    freqs_cis: torch.Tensor,
+    positions: torch.Tensor,
+    locations: torch.Tensor,
+    decoder: torch.Tensor,
+    cache: torch.Tensor,
+    page_size: int,
+) -> None:
+    """Write a rotation-mask layer's window rows in one launch.
+
+    Each row is RMSNorm-ed and rounded to BF16; its last 64 values take RoPE and
+    stay BF16, its first 448 are multiplied by ``decoder`` and stored as E4M3
+    with one UE8M0 scale per 64, in the V4 FlashMLA page layout.
+
+    * ``rows``: bfloat16 ``[tokens, 512]``, possibly a strided slice.
+    * ``weight``: bfloat16 ``[512]`` RMSNorm weight.
+    * ``freqs_cis``: complex64 ``[positions, 32]`` RoPE rotations.
+    * ``positions``, ``locations``: int32 or int64 ``[tokens]``. A negative
+      location skips its row.
+    * ``decoder``: float32 ``[448, 448]``; stored values are ``value @ decoder``.
+    * ``cache``: uint8 ``[pages, page_bytes]`` pages of ``page_size`` rows.
+    """
+    _jit_packed_rows_store_module().store_rotated_window_rows(
+        rows,
+        weight,
+        eps,
+        torch.view_as_real(freqs_cis).flatten(-2),
+        positions,
+        locations,
+        decoder,
+        cache,
+        page_size,
+    )
+
+
+def store_rotated_window_values(
+    *,
+    values: torch.Tensor,
+    locations: torch.Tensor,
+    cache: torch.Tensor,
+    page_size: int,
+) -> None:
+    """Store window values that are already rotated, as `fused_store_cache` would.
+
+    Unlike that store, a negative location (a token outside the window) skips
+    its row.
+
+    * ``values``: float32 ``[tokens, 512]``, RoPE already on the last 64.
+    * ``locations``: int32 or int64 ``[tokens]``.
+    * ``cache``: uint8 ``[pages, page_bytes]`` pages of ``page_size`` rows.
+    """
+    _jit_packed_rows_store_module().store_rotated_window_values(
+        values, locations, cache, page_size
     )
