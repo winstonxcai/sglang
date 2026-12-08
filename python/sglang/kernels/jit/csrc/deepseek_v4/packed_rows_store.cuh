@@ -309,6 +309,8 @@ __global__ __launch_bounds__(kDim, 1) void encode_store_rotation_rows_kernel(con
   const float bias = p.selection[d];
   const float diagonal = d >= tile::kNope ? __ldg(p.encoder + static_cast<int64_t>(d) * kDim + d) : 0.f;
   asm volatile("griddepcontrol.wait;" ::: "memory");
+  // The next write may start loading its own weights; it waits for this grid before reading rows.
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 
   const int64_t own = first + rank;
   const bool owns = rank < Rows && own < p.row_count;
