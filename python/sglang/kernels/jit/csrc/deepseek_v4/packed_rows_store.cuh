@@ -175,7 +175,7 @@ __global__ __launch_bounds__(kDim) void store_rotation_rows_kernel(const __grid_
 // ===== Fused decode write: features, selection and packing in one launch =====
 
 // A cluster's blocks split the 448 encoder rows; each reads one contiguous slice.
-constexpr int kClusterBlocks = 16;
+constexpr int kClusterBlocks = 8;
 constexpr int kSliceRows = tile::kNope / kClusterBlocks;
 constexpr int kSliceQuads = tile::kNope / 4;
 constexpr int kRowGroups = 4;
