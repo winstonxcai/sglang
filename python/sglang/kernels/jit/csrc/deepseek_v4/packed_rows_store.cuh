@@ -67,25 +67,17 @@ __device__ __forceinline__ float block_sum(float value, float* scratch) {
   return total;
 }
 
+constexpr int kKeyBits = 41;  // A float score's 32 bits above a 9-bit coordinate.
+
 // Whether this thread's key is among the `keep` largest; every key is unique.
-__device__ __forceinline__ bool among_largest(uint64_t key, int keep, uint64_t* sort) {
-  const int d = threadIdx.x;
-  sort[d] = key;
-  __syncthreads();
-  for (int span = 2; span <= kDim; span *= 2) {
-    for (int step = span / 2; step > 0; step /= 2) {
-      const int peer = d ^ step;
-      if (peer > d) {
-        const uint64_t a = sort[d], b = sort[peer];
-        if ((a > b) == ((d & span) == 0)) {
-          sort[d] = b;
-          sort[peer] = a;
-        }
-      }
-      __syncthreads();
-    }
+// Builds the keep-th largest key a bit at a time, one block-wide count per bit.
+__device__ __forceinline__ bool among_largest(uint64_t key, int keep) {
+  uint64_t threshold = 0;
+  for (int bit = kKeyBits - 1; bit >= 0; --bit) {
+    const uint64_t candidate = threshold | (1ull << bit);
+    if (__syncthreads_count(key >= candidate) >= keep) threshold = candidate;
   }
-  return key >= sort[kDim - keep];
+  return key >= threshold;
 }
 
 // Writes the row's bitmap and returns the number of kept coordinates before this one.
@@ -143,7 +135,6 @@ __global__ __launch_bounds__(kDim) void store_rotation_rows_kernel(const __grid_
   const int64_t slot = static_cast<const Location*>(p.locations)[ragged];
   if (slot < 0 || slot >= p.slots) return;
 
-  __shared__ uint64_t sort[kDim];
   __shared__ float scratch[kDim];
   __shared__ uint32_t halves[16];
 
@@ -152,7 +143,7 @@ __global__ __launch_bounds__(kDim) void store_rotation_rows_kernel(const __grid_
   // Ties keep the lower coordinate, as the stable descending sort of the reference does.
   const float score = fabsf(feature) * p.selection[d];
   const uint64_t key = (static_cast<uint64_t>(__float_as_uint(score)) << 9) | static_cast<uint64_t>(kDim - 1 - d);
-  const bool kept = among_largest(key, p.keep, sort);
+  const bool kept = among_largest(key, p.keep);
   const int rank = compact_rank(kept, halves, p.bitmap + slot * kWords);
 
   const float energy = feature * feature;
@@ -161,13 +152,15 @@ __global__ __launch_bounds__(kDim) void store_rotation_rows_kernel(const __grid_
   const float gain = sqrtf((total + kEnergyEps) / (retained + kEnergyEps));
   const float value = kept ? __bfloat162float(__float2bfloat16_rn(feature * gain)) : 0.f;
 
-  scratch[d] = fabsf(value);
+  // A 64-coordinate scale group is two warps: each takes its maximum, then the pair's.
+  float maximum = fabsf(value);
+#pragma unroll
+  for (int offset = 16; offset; offset /= 2)
+    maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, offset));
+  if ((d & 31) == 0) scratch[d / 32] = maximum;
   __syncthreads();
-  for (int step = 32; step > 0; step /= 2) {
-    if ((d & 63) < step) scratch[d] = fmaxf(scratch[d], scratch[d + step]);
-    __syncthreads();
-  }
-  const float scale = __fdiv_rn(fmaxf(scratch[d & ~63], 1.e-4f), 448.f);
+  maximum = fmaxf(scratch[d / 64 * 2], scratch[d / 64 * 2 + 1]);
+  const float scale = __fdiv_rn(fmaxf(maximum, 1.e-4f), 448.f);
   // ceil(log2(scale)); frexpf returns a mantissa in [0.5, 1).
   int exponent;
   const float mantissa = frexpf(scale, &exponent);
