@@ -20,9 +20,9 @@ store binary with `--baseline-store-library` or set
 
 `--prefill-reader expand` and `--decode-reader tensor` read the packed variants
 with the tensor-core readers from the CPU-built library named by
-`--packed-rows-library`. The decode reader launches at most 16 heads; for a
-multiple of 16 the benchmark folds each group of 16 into the query axis, so
-`--heads 64` compares both kernels without the stock kernel's head padding.
+`--packed-rows-library`. The decode reader launches at most 64 heads, so
+`--heads 64` compares both kernels without the stock kernel's head padding; for
+a multiple of 64 the benchmark folds each group of 64 into the query axis.
 `--decode-row-formats packed,native` adds `native-rows`: the same tensor reader
 over the stock FP8 C4 rows, which separates the reader's gain from the packed
 format's.

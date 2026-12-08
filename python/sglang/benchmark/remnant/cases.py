@@ -33,7 +33,7 @@ PREFILL_KEEP_COUNTS = (192, 256)
 # scalar: remnant_attention reads packed rows itself. expand: packed rows are
 # unpacked into the workspace of the stock sparse prefill kernel.
 PREFILL_READERS = ("scalar", "expand")
-# scalar: remnant_attention. tensor: the packed-row WGMMA decode, 16 heads a launch.
+# scalar: remnant_attention. tensor: the packed-row WGMMA decode, 64 heads a launch.
 DECODE_READERS = ("scalar", "tensor")
 # Rows the tensor decode reads: packed C4 rows, and optionally the stock FP8 rows.
 DECODE_ROW_FORMATS = ("packed", "native")
@@ -42,7 +42,7 @@ ROTATION_KEEP_COUNTS = (64, 128, 192)  # The K a rotation-mask profile serves.
 # turn; 256 MB pass through the 50 MB L2 of an H100 between two uses of one.
 ROTATION_WEIGHT_BANKS = 256
 WINDOW_PAGE_SIZE = 128  # Window (SWA) rows per page, as PrefillReadCase reads them.
-DECODE_TENSOR_MAX_HEADS = 16
+DECODE_TENSOR_MAX_HEADS = 64
 
 
 def prefill_variants(keep_counts: tuple[int, ...] = PREFILL_KEEP_COUNTS) -> tuple[str, ...]:

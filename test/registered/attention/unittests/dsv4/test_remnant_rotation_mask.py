@@ -221,15 +221,17 @@ def test_rotated_window_values_store_writes_the_stock_bytes():
 @needs_cuda
 @pytest.mark.parametrize("count", [64, 128, 192])
 @pytest.mark.parametrize("phase", ["decode", "prefill"])
-def test_folded_read_matches_the_model_basis_reference(count, phase):
+@pytest.mark.parametrize("heads", [16, 64])
+def test_folded_read_matches_the_model_basis_reference(count, phase, heads):
     """Stored rows read through folded weights give what the model's own keys give unfolded.
 
-    Decode reads the stored rows with the tensor-core reader. Prefill expands
+    Decode reads the stored rows with the tensor-core reader, whose 64-head
+    block splits heads and coordinates between its warpgroups. Prefill expands
     them for the stock sparse kernel, whose softmax is taken here in Torch.
     """
     torch.manual_seed(20261208 + count)
     mask = layer_mask(count, "cuda")
-    batch, heads, groups, topk, window, rank, out_rank = 4, 16, 2, 128, 64, 96, 32
+    batch, groups, topk, window, rank, out_rank = 4, 2, 128, 64, 96, 32
     rows = batch * topk
     norm_weight = torch.linspace(0.5, 1.5, 512, device="cuda")
     raw_rows = torch.arange(rows, device="cuda", dtype=torch.int32) * 3 + 17

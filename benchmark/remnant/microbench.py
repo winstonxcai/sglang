@@ -678,7 +678,7 @@ def decode_operations(
     operations = []
     native_q, _, real_heads = native_query(q)
     freqs_real = torch.view_as_real(freqs)
-    # Past 16 heads the tensor reader takes each group of 16 as its own query.
+    # Past 64 heads the tensor reader takes each group of 64 as its own query.
     groups = tensor_head_groups(case.heads) if reader == "tensor" else 1
     folded = {
         name: fold_head_groups(value, groups)

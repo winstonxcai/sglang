@@ -380,9 +380,249 @@ struct Decode {
   }
 };
 
+constexpr int kWideHeads = 64;  // WGMMA N of the value product; fewer heads are zero padded.
+constexpr int kHalfHeads = kWideHeads / 2;
+constexpr int kHalfDim = kDim / 2;
+
+// Up to 64 heads: both warpgroups expand a tile once, each scores and normalizes
+// 32 heads, then each accumulates all heads over its 256 value coordinates.
+template <int Keep>
+struct DecodeWide {
+  using Base = Decode<Keep>;
+  using KLayout = typename Base::KLayout;
+  using VLayout = typename Base::VLayout;
+  using QLayout =
+      decltype(tile_to_shape(GMMA::Layout_K_SW128_Atom<bf16>{}, Shape<Int<kWideHeads>, Int<kDim>>{}, Step<_1, _2>{}));
+  using PLayout = decltype(tile_to_shape(GMMA::Layout_K_SW128_Atom<bf16>{}, Shape<Int<kWideHeads>, Int<kTile>>{}));
+
+  // scores[row, head] = K[row, :] . Q[head, :] for one warpgroup's 32 heads
+  using ScoreMma = decltype(make_tiled_mma(SM90_64x32x16_F32BF16BF16_SS<GMMA::Major::K, GMMA::Major::K>{}));
+  // numerators[coordinate, head] += V[coordinate, row] * P[head, row] over 256 coordinates
+  using ValueMma = decltype(make_tiled_mma(SM90_64x64x16_F32BF16BF16_SS<GMMA::Major::MN, GMMA::Major::K>{}));
+
+  struct SharedStorage {
+    array_aligned<bf16, cosize_v<KLayout>, 128> k;
+    array_aligned<bf16, cosize_v<QLayout>, 128> q;
+    array_aligned<bf16, cosize_v<PLayout>, 128> p;
+    array_aligned<uint8_t, kTile * Base::kStageBytes, 16> staged;
+    float exchange[8][kWideHeads];  // Per-warp tile maxima, then per-warp sums.
+    float rescale[kWideHeads];      // This tile's rescale per head, for the other warpgroup.
+    float maximum[kWideHeads], inverse[kWideHeads];
+    uint8_t valid[kTile];
+  };
+
+  template <typename TQ>
+  static __device__ __forceinline__ void load_query(const Params& p, TQ& sQ, int64_t query) {
+    const uint4* q = reinterpret_cast<const uint4*>(p.q + query * p.heads * kDim * 2);
+#pragma unroll
+    for (int pass = 0; pass < kWideHeads * kDim / 8 / kThreads; ++pass) {
+      const int chunk = threadIdx.x + pass * kThreads;
+      const int head = chunk / 64;
+      const uint4 value = head < p.heads ? __ldg(q + chunk) : uint4{0, 0, 0, 0};
+      *reinterpret_cast<uint4*>(&sQ(head, (chunk % 64) * 8)) = value;
+    }
+  }
+
+  // One in-order chain of k=16 steps by the warpgroup of `thread`; `first` clears the accumulator.
+  template <typename Mma, typename TA, typename TB, typename TC>
+  static __device__ __forceinline__ void
+  multiply(Mma& mma, int thread, const TA& a, const TB& b, TC& acc, GMMA::ScaleOut first) {
+    ThrMMA thr = mma.get_slice(thread);
+    Tensor fa = thr.partition_fragment_A(a);
+    Tensor fb = thr.partition_fragment_B(b);
+    static_assert(size<2>(fa) == size<2>(fb));
+    warpgroup_fence_operand(acc);
+    warpgroup_arrive();
+    mma.accumulate_ = first;
+    CUTE_UNROLL
+    for (int k = 0; k < size<2>(fa); ++k) {
+      cute::gemm(mma, fa(_, _, k), fb(_, _, k), acc);
+      mma.accumulate_ = GMMA::ScaleOut::One;
+    }
+    warpgroup_commit_batch();
+    warpgroup_wait<0>();
+    warpgroup_fence_operand(acc);
+  }
+
+  static __device__ __forceinline__ void run(const Params& p) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+    const int64_t query = blockIdx.x;
+    const int split = blockIdx.y;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int group = tid / 128, thread = tid % 128;
+    // WGMMA m64nN accumulator: this thread holds rows row0 and row0 + 8 of each
+    // m-tile, columns col0 + 8j + c at index 4j + 2 * (row - row0) / 8 + c.
+    const int row0 = (warp % 4) * 16 + lane / 4, col0 = (lane % 4) * 2;
+    const int own = group * kHalfHeads;  // First head this warpgroup scores.
+
+    extern __shared__ char smem_raw[];
+    SharedStorage& ss = *reinterpret_cast<SharedStorage*>(smem_raw);
+    Tensor sK = make_tensor(make_smem_ptr(ss.k.data()), KLayout{});
+    Tensor sV = make_tensor(make_smem_ptr(ss.k.data()), VLayout{});
+    Tensor sQ = make_tensor(make_smem_ptr(ss.q.data()), QLayout{});
+    Tensor sP = make_tensor(make_smem_ptr(ss.p.data()), PLayout{});
+    Tensor sQHalf = local_tile(sQ, Shape<Int<kHalfHeads>, Int<kDim>>{}, make_coord(group, 0));
+    Tensor sVHalf = local_tile(sV, Shape<Int<kHalfDim>, Int<kTile>>{}, make_coord(group, 0));
+
+    load_query(p, sQ, query);
+    const int64_t window = clamp_length(p.window_lengths[query], p.window_width);
+    const int64_t history = clamp_length(p.lengths[query], p.width);
+    const int64_t window_tiles = tile_count(window);
+    const int64_t tiles = window_tiles + tile_count(history);
+    const int64_t begin = split_begin(tiles, split, p.splits);
+    const int64_t end = split_begin(tiles, split + 1, p.splits);
+
+    ScoreMma score_mma;
+    ValueMma value_mma;
+    Tensor scores = partition_fragment_C(score_mma, Shape<Int<kTile>, Int<kHalfHeads>>{});
+    Tensor numerators = partition_fragment_C(value_mma, Shape<Int<kHalfDim>, Int<kWideHeads>>{});
+    clear(numerators);
+    // Per owned head h = own + col0 + 8 * (h / 2) + h % 2; same finite start as the stock decode.
+    float maximum[8], sum[8];
+#pragma unroll
+    for (int h = 0; h < 8; ++h) maximum[h] = -1.e30f, sum[h] = 0.f;
+
+    for (int64_t tile = begin; tile < end; ++tile) {
+      if (tile < window_tiles) {
+        Base::expand_window_tile(p, sK, ss.valid, query, tile * kTile, window);
+      } else {
+        Base::expand_packed_tile(p, sK, ss.staged.data(), ss.valid, query, (tile - window_tiles) * kTile, history);
+      }
+      // WGMMA reads shared memory through the async proxy; fence the plain stores.
+      cutlass::arch::fence_view_async_shared();
+      __syncthreads();
+      multiply(score_mma, thread, sK, sQHalf, scores, GMMA::ScaleOut::Zero);
+      const bool valid0 = ss.valid[row0], valid1 = ss.valid[row0 + 8];
+#pragma unroll
+      for (int h = 0; h < 8; ++h) {
+        const int at = (h / 2) * 4 + (h % 2);
+        const float s0 = valid0 ? scores(at) * p.scale_log2e : -CUDART_INF_F;
+        const float s1 = valid1 ? scores(at + 2) * p.scale_log2e : -CUDART_INF_F;
+        scores(at) = s0;
+        scores(at + 2) = s1;
+        float best = fmaxf(s0, s1);
+        // Lanes with the same lane % 4 hold the same heads.
+#pragma unroll
+        for (int delta = 4; delta < 32; delta *= 2) {
+          best = fmaxf(best, __shfl_xor_sync(0xffffffffu, best, delta));
+        }
+        if (lane < 4) ss.exchange[warp][own + col0 + (h / 2) * 8 + (h % 2)] = best;
+      }
+      __syncthreads();
+#pragma unroll
+      for (int h = 0; h < 8; ++h) {
+        const int at = (h / 2) * 4 + (h % 2), head = own + col0 + (h / 2) * 8 + (h % 2);
+        const int w = group * 4;
+        const float tile_maximum = fmaxf(
+            fmaxf(ss.exchange[w][head], ss.exchange[w + 1][head]),
+            fmaxf(ss.exchange[w + 2][head], ss.exchange[w + 3][head]));
+        const float next = fmaxf(maximum[h], tile_maximum);
+        const float rescale = exp2f(maximum[h] - next);
+        // exp2f(-inf) is zero, so a masked row weighs nothing.
+        const float p0 = exp2f(scores(at) - next), p1 = exp2f(scores(at + 2) - next);
+        sum[h] = fmaf(sum[h], rescale, p0 + p1);
+        maximum[h] = next;
+        if (thread < 4) ss.rescale[head] = rescale;
+        // The value product uses the BF16-rounded weight; the normalizer the exact one.
+        *reinterpret_cast<uint16_t*>(&sP(head, row0)) = __bfloat16_as_ushort(__float2bfloat16_rn(p0));
+        *reinterpret_cast<uint16_t*>(&sP(head, row0 + 8)) = __bfloat16_as_ushort(__float2bfloat16_rn(p1));
+      }
+      cutlass::arch::fence_view_async_shared();
+      __syncthreads();
+#pragma unroll
+      for (int j = 0; j < kWideHeads / 8; ++j) {
+#pragma unroll
+        for (int c = 0; c < 2; ++c) {
+          const float rescale = ss.rescale[col0 + 8 * j + c];
+#pragma unroll
+          for (int panel = 0; panel < kHalfDim / 64; ++panel) {
+            numerators(4 * j + c, panel, 0) *= rescale;
+            numerators(4 * j + 2 + c, panel, 0) *= rescale;
+          }
+        }
+      }
+      multiply(value_mma, thread, sVHalf, sP, numerators, GMMA::ScaleOut::One);
+      // The next tile overwrites the operands of both warpgroups' products.
+      __syncthreads();
+    }
+    finish(p, ss, numerators, maximum, sum, query, split);
+#else
+    if (cute::thread0()) {
+      CUTE_INVALID_CONTROL_PATH("packed_rows_decode only supports sm90");
+    }
+#endif
+  }
+
+  // Each warpgroup publishes its heads' maxima and sums, then writes its 256 coordinates of every head.
+  template <typename TN>
+  static __device__ __forceinline__ void
+  finish(const Params& p, SharedStorage& ss, TN& numerators, const float (&maximum)[8], const float (&sum)[8],
+         int64_t query, int split) {
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, group = tid / 128;
+    const int row0 = (warp % 4) * 16 + lane / 4, col0 = (lane % 4) * 2, own = group * kHalfHeads;
+#pragma unroll
+    for (int h = 0; h < 8; ++h) {
+      float total = sum[h];
+#pragma unroll
+      for (int delta = 4; delta < 32; delta *= 2) {
+        total += __shfl_xor_sync(0xffffffffu, total, delta);
+      }
+      if (lane < 4) ss.exchange[warp][own + col0 + (h / 2) * 8 + (h % 2)] = total;
+    }
+    __syncthreads();
+    float* partial_rows = p.partials ? p.partials + ((query * p.splits + split) * p.heads) * kPartial : nullptr;
+    if (tid % 128 < 4) {
+#pragma unroll
+      for (int h = 0; h < 8; ++h) {
+        const int head = own + col0 + (h / 2) * 8 + (h % 2), w = group * 4;
+        const float total =
+            ss.exchange[w][head] + ss.exchange[w + 1][head] + ss.exchange[w + 2][head] + ss.exchange[w + 3][head];
+        ss.maximum[head] = total ? maximum[h] : -CUDART_INF_F;
+        ss.inverse[head] = total;
+        if (head >= p.heads) continue;
+        if (partial_rows) {
+          partial_rows[head * kPartial + kDim] = ss.maximum[head];
+          partial_rows[head * kPartial + kDim + 1] = total;
+        } else {
+          ss.inverse[head] = finish_head(p, query, head, maximum[h], total);
+        }
+      }
+    }
+    __syncthreads();
+    const int base = group * kHalfDim;
+#pragma unroll
+    for (int j = 0; j < kWideHeads / 8; ++j) {
+#pragma unroll
+      for (int c = 0; c < 2; ++c) {
+        const int head = col0 + 8 * j + c;
+        if (head >= p.heads) continue;
+        const float scale = partial_rows ? 1.f : ss.inverse[head];
+#pragma unroll
+        for (int panel = 0; panel < kHalfDim / 64; ++panel) {
+          const int d = base + panel * 64 + row0;
+          const float v0 = numerators(4 * j + c, panel, 0), v1 = numerators(4 * j + 2 + c, panel, 0);
+          if (partial_rows) {
+            partial_rows[head * kPartial + d] = v0;
+            partial_rows[head * kPartial + d + 8] = v1;
+          } else {
+            uint16_t* out = p.out + (query * p.heads + head) * kDim;
+            out[d] = __bfloat16_as_ushort(__float2bfloat16_rn(v0 * scale));
+            out[d + 8] = __bfloat16_as_ushort(__float2bfloat16_rn(v1 * scale));
+          }
+        }
+      }
+    }
+  }
+};
+
 template <int Keep>
 __global__ __launch_bounds__(kThreads, 2) void packed_decode_kernel(const __grid_constant__ Params p) {
   Decode<Keep>::run(p);
+}
+
+template <int Keep>
+__global__ __launch_bounds__(kThreads, 1) void packed_decode_wide_kernel(const __grid_constant__ Params p) {
+  DecodeWide<Keep>::run(p);
 }
 
 // Merge the partitions of one (query, head): one lane per partition.
@@ -423,13 +663,22 @@ __global__ __launch_bounds__(128) void packed_decode_combine_kernel(const __grid
   }
 }
 
+template <typename Storage, typename Kernel>
+void launch_reader(Kernel kernel, const Params& params, int64_t queries, DLDevice device) {
+  constexpr std::size_t smem_bytes = sizeof(Storage);
+  host::RuntimeDeviceCheck(
+      cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes)));
+  const dim3 grid(static_cast<uint32_t>(queries), static_cast<uint32_t>(params.splits));
+  host::LaunchKernel(grid, kThreads, device, smem_bytes)(kernel, params);
+}
+
 template <int Keep>
 void launch(const Params& params, int64_t queries, DLDevice device) {
-  constexpr std::size_t smem_bytes = sizeof(typename Decode<Keep>::SharedStorage);
-  host::RuntimeDeviceCheck(cudaFuncSetAttribute(
-      packed_decode_kernel<Keep>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes)));
-  const dim3 grid(static_cast<uint32_t>(queries), static_cast<uint32_t>(params.splits));
-  host::LaunchKernel(grid, kThreads, device, smem_bytes)(packed_decode_kernel<Keep>, params);
+  if (params.heads <= kHeads) {
+    launch_reader<typename Decode<Keep>::SharedStorage>(packed_decode_kernel<Keep>, params, queries, device);
+  } else {
+    launch_reader<typename DecodeWide<Keep>::SharedStorage>(packed_decode_wide_kernel<Keep>, params, queries, device);
+  }
   if (params.splits > 1) {
     const dim3 heads(static_cast<uint32_t>(queries), static_cast<uint32_t>(params.heads));
     host::LaunchKernel(heads, 128, device)(packed_decode_combine_kernel, params);
@@ -443,7 +692,7 @@ void launch(const Params& params, int64_t queries, DLDevice device) {
 /// \param lse float32 [queries, heads, 1], natural log.
 /// \param partials float32 [queries, splits, heads, 514] scratch, or none for one
 ///        partition per query; splits is at most 32.
-/// \param q BF16 [queries, 1, heads, 512], heads at most 16.
+/// \param q BF16 [queries, 1, heads, 512], heads at most 64; past 16 a wider block runs.
 /// \param window uint8 [pages, page_size, 1, 584] SWA pages.
 /// \param window_ids int32 [queries, 1, window_width] SWA slots.
 /// \param window_lengths int32 [queries].
@@ -513,7 +762,7 @@ void packed_rows_decode(
   if (sink.has_value()) TensorMatcher({H}).with_dtype<float>().with_device(device_).verify(sink.value());
 
   const int64_t splits = partials.has_value() ? N.unwrap() : 1;
-  RuntimeCheck(H.unwrap() <= decode::kHeads, "at most 16 heads per call, got ", H.unwrap());
+  RuntimeCheck(H.unwrap() <= decode::kWideHeads, "at most 64 heads per call, got ", H.unwrap());
   RuntimeCheck(splits >= 1 && splits <= decode::kMaxSplits, "splits must be 1..32, got ", splits);
   // The kernel loads rows, scales and (cos, sin) pairs as 16-byte vectors.
   RuntimeCheck(std::bit_cast<uintptr_t>(freqs.data_ptr()) % 16 == 0, "freqs must be 16-byte aligned");

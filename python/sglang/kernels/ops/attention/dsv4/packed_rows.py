@@ -129,7 +129,7 @@ def decode_packed_rows(
     LSE as float32 ``[queries, heads, 1]``. A row past its length, or whose slot
     or RoPE position is out of range, weighs nothing.
 
-    * ``q``: BF16 ``[queries, 1, heads, 512]``, at most 16 heads.
+    * ``q``: BF16 ``[queries, 1, heads, 512]``, at most 64 heads.
     * ``window``: uint8 ``[pages, page_size, 1, 584]`` SWA pages, 16-byte aligned.
     * ``window_ids``: int32 ``[queries, 1, window_width]`` SWA slots.
     * ``window_lengths``, ``lengths``: int32 ``[queries]``.

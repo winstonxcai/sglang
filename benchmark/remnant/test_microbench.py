@@ -2684,12 +2684,12 @@ def test_tensor_decode_reader_needs_decode_cases_in_groups_of_sixteen_heads():
     args = cases.parser().parse_args(["--suite", "decode", "--heads", "16", "--decode-reader", "tensor"])
     assert {case.heads for case in cases.selected_cases(args)} == {16}
     assert cases.parser().parse_args([]).decode_reader == "scalar"
-    # 64 heads run unpadded on both sides: the stock kernel takes them, the reader in four groups.
-    args = cases.parser().parse_args(["--suite", "decode", "--heads", "16,64", "--decode-reader", "tensor",
+    # 64 heads run unpadded on both sides in one launch; 128 in two groups of 64.
+    args = cases.parser().parse_args(["--suite", "decode", "--heads", "16,64,128", "--decode-reader", "tensor",
                                       "--decode-row-formats", "packed,native"])
-    assert {case.heads for case in cases.selected_cases(args)} == {16, 64}
-    assert [cases.tensor_head_groups(h) for h in (8, 16, 64, 128)] == [1, 1, 4, 8]
-    for bad in (["--suite", "decode", "--heads", "24", "--decode-reader", "tensor"],
+    assert {case.heads for case in cases.selected_cases(args)} == {16, 64, 128}
+    assert [cases.tensor_head_groups(h) for h in (8, 16, 64, 128)] == [1, 1, 1, 2]
+    for bad in (["--suite", "decode", "--heads", "96", "--decode-reader", "tensor"],
                 ["--suite", "prefill-read", "--heads", "16", "--decode-reader", "tensor"],
                 ["--suite", "decode", "--heads", "16", "--decode-row-formats", "packed,native"],
                 ["--suite", "decode", "--heads", "16", "--decode-reader", "tensor",
