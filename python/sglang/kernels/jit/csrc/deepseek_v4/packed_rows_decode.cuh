@@ -720,41 +720,49 @@ __global__ __launch_bounds__(kWideThreads, 1) void packed_decode_wide_kernel(con
   DecodeWide<Keep>::run(p);
 }
 
-// Merge the partitions of one (query, head): one lane per partition.
-__global__ __launch_bounds__(128) void packed_decode_combine_kernel(const __grid_constant__ Params p) {
+constexpr int kCombineHeads = 8;  // One warp per head; arbitrary, as in the stock combine.
+
+// Merge the partitions of eight heads of one query: one warp per head, one lane per partition.
+__global__ __launch_bounds__(kCombineHeads * 32) void packed_decode_combine_kernel(const __grid_constant__ Params p) {
   const int64_t query = blockIdx.x;
-  const int head = blockIdx.y;
+  const int lane = threadIdx.x % 32;
+  const int head = blockIdx.y * kCombineHeads + threadIdx.x / 32;
+  if (head >= p.heads) return;
   const int64_t stride = static_cast<int64_t>(p.heads) * kPartial;
   const float* partials = p.partials + (query * p.splits * p.heads + head) * kPartial;
-  __shared__ float weights[kMaxSplits];
-  __shared__ float inverse;
-  if (threadIdx.x < 32) {
-    const int split = threadIdx.x;
-    const bool live = split < p.splits;
-    const float own = live ? partials[split * stride + kDim] : -CUDART_INF_F;
-    float maximum = own;
+  const float own = lane < p.splits ? partials[lane * stride + kDim] : -CUDART_INF_F;
+  float maximum = own;
 #pragma unroll
-    for (int delta = 16; delta > 0; delta /= 2) {
-      maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, delta));
-    }
-    // An empty partition has a maximum of -inf and weighs exactly zero.
-    const float weight = own == -CUDART_INF_F ? 0.f : exp2f(own - maximum);
-    weights[split] = weight;
-    float sum = live ? weight * partials[split * stride + kDim + 1] : 0.f;
-#pragma unroll
-    for (int delta = 16; delta > 0; delta /= 2) {
-      sum += __shfl_xor_sync(0xffffffffu, sum, delta);
-    }
-    if (split == 0) inverse = finish_head(p, query, head, maximum, sum);
+  for (int delta = 16; delta > 0; delta /= 2) {
+    maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, delta));
   }
-  __syncthreads();
-  uint16_t* out = p.out + (query * p.heads + head) * kDim;
-  for (int d = threadIdx.x; d < kDim; d += blockDim.x) {
-    float result = 0.f;
-    for (int split = 0; split < p.splits; ++split) {
-      result = fmaf(weights[split], partials[split * stride + d], result);
+  // An empty partition has a maximum of -inf and weighs exactly zero.
+  const float weight = own == -CUDART_INF_F ? 0.f : exp2f(own - maximum);
+  float sum = lane < p.splits ? weight * partials[lane * stride + kDim + 1] : 0.f;
+#pragma unroll
+  for (int delta = 16; delta > 0; delta /= 2) {
+    sum += __shfl_xor_sync(0xffffffffu, sum, delta);
+  }
+  float inverse = lane == 0 ? finish_head(p, query, head, maximum, sum) : 0.f;
+  inverse = __shfl_sync(0xffffffffu, inverse, 0);
+  // A head's row starts 8-byte aligned (kPartial is even), so lanes read float2 pairs.
+  constexpr int kPairs = kDim / 2 / 32;
+  float2 result[kPairs] = {};
+  for (int split = 0; split < p.splits; ++split) {
+    const float w = __shfl_sync(0xffffffffu, weight, split);
+    const float2* row = reinterpret_cast<const float2*>(partials + split * stride);
+#pragma unroll
+    for (int j = 0; j < kPairs; ++j) {
+      const float2 value = __ldg(row + lane + 32 * j);
+      result[j].x = fmaf(w, value.x, result[j].x);
+      result[j].y = fmaf(w, value.y, result[j].y);
     }
-    out[d] = __bfloat16_as_ushort(__float2bfloat16_rn(result * inverse));
+  }
+  uint32_t* out = reinterpret_cast<uint32_t*>(p.out + (query * p.heads + head) * kDim);
+#pragma unroll
+  for (int j = 0; j < kPairs; ++j) {
+    const __nv_bfloat162 pair = __floats2bfloat162_rn(result[j].x * inverse, result[j].y * inverse);
+    out[lane + 32 * j] = *reinterpret_cast<const uint32_t*>(&pair);
   }
 }
 
@@ -778,8 +786,8 @@ void launch(const Params& params, int64_t queries, DLDevice device) {
     host::RuntimeCheck(false, "past 16 heads the reader keeps at most ", kWideMaxKeep, " coordinates, got ", Keep);
   }
   if (params.splits > 1) {
-    const dim3 heads(static_cast<uint32_t>(queries), static_cast<uint32_t>(params.heads));
-    host::LaunchKernel(heads, 128, device)(packed_decode_combine_kernel, params);
+    const dim3 heads(static_cast<uint32_t>(queries), static_cast<uint32_t>((params.heads + kCombineHeads - 1) / kCombineHeads));
+    host::LaunchKernel(heads, kCombineHeads * 32, device)(packed_decode_combine_kernel, params);
   }
 }
 
