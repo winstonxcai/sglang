@@ -135,7 +135,8 @@ struct Decode {
   template <typename TK>
   static __device__ __forceinline__ void
   expand_window_tile(
-      const Params& p, TK& sK, uint8_t* valid_rows, int64_t query, int64_t first_row, int64_t length, int thread) {
+      const Params& p, TK& sK, uint8_t* valid_rows, int64_t query, int64_t first_row, int64_t length, uint32_t thread) {
+    // Unsigned, as threadIdx.x is, so row and part stay a shift and a mask.
     const int row = thread / 4, part = thread % 4;
     const int64_t index = first_row + row;
     int64_t slot = -1;
@@ -175,7 +176,7 @@ struct Decode {
   template <typename TK>
   static __device__ __forceinline__ void expand_packed_tile(
       const Params& p, TK& sK, uint8_t* staged_rows, uint8_t* valid_rows, int64_t query, int64_t first_row,
-      int64_t length, int thread) {
+      int64_t length, uint32_t thread) {
     using namespace packed_rows;
     const int row = thread / 4, part = thread % 4;
     const int64_t index = first_row + row;
@@ -270,9 +271,9 @@ struct Decode {
 
     for (int64_t tile = begin; tile < end; ++tile) {
       if (tile < window_tiles) {
-        expand_window_tile(p, sK, ss.valid, query, tile * kTile, window, tid);
+        expand_window_tile(p, sK, ss.valid, query, tile * kTile, window, threadIdx.x);
       } else {
-        expand_packed_tile(p, sK, ss.staged.data(), ss.valid, query, (tile - window_tiles) * kTile, history, tid);
+        expand_packed_tile(p, sK, ss.staged.data(), ss.valid, query, (tile - window_tiles) * kTile, history, threadIdx.x);
       }
       // WGMMA reads shared memory through the async proxy; fence the plain stores.
       cutlass::arch::fence_view_async_shared();
@@ -389,9 +390,9 @@ constexpr int kWideThreads = 384;  // Two consumer warpgroups, then one producer
 constexpr int kConsumers = 256;
 // Two K tiles, the 64-head query and the staged rows must fit an H100's 227 KB of shared memory.
 constexpr int kWideMaxKeep = 256;
-// Named barriers; 0 is __syncthreads.
 // Registers per thread after the split; 128 * 56 + 256 * 224 fits the 64K file.
 constexpr int kProducerRegisters = 56, kConsumerRegisters = 224;
+// Named barriers; 0 is __syncthreads.
 constexpr int kBarrierFull = 1, kBarrierEmpty = 3, kBarrierConsumers = 5;
 
 __device__ __forceinline__ void named_sync(int id, int count) {
@@ -465,7 +466,7 @@ struct DecodeWide {
   static __device__ __forceinline__ void
   produce(const Params& p, SharedStorage& ss, int64_t query, int64_t begin, int64_t end, int64_t window_tiles,
           int64_t window, int64_t history) {
-    const int thread = threadIdx.x - kConsumers;
+    const uint32_t thread = threadIdx.x - kConsumers;
     for (int64_t tile = begin; tile < end; ++tile) {
       const int64_t i = tile - begin;
       const int b = i & 1;
@@ -474,7 +475,7 @@ struct DecodeWide {
       // 128 threads cover the 64 rows by four parts in two passes.
 #pragma unroll
       for (int pass = 0; pass < 2; ++pass) {
-        const int lane_thread = thread + pass * 128;
+        const uint32_t lane_thread = thread + pass * 128;
         if (tile < window_tiles) {
           Base::expand_window_tile(p, sK, ss.valid[b], query, tile * kTile, window, lane_thread);
         } else {
