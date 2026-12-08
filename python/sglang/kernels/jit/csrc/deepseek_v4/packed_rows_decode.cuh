@@ -391,8 +391,8 @@ constexpr int kConsumers = 256;
 constexpr int kProducers = kWideThreads - kConsumers;
 // Two K tiles, the 64-head query and the staged rows must fit an H100's 227 KB of shared memory.
 constexpr int kWideMaxKeep = 256;
-// Registers per thread after the split; 256 * 80 + 256 * 176 fills the 64K file.
-constexpr int kProducerRegisters = 80, kConsumerRegisters = 176;
+// Registers per thread after the split; 256 * 64 + 256 * 192 fills the 64K file.
+constexpr int kProducerRegisters = 64, kConsumerRegisters = 192;
 // Named barriers; 0 is __syncthreads.
 constexpr int kBarrierFull = 1, kBarrierEmpty = 3, kBarrierConsumers = 5;
 
