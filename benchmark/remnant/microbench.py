@@ -1067,10 +1067,10 @@ def rotation_store_operations(case: StoreCase, seed: int) -> tuple[list[Operatio
     encoder, _, bias = rotation_mask(case_seed(case, seed))
     matrix = write_encoder(encoder=encoder, norm_weight=weight)
     selection = bias.exp()
-    # Decode computes features in a launch of its own; prefill uses a GEMM.
+    # Decode computes and stores in one launch; prefill stores after a GEMM.
     kernels = ("store_rotation_rows_kernel",)
     if case.phase == "decode":
-        kernels = ("encode_rotation_rows_kernel", *kernels)
+        kernels = ("encode_store_rotation_rows_kernel",)
     # A decode step reads every layer's weights between two writes of one layer,
     # so a timed decode write takes the encoder from a different copy each time.
     banks = ROTATION_WEIGHT_BANKS if case.phase == "decode" else 1

@@ -52,6 +52,7 @@ def _jit_packed_rows_store_module() -> Module:
         ],
         cuda_wrappers=[
             ("encode_rotation_rows", "encode_rotation_rows"),
+            ("encode_store_rotation_rows", "encode_store_rotation_rows"),
             ("store_rotation_rows", "store_rotation_rows"),
             ("store_rotated_window_rows", "store_rotated_window_rows"),
             ("store_rotated_window_values", "store_rotated_window_values"),
@@ -198,6 +199,28 @@ def encode_rotation_rows(
         rows, encoder, eps, plan, features
     )
     return features
+
+
+def encode_store_rotation_rows(
+    *,
+    rows: torch.Tensor,
+    encoder: torch.Tensor,
+    eps: float,
+    selection: torch.Tensor,
+    plan: torch.Tensor,
+    locations: torch.Tensor,
+    values: torch.Tensor,
+    bitmap: torch.Tensor,
+    scales: torch.Tensor,
+) -> None:
+    """Write a decode step's rotation-mask packed rows from their latents, in one launch.
+
+    Stores what `encode_rotation_rows` then `store_rotation_rows` store, with
+    one location per row. Arguments are as in those two functions.
+    """
+    _jit_packed_rows_store_module().encode_store_rotation_rows(
+        rows, encoder, eps, selection, plan, locations, values, bitmap, scales
+    )
 
 
 def store_rotation_rows(

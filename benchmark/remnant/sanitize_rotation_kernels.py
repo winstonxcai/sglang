@@ -90,15 +90,18 @@ def store_rows(*, keep: int, rows: int, generator: torch.Generator) -> tuple[tor
     locations[5::17] = pages * PAGE + 3
     plan = _cuda(words)
     selection = _cuda(torch.rand(512, generator=generator) + 0.5)
-    features = packed_rows.encode_rotation_rows(
-        rows=_cuda(torch.randn((rows, 512), generator=generator)),
-        encoder=_cuda(torch.randn((512, 512), generator=generator) / 512**0.5), eps=EPS, plan=plan,
-    )
+    latents = _cuda(torch.randn((rows, 512), generator=generator))
+    encoder = _cuda(torch.randn((512, 512), generator=generator) / 512**0.5)
+    features = packed_rows.encode_rotation_rows(rows=latents, encoder=encoder, eps=EPS, plan=plan)
     for decode, dtype in ((True, torch.int64), (False, torch.int32)):
         packed_rows.store_rotation_rows(
             features=features, selection=selection, plan=plan, locations=_cuda(locations.to(dtype)),
             decode=decode, values=planes[0], bitmap=planes[1], scales=planes[2],
         )
+    packed_rows.encode_store_rotation_rows(
+        rows=latents, encoder=encoder, eps=EPS, selection=selection, plan=plan,
+        locations=_cuda(locations.to(torch.int32)), values=planes[0], bitmap=planes[1], scales=planes[2],
+    )
     if not planes[1].cpu().any():
         raise SystemExit(f"store_rotation_rows wrote no row at keep {keep}")
     return planes
@@ -147,6 +150,7 @@ CASES = {
     "store_rotated_window_rows": write_window,
     "store_rotated_window_values": write_window,
     "encode_rotation_rows": store_rows,
+    "encode_store_rotation_rows": store_rows,
     "store_rotation_rows": store_rows,
     "expand_packed_rows": expand_rows,
     "decode_packed_rows": decode_rows,

@@ -18,7 +18,7 @@ from sglang.kernels.ops.attention.dsv4 import (
 )
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
 from sglang.kernels.ops.attention.dsv4.packed_rows import (
-    encode_rotation_rows,
+    encode_store_rotation_rows,
     store_rotation_rows,
 )
 from sglang.srt import remnant as _sg_lr
@@ -73,24 +73,30 @@ def _store_rotation_mask_rows(
 ) -> None:
     """Write packed rows under a rotation mask."""
     values, bitmap, scales = buffers
-    decode = bool(plan.is_decode)
     words = plan[1].view(torch.int32)
-    if decode:
-        # A decode step has few rows: one launch, eight blocks a row.
-        features = encode_rotation_rows(
-            rows=latent, encoder=encoder, eps=eps, plan=words
+    if bool(plan.is_decode):
+        # A decode step has few rows: one cluster launch computes and stores them.
+        encode_store_rotation_rows(
+            rows=latent,
+            encoder=encoder,
+            eps=eps,
+            selection=selection,
+            plan=words,
+            locations=out_loc,
+            values=values,
+            bitmap=bitmap,
+            scales=scales,
         )
-    else:
-        # A prefill chunk has thousands of rows; one GEMM computes their
-        # features, where the kernel would multiply row by row.
-        mean = latent.square().mean(dim=-1, keepdim=True)
-        features = (latent * torch.rsqrt(mean + eps)) @ encoder
+        return
+    # A prefill chunk has thousands of rows; one GEMM computes their features.
+    mean = latent.square().mean(dim=-1, keepdim=True)
+    features = (latent * torch.rsqrt(mean + eps)) @ encoder
     store_rotation_rows(
         features=features,
         selection=selection,
         plan=words,
         locations=out_loc,
-        decode=decode,
+        decode=False,
         values=values,
         bitmap=bitmap,
         scales=scales,

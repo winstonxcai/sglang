@@ -49,7 +49,7 @@ def test_compressor_routes_store(phase, mode, keep_count):
     fused = mock.Mock()
     encoder = torch.eye(dim) * 2.0 if mode == "rotation" else None
     with (
-        mock.patch.object(module, "encode_rotation_rows") as encode,
+        mock.patch.object(module, "encode_store_rotation_rows") as encode,
         mock.patch.object(module, "store_rotation_rows") as rotation,
         mock.patch.object(remnant, "packed_enabled", return_value=mode != "native"),
         mock.patch.object(module, "compress_forward", return_value=latent),
@@ -81,20 +81,22 @@ def test_compressor_routes_store(phase, mode, keep_count):
             mask_selection=None if encoder is None else torch.ones(dim),
         )
         if mode == "rotation":
-            # Decode computes features in a launch of its own; prefill with a GEMM.
-            call = rotation.call_args.kwargs
-            rotation.assert_called_once()
-            assert call["decode"] == (phase == "decode")
-            assert torch.equal(call["plan"], plan[1].view(torch.int32))
+            # Decode computes and stores in one launch; prefill uses a GEMM first.
             if phase == "decode":
+                rotation.assert_not_called()
+                call = encode.call_args.kwargs
                 encode.assert_called_once()
-                assert encode.call_args.kwargs["rows"] is latent
-                assert encode.call_args.kwargs["encoder"] is encoder
-                assert call["features"] is encode.return_value
+                assert call["rows"] is latent
+                assert call["encoder"] is encoder
+                assert call["locations"] is not None
             else:
                 encode.assert_not_called()
+                call = rotation.call_args.kwargs
+                rotation.assert_called_once()
+                assert call["decode"] is False
                 rms = latent.square().mean(-1, keepdim=True).add(1e-5).sqrt()
                 torch.testing.assert_close(call["features"], 2.0 * latent / rms)
+            assert torch.equal(call["plan"], plan[1].view(torch.int32))
             fused.assert_not_called()
             native.assert_not_called()
             pool.set_rope_freqs.assert_called_once()

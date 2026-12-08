@@ -1,17 +1,21 @@
 // Author: Winston Cai.
 // Rotation-mask writer of DeepSeek V4 packed C4 rows: the K largest biased
 // features of a row, rescaled to the row's energy, as E4M3 with UE8M0 scales.
-// A decode step computes the features in a launch of its own.
+// A decode step computes, selects and packs in one cluster launch.
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
+#include <sgl_kernel/mbarrier.cuh>
+#include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/utils.cuh>
 
 #include <sgl_kernel/deepseek_v4/rotation_tile.cuh>
 
 #include <tvm/ffi/container/tensor.h>
 
+#include <algorithm>
 #include <cmath>
+#include <cooperative_groups.h>
 #include <cstdint>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -169,7 +173,333 @@ __global__ __launch_bounds__(kDim) void store_rotation_rows_kernel(const __grid_
   if (kept) p.values[slot * p.keep + rank] = __nv_fp8_e4m3(ldexpf(value, -exponent)).__x;
 }
 
+// ===== Fused decode write: features, selection and packing in one launch =====
+
+// A cluster's blocks split the 448 encoder rows; each reads one contiguous slice.
+constexpr int kClusterBlocks = 16;
+constexpr int kSliceRows = tile::kNope / kClusterBlocks;
+constexpr int kSliceQuads = tile::kNope / 4;
+constexpr int kRowGroups = 4;
+constexpr uint32_t kSliceBytes = kSliceRows * tile::kNope * sizeof(float);
+static_assert(kSliceRows * kClusterBlocks == tile::kNope && kSliceQuads * kRowGroups <= kDim);
+
+struct FusedParams {
+  const float* rows;       // [rows, 512] latents before RMSNorm
+  const float* encoder;    // [512, 512] as in FeatureParams
+  const float* selection;  // [512] exp(score bias)
+  const int32_t* plan;     // [rows, 4] decode plan words
+  const void* locations;   // [rows] int32 or int64 destination slots
+  uint8_t* values;
+  uint64_t* bitmap;
+  uint8_t* scales;
+  int64_t row_count, slots;
+  int32_t keep;
+  float eps;
+};
+
+struct SelectScratch {
+  uint32_t histogram[2][256];
+  uint32_t pick[2];  // The chosen digit and how many keys of it to keep.
+  uint32_t ties[16];
+};
+
+// Whether this thread's score is among the `keep` largest, ties to the lower
+// coordinate. Four 8-bit radix rounds; histogram[0] must be zero on entry.
+__device__ __forceinline__ bool radix_among_largest(uint32_t score, int keep, SelectScratch& s) {
+  const int d = threadIdx.x, lane = d & 31, warp = d / 32;
+  uint32_t prefix = 0, need = keep;
+#pragma unroll
+  for (int round = 0; round < 4; ++round) {
+    const int shift = 24 - 8 * round;
+    uint32_t* histogram = s.histogram[round & 1];
+    const bool active = round == 0 || (score >> (shift + 8)) == (prefix >> (shift + 8));
+    const uint32_t digit = (score >> shift) & 255u;
+    const uint32_t peers = __match_any_sync(0xffffffffu, active ? digit : 256u);
+    if (active && lane == __ffs(peers) - 1) atomicAdd(histogram + digit, __popc(peers));
+    // The other buffer was last read before the previous round's second barrier.
+    if (d < 256) s.histogram[(round + 1) & 1][d] = 0;
+    __syncthreads();
+    if (warp == 0) {
+      uint32_t counts[8], total = 0;
+#pragma unroll
+      for (int j = 0; j < 8; ++j)
+        total += counts[j] = histogram[255 - 8 * lane - j];
+      uint32_t above = total;
+#pragma unroll
+      for (int offset = 1; offset < 32; offset *= 2) {
+        const uint32_t before = __shfl_up_sync(0xffffffffu, above, offset);
+        if (lane >= offset) above += before;
+      }
+      above -= total;
+      if (above < need && above + total >= need) {
+        bool found = false;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          if (!found && above + counts[j] >= need) {
+            s.pick[0] = 255 - 8 * lane - j, s.pick[1] = need - above, found = true;
+          }
+          above += counts[j];
+        }
+      }
+    }
+    __syncthreads();
+    prefix |= s.pick[0] << shift;
+    need = s.pick[1];
+  }
+  const bool equal = score == prefix;
+  const uint32_t equals = __ballot_sync(0xffffffffu, equal);
+  if (lane == 0) s.ties[warp] = __popc(equals);
+  __syncthreads();
+  uint32_t tie = __popc(equals & ((1u << lane) - 1u));
+  for (int i = 0; i < warp; ++i)
+    tie += s.ties[i];
+  return score > prefix || (equal && tie < need);
+}
+
+__device__ __forceinline__ void cluster_arrive() {
+  asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
+}
+
+__device__ __forceinline__ void cluster_wait() {
+  asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
+}
+
+__device__ __forceinline__ void bulk_load(void* destination, const void* source, uint32_t bytes, uint64_t* barrier) {
+  asm volatile(
+      "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];" ::"r"(
+          device::ptx::to_shared(destination)),
+      "l"(source),
+      "r"(bytes),
+      "r"(device::ptx::to_shared(barrier))
+      : "memory");
+}
+
+// A cluster of 16 blocks writes `Rows` decode rows. Block b multiplies encoder
+// rows 28b..28b+27 into partial features of every row; block r < Rows then sums
+// row r's partials over the cluster and packs it as store_rotation_rows_kernel does.
+template <int Rows, typename Location>
+__global__ __launch_bounds__(kDim, 1) void encode_store_rotation_rows_kernel(const __grid_constant__ FusedParams p) {
+  extern __shared__ __align__(128) float slice[];  // [kSliceRows, 448] encoder rows
+  __shared__ float inputs[Rows][kSliceRows];
+  __shared__ float partial[Rows][tile::kNope];
+  __shared__ __align__(8) uint64_t loaded;
+  __shared__ float squares[16];
+  __shared__ SelectScratch select;
+  __shared__ float2 energies[16];
+  __shared__ uint32_t halves[16];
+  __shared__ float maxima[16];
+
+  namespace cg = cooperative_groups;
+  const cg::cluster_group cluster = cg::this_cluster();
+  const int rank = static_cast<int>(cluster.block_rank());
+  const int64_t first = static_cast<int64_t>(blockIdx.x / kClusterBlocks) * Rows;
+  const int d = threadIdx.x, lane = d & 31, warp = d / 32;
+  const int base = rank * kSliceRows;
+
+  if (d == 0) {
+    device::ptx::mbar_init(&loaded, 1);
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+  }
+  __syncthreads();
+  if (d == 0) {
+    device::ptx::mbar_arrive_expect_tx(&loaded, kSliceBytes);
+    for (int k = 0; k < kSliceRows; ++k)
+      bulk_load(slice + k * tile::kNope, p.encoder + static_cast<int64_t>(base + k) * kDim, tile::kNope * 4, &loaded);
+  }
+  if (d < Rows * kSliceRows) {
+    const int r = d / kSliceRows;
+    const int64_t row = first + r;
+    inputs[r][d % kSliceRows] = row < p.row_count ? p.rows[row * kDim + base + d % kSliceRows] : 0.f;
+  }
+  const int64_t own = first + rank;
+  const bool owns = rank < Rows && own < p.row_count;
+  const float x = owns ? p.rows[own * kDim + d] : 0.f;
+  float square = x * x;
+#pragma unroll
+  for (int offset = 16; offset; offset /= 2)
+    square += __shfl_xor_sync(0xffffffffu, square, offset);
+  if (lane == 0) squares[warp] = square;
+  if (d < 256) select.histogram[0][d] = 0;
+  __syncthreads();
+  device::ptx::mbar_wait_parity(&loaded, 0);
+
+  if (d < kSliceQuads * kRowGroups) {
+    constexpr int kPerThread = (Rows + kRowGroups - 1) / kRowGroups;
+    const int quad = d % kSliceQuads, group = d / kSliceQuads;
+    float4 sums[kPerThread];
+#pragma unroll
+    for (int i = 0; i < kPerThread; ++i)
+      sums[i] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int k = 0; k < kSliceRows; ++k) {
+      const float4 w = reinterpret_cast<const float4*>(slice)[k * kSliceQuads + quad];
+#pragma unroll
+      for (int i = 0; i < kPerThread; ++i) {
+        const int r = group + i * kRowGroups;
+        if (r < Rows) {
+          const float value = inputs[r][k];
+          sums[i].x = fmaf(value, w.x, sums[i].x);
+          sums[i].y = fmaf(value, w.y, sums[i].y);
+          sums[i].z = fmaf(value, w.z, sums[i].z);
+          sums[i].w = fmaf(value, w.w, sums[i].w);
+        }
+      }
+    }
+#pragma unroll
+    for (int i = 0; i < kPerThread; ++i) {
+      const int r = group + i * kRowGroups;
+      if (r < Rows) reinterpret_cast<float4*>(partial[r])[quad] = sums[i];
+    }
+  }
+  cluster.sync();
+
+  float feature = 0.f;
+  if (owns) {
+    float total = 0.f;
+#pragma unroll
+    for (int i = 0; i < 16; ++i)
+      total += squares[i];
+    const float scale = rsqrtf(total / kDim + p.eps);
+    if (d < tile::kNope) {
+      float sum = 0.f;
+#pragma unroll
+      for (int b = 0; b < kClusterBlocks; ++b)
+        sum += cluster.map_shared_rank(&partial[rank][0], b)[d];
+      feature = sum * scale;
+    } else {
+      feature = x * scale * __ldg(p.encoder + static_cast<int64_t>(d) * kDim + d);
+    }
+  }
+  // Peers may leave once every block has read their partials.
+  cluster_arrive();
+
+  const int seq = owns ? p.plan[own * 4] : -1;
+  const int64_t slot = seq >= 0 && !(seq & 3) ? static_cast<int64_t>(static_cast<const Location*>(p.locations)[own]) : -1;
+  if (slot >= 0 && slot < p.slots) {
+    const float score = fabsf(feature) * p.selection[d];
+    const bool kept = radix_among_largest(__float_as_uint(score), p.keep, select);
+
+    const uint32_t bits = __ballot_sync(0xffffffffu, kept);
+    const float energy = feature * feature;
+    float2 sums = {energy, kept ? energy : 0.f};
+#pragma unroll
+    for (int offset = 16; offset; offset /= 2) {
+      sums.x += __shfl_down_sync(0xffffffffu, sums.x, offset);
+      sums.y += __shfl_down_sync(0xffffffffu, sums.y, offset);
+    }
+    if (lane == 0) halves[warp] = __brev(bits), energies[warp] = sums;
+    __syncthreads();
+    if (d < kWords) p.bitmap[slot * kWords + d] = (static_cast<uint64_t>(halves[2 * d]) << 32) | halves[2 * d + 1];
+    int rank_in_row = __popc(bits & ((1u << lane) - 1u));
+    float total = 0.f, retained = 0.f;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      if (i < warp) rank_in_row += __popc(halves[i]);
+      total += energies[i].x, retained += energies[i].y;
+    }
+    const float gain = sqrtf((total + kEnergyEps) / (retained + kEnergyEps));
+    const float value = kept ? __bfloat162float(__float2bfloat16_rn(feature * gain)) : 0.f;
+
+    float maximum = fabsf(value);
+#pragma unroll
+    for (int offset = 16; offset; offset /= 2)
+      maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, offset));
+    if (lane == 0) maxima[warp] = maximum;
+    __syncthreads();
+    maximum = fmaxf(maxima[d / 64 * 2], maxima[d / 64 * 2 + 1]);
+    const float group_scale = __fdiv_rn(fmaxf(maximum, 1.e-4f), 448.f);
+    int exponent;
+    const float mantissa = frexpf(group_scale, &exponent);
+    exponent -= mantissa == .5f;
+    if (!(d & 63)) p.scales[slot * kWords + d / 64] = static_cast<uint8_t>(exponent + 127);
+    if (kept) p.values[slot * p.keep + rank_in_row] = __nv_fp8_e4m3(ldexpf(value, -exponent)).__x;
+  }
+  cluster_wait();
+}
+
+// Rows a cluster writes: as few as keep every row's cluster on the GPU at once.
+template <typename Location, int Rows = 1>
+void launch_encode_store(const FusedParams& params, int64_t rows, int clusters, DLDevice device) {
+  if constexpr (Rows < 16) {
+    if ((rows + Rows - 1) / Rows > clusters) return launch_encode_store<Location, Rows * 2>(params, rows, clusters, device);
+  }
+  const auto kernel = encode_store_rotation_rows_kernel<Rows, Location>;
+  [[maybe_unused]] static const bool ready = [kernel] {
+    host::RuntimeDeviceCheck(cudaFuncSetAttribute(kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
+    host::RuntimeDeviceCheck(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSliceBytes));
+    return true;
+  }();
+  const auto blocks = static_cast<uint32_t>((rows + Rows - 1) / Rows * kClusterBlocks);
+  host::LaunchKernel(blocks, kDim, device, kSliceBytes).enable_cluster(dim3{kClusterBlocks, 1, 1})(kernel, params);
+}
+
 }  // namespace deepseek_v4::packed_store
+
+/// \brief Write a decode step's rotation-mask packed C4 rows from their latents in one launch.
+///
+/// Computes the features of `encode_rotation_rows` and stores them as
+/// `store_rotation_rows` does, with a cluster of 16 blocks per group of rows.
+/// Arguments are as in those two functions, with one location per row.
+void encode_store_rotation_rows(
+    tvm::ffi::TensorView rows,
+    tvm::ffi::TensorView encoder,
+    double eps,
+    tvm::ffi::TensorView selection,
+    tvm::ffi::TensorView plan,
+    tvm::ffi::TensorView locations,
+    tvm::ffi::TensorView values,
+    tvm::ffi::TensorView bitmap,
+    tvm::ffi::TensorView scales) {
+  using namespace host;
+  namespace store = deepseek_v4::packed_store;
+
+  auto N = SymbolicSize{"rows"};
+  auto P = SymbolicSize{"pages"};
+  auto S = SymbolicSize{"page_size"};
+  auto K = SymbolicSize{"keep"};
+  auto location_dtype = SymbolicDType{};
+  auto device_ = SymbolicDevice{};
+  device_.set_options<kDLCUDA>();
+
+  TensorMatcher({N, store::kDim}).with_dtype<float>().with_device(device_).verify(rows);
+  TensorMatcher({store::kDim, store::kDim})
+      .with_dtype<float>()
+      .with_device(device_)
+      .ensure_alignment(16)
+      .verify(encoder);
+  TensorMatcher({store::kDim}).with_dtype<float>().with_device(device_).verify(selection);
+  TensorMatcher({N, 4}).with_dtype<int32_t>().with_device(device_).verify(plan);
+  TensorMatcher({N}).with_dtype<int32_t, int64_t>(location_dtype).with_device(device_).verify(locations);
+  TensorMatcher({P, S, K}).with_dtype<uint8_t>().with_device(device_).verify(values);
+  TensorMatcher({P, S, store::kWords}).with_dtype<uint64_t>().with_device(device_).verify(bitmap);
+  TensorMatcher({P, S, store::kWords}).with_dtype<uint8_t>().with_device(device_).verify(scales);
+  RuntimeCheck(std::isfinite(eps) && eps > 0, "RMSNorm epsilon must be positive and finite");
+  const int64_t keep = K.unwrap();
+  RuntimeCheck(keep >= 64 && keep <= 448 && keep % 64 == 0, "keep must be a multiple of 64 in 64..448, got ", keep);
+  if (N.unwrap() == 0) return;
+
+  const auto params = store::FusedParams{
+      .rows = static_cast<const float*>(rows.data_ptr()),
+      .encoder = static_cast<const float*>(encoder.data_ptr()),
+      .selection = static_cast<const float*>(selection.data_ptr()),
+      .plan = static_cast<const int32_t*>(plan.data_ptr()),
+      .locations = locations.data_ptr(),
+      .values = static_cast<uint8_t*>(values.data_ptr()),
+      .bitmap = static_cast<uint64_t*>(bitmap.data_ptr()),
+      .scales = static_cast<uint8_t*>(scales.data_ptr()),
+      .row_count = N.unwrap(),
+      .slots = P.unwrap() * S.unwrap(),
+      .keep = static_cast<int32_t>(keep),
+      .eps = static_cast<float>(eps),
+  };
+  const auto device = device_.unwrap();
+  const int clusters = std::max(1, static_cast<int>(runtime::get_sm_count(device.device_id)) / store::kClusterBlocks);
+  if (location_dtype.is_type<int32_t>()) {
+    store::launch_encode_store<int32_t>(params, N.unwrap(), clusters, device);
+  } else {
+    store::launch_encode_store<int64_t>(params, N.unwrap(), clusters, device);
+  }
+}
 
 /// \brief Features of a decode step's latent rows under a rotation mask.
 ///
