@@ -26,13 +26,16 @@ with the tensor-core readers from the CPU-built library named by
 compressed-row cases compare the baseline store, the top-magnitude 256 store
 and the rotation writer at 64, 128 and 192 kept features. Its window cases
 write one row per token into pages of 128 and compare the stock fused write
-with the rotation layer's norm, rotation and store. The mask is a synthetic
-near-orthogonal rotation, and each path is checked against its Torch reference
-before timing. Inputs are fixed and replayed, so L2 is warm. In serving the
-1 MB encoder is cold at each layer's write, which this suite does not measure.
-The suite reports costs and has no timing judge. Its kernels load through the
-JIT cache, so build them on CPU first and set `SGLANG_CRASH_ON_JIT_COMPILE=1`
-on the GPU worker.
+with the rotation layer's write. The mask is a synthetic near-orthogonal
+rotation, and each path is checked against its Torch reference before timing.
+In serving a layer's 1 MB encoder and decoder are out of L2 when it writes, so
+a decode case replays 256 writes in one graph, each rotation write with its own
+copy of the matrix, and reports the time of one write. A replay's fixed cost
+is spread over those writes, so every path reads lower than in a replay of one
+write. Rows and destinations are fixed, so they stay warm, as do all inputs of
+a prefill case. The suite reports costs and has no timing judge. Its kernels
+load through the JIT cache, so build them on CPU first and set
+`SGLANG_CRASH_ON_JIT_COMPILE=1` on the GPU worker.
 
 From this SGLang checkout run `python -m pytest -q test/registered/unit/test_glm5_mla_cache_format.py`
 before compiling. Existing timing receipts retain their recorded mode names

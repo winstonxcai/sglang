@@ -518,7 +518,8 @@ def verify_prefill_profile_launches(mode, profile):
             export(remnant_launches + ["unpack_cache_kernel"])
 
 
-def test_prefill_timing_preserves_variant_configuration_and_pairing():
+@pytest.mark.parametrize("writes", [1, 4])
+def test_prefill_timing_preserves_variant_configuration_and_pairing(writes):
     import ast
     import random
     from types import SimpleNamespace
@@ -532,7 +533,12 @@ def test_prefill_timing_preserves_variant_configuration_and_pairing():
     configure = Mock()
     ops = [
         SimpleNamespace(
-            key=key, mode=mode, keep_count=count, call=lambda v=v: v, validate=Mock()
+            key=key,
+            mode=mode,
+            keep_count=count,
+            call=lambda v=v: v,
+            validate=Mock(),
+            writes=writes,
         )
         for key, mode, count, v in (
             ("baseline", "baseline", 256, 1.0),
@@ -566,10 +572,16 @@ def test_prefill_timing_preserves_variant_configuration_and_pairing():
         repeats=100, prefill_repeats=20, warmup=0, rounds=2, seed=cases.SEED
     )
     result = namespace["time_case"](cases.PrefillReadCase(64, 4096, 8), ops, args)
-    assert result["paths"]["packed192"]["samples"] == [2.0, 2.0]
+    # A call that does several writes is timed as one of them, over as many writes.
+    assert result["paths"]["packed192"]["samples"] == [2.0 / writes, 2.0 / writes]
+    assert result["repeats"] == 20 // writes
+    assert result.get("writes_per_call", 1) == writes
     assert result["paired_ratios"]["packed192_over_baseline"]["mean"] == 2.0
     assert ("remnant", 192) in [c.args for c in configure.call_args_list]
     assert all(op.validate.call_count == 2 for op in ops)
+    ops[0].writes += 1
+    with pytest.raises(ValueError, match="equally many writes"):
+        namespace["time_case"](cases.PrefillReadCase(64, 4096, 8), ops, args)
 
 
 def test_prefill_traffic_requires_reads_writes_hits_and_launch_coverage():
@@ -1782,6 +1794,7 @@ def test_single_mode_benchmark_timing(mode):
         call=lambda: 3.0,
         validate=Mock(),
         validate_output=None,
+        writes=1,
     )
     namespace = dict(
         Operation=object,

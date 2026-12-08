@@ -49,6 +49,7 @@ from sglang.benchmark.remnant.cases import (
     RESULT_SCHEMA_VERSION,
     ROTATION_KEEP_COUNTS,
     ROTATION_STORE_PROTOCOL,
+    ROTATION_WEIGHT_BANKS,
     UPSTREAM_FLASHMLA_SHA,
     WINDOW_PAGE_SIZE,
     DecodeCase,
@@ -83,7 +84,10 @@ from sglang.kernels.ops.attention.dsv4.compress import (
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
 from sglang.kernels.ops.attention.dsv4.packed_rows import DECODE_PARTIAL, decode_splits
 from sglang.srt.layers.attention.dsv4.compressor_v2 import _store_rotation_mask_rows
-from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
+    ROTATED_WINDOW_KERNEL_MAX_ROWS,
+    DeepSeekV4TokenToKVPool,
+)
 from sglang.srt.remnant.fold import write_encoder
 from sglang.srt.remnant.reference import (
     _ue8m0_quantize,
@@ -302,10 +306,23 @@ class Operation:
     keep_count: int = 256
     label: str | None = None
     validate_output: Callable | None = None
+    # Writes one call performs; timing reports one of them.
+    writes: int = 1
 
     @property
     def key(self) -> str:
         return self.label or self.mode
+
+
+def repeated(call: Callable, times: int) -> Callable:
+    """`call` run `times` times, returning its last output."""
+
+    def run():
+        for _ in range(times):
+            output = call()
+        return output
+
+    return run
 
 
 def check_baseline_storage(storage, x, weight, positions, freqs, name, destinations=None):
@@ -894,6 +911,8 @@ def rotation_mask(seed: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     decoder = torch.linalg.qr(
         torch.randn(448, 448, generator=generator, dtype=torch.float64)
     )[0].float()
+    # QR returns a transposed view; a loaded profile's decoder is row-major.
+    decoder = decoder.contiguous()
     encoder = decoder.T + 0.02 * torch.randn(448, 448, generator=generator)
     bias = 0.5 * torch.randn(512, generator=generator)
     return encoder.cuda(), decoder.cuda(), bias.cuda()
@@ -924,19 +943,30 @@ def rotation_store_operations(case: StoreCase, seed: int) -> tuple[list[Operatio
     encoder, _, bias = rotation_mask(case_seed(case, seed))
     matrix = write_encoder(encoder=encoder, norm_weight=weight)
     selection = bias.exp()
+    # Decode computes features in a launch of its own; prefill uses a GEMM.
+    kernels = ("store_rotation_rows_kernel",)
+    if case.phase == "decode":
+        kernels = ("encode_rotation_rows_kernel", *kernels)
+    # A decode step reads every layer's weights between two writes of one layer,
+    # so a timed decode write takes the encoder from a different copy each time.
+    banks = ROTATION_WEIGHT_BANKS if case.phase == "decode" else 1
+    matrices = [matrix] + [matrix.clone() for _ in range(banks - 1)]
+    for op in operations:
+        op.call, op.writes = repeated(op.call, banks), banks
     for count in ROTATION_KEEP_COUNTS:
         buffers = packed_storage(case.rows, count)
 
         def call(buffers=buffers):
-            _store_rotation_mask_rows(
-                latent=x,
-                eps=EPS,
-                plan=metadata,
-                out_loc=loc,
-                encoder=matrix,
-                selection=selection,
-                buffers=buffers,
-            )
+            for bank in matrices:
+                _store_rotation_mask_rows(
+                    latent=x,
+                    eps=EPS,
+                    plan=metadata,
+                    out_loc=loc,
+                    encoder=bank,
+                    selection=selection,
+                    buffers=buffers,
+                )
             return buffers
 
         def validate(count=count, call=call, buffers=buffers):
@@ -953,11 +983,12 @@ def rotation_store_operations(case: StoreCase, seed: int) -> tuple[list[Operatio
             Operation(
                 "remnant",
                 call,
-                (x, weight, metadata, loc, matrix, selection, buffers),
+                (x, weight, metadata, loc, matrices, selection, buffers),
                 validate,
-                ("store_rotation_rows_kernel",),
+                kernels,
                 count,
                 f"rotation{count}",
+                writes=banks,
             )
         )
     identity["path_layouts"] = {
@@ -968,8 +999,9 @@ def rotation_store_operations(case: StoreCase, seed: int) -> tuple[list[Operatio
         }
         for count in ROTATION_KEEP_COUNTS
     }
-    # Fixed inputs are rewritten every repeat, so L2 holds them and the encoder.
-    identity["cache_state"] = "warm"
+    # A prefill chunk is timed warm: its rows and host launches bound it.
+    identity["cache_state"] = "cold weights" if banks > 1 else "warm"
+    identity["weight_banks"] = banks
     return operations, identity
 
 
@@ -1007,20 +1039,26 @@ def window_store_operations(case: StoreCase, seed: int) -> tuple[list[Operation]
     normed = row * torch.rsqrt(row.square().mean(-1, keepdim=True) + EPS) * weight.float()
     keys = rotate_tail(normed, positions, freqs)
     operations = []
+    # As for compressed rows: a timed decode write takes a cold decoder.
+    banks = ROTATION_WEIGHT_BANKS if case.phase == "decode" else 1
     for key, basis in (("baseline", None), ("rotation", decoder)):
         storage = baseline_storage(case.rows, WINDOW_PAGE_SIZE)
-        pool = window_pool(storage, basis)
+        if basis is None:
+            pools = [window_pool(storage, None)] * banks
+        else:
+            pools = [window_pool(storage, basis.clone()) for _ in range(banks)]
 
-        def call(pool=pool, storage=storage):
-            pool.set_swa_key_buffer_radix_fused_norm_rope(
-                layer_id=0,
-                swa_loc=loc,
-                kv=kv,
-                kv_weight=weight,
-                eps=EPS,
-                freqs_cis=freqs,
-                positions=positions,
-            )
+        def call(pools=pools, storage=storage):
+            for pool in pools:
+                pool.set_swa_key_buffer_radix_fused_norm_rope(
+                    layer_id=0,
+                    swa_loc=loc,
+                    kv=kv,
+                    kv_weight=weight,
+                    eps=EPS,
+                    freqs_cis=freqs,
+                    positions=positions,
+                )
             return storage
 
         def validate(key=key, basis=basis, call=call, storage=storage):
@@ -1029,18 +1067,21 @@ def window_store_operations(case: StoreCase, seed: int) -> tuple[list[Operation]
 
         validate()
         kernels = (
-            ("fused_norm_rope", "fused_store_flashmla_cache")
-            if key == "rotation"
-            else ("fused_k_norm_rope_flashmla",)
+            ("fused_k_norm_rope_flashmla",)
+            if key == "baseline"
+            else ("store_rotated_window_rows_kernel",)
+            if case.rows <= ROTATED_WINDOW_KERNEL_MAX_ROWS
+            else ("fused_norm_rope", "store_rotated_window_values_kernel")
         )
         operations.append(
             Operation(
                 "baseline" if key == "baseline" else "remnant",
                 call,
-                (kv, weight, positions, loc, freqs, decoder, storage),
+                (kv, weight, positions, loc, freqs, pools, storage),
                 validate,
                 kernels,
                 label=key,
+                writes=banks,
             )
         )
     return operations, {
@@ -1054,10 +1095,11 @@ def window_store_operations(case: StoreCase, seed: int) -> tuple[list[Operation]
             key: {"implementation": text, "record_bytes": 584, "packed_keep_count": 512}
             for key, text in (
                 ("baseline", "stock fused norm, RoPE and store"),
-                ("rotation", "norm and RoPE, rotation, then store"),
+                ("rotation", "one launch for a decode batch, else norm, GEMM and store"),
             )
         },
-        "cache_state": "warm",
+        "cache_state": "cold weights" if banks > 1 else "warm",
+        "weight_banks": banks,
     }
 
 
@@ -1354,7 +1396,12 @@ def capture(op: Operation, warmup: int) -> tuple[torch.cuda.CUDAGraph, object]:
 
 def time_case(case, operations: list[Operation], args) -> dict:
     graph_mode = isinstance(case, DecodeCase) or case.phase == "decode"
-    repeats = args.repeats if graph_mode else args.prefill_repeats
+    writes = {op.writes for op in operations}
+    if len(writes) != 1:
+        raise ValueError("the operations of a case must perform equally many writes")
+    writes = writes.pop()
+    # A sample still covers about the requested number of writes.
+    repeats = max(1, (args.repeats if graph_mode else args.prefill_repeats) // writes)
     calls, retained = {}, []
     for op in operations:
         op.validate()
@@ -1374,7 +1421,7 @@ def time_case(case, operations: list[Operation], args) -> dict:
         case_seed(case, args.seed),
         repeats,
         before=lambda key: configure(by_key[key].mode, by_key[key].keep_count),
-        sample=measure,
+        sample=lambda call, count: measure(call, count) / writes,
     )
     for op in operations:
         op.validate()
@@ -1384,6 +1431,7 @@ def time_case(case, operations: list[Operation], args) -> dict:
     return {
         "execution": "cuda_graph" if graph_mode else "eager",
         "repeats": repeats,
+        **({"writes_per_call": writes} if writes > 1 else {}),
         "paths": {m: summary(v) for m, v in samples.items()},
         "paired_ratios": paired_ratios(samples),
     }

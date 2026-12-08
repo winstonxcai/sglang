@@ -18,7 +18,7 @@ from pathlib import Path
 
 PROTOCOL = "remnant-shared-cache-v3"
 PREFILL_PROTOCOL = "remnant-packed-prefill-v3"
-ROTATION_STORE_PROTOCOL = "remnant-rotation-store-v1"
+ROTATION_STORE_PROTOCOL = "remnant-rotation-store-v2"
 FP4_DECODE_PROTOCOL = "remnant-v41-shared-cache-v3"
 RESULT_SCHEMA_VERSION = 3
 PREFILL_BACKEND = "flashmla"
@@ -36,6 +36,9 @@ PREFILL_READERS = ("scalar", "expand")
 # scalar: remnant_attention. tensor: the packed-row WGMMA decode, 16 heads at most.
 DECODE_READERS = ("scalar", "tensor")
 ROTATION_KEEP_COUNTS = (64, 128, 192)  # The K a rotation-mask profile serves.
+# Copies of a rotation layer's 1 MB matrices that a timed decode write takes in
+# turn; 256 MB pass through the 50 MB L2 of an H100 between two uses of one.
+ROTATION_WEIGHT_BANKS = 256
 WINDOW_PAGE_SIZE = 128  # Window (SWA) rows per page, as PrefillReadCase reads them.
 DECODE_TENSOR_MAX_HEADS = 16
 
