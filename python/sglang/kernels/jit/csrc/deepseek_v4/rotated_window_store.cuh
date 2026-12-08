@@ -166,6 +166,9 @@ __global__ __launch_bounds__(kThreads, 1) void store_rotated_window_rows_kernel(
     } else {
       cluster::cluster_wait();
     }
+    // Only a later group needs every inbox emptied before this block arrives.
+    const bool more = first + static_cast<int64_t>(clusters) * Tokens < p.tokens;
+    if (!more) cluster::cluster_arrive();
 
     if (rank < Tokens) device::ptx::mbar_wait_parity(&gathered, phase);
     const bool stores = slot >= 0 && slot < p.slots;
@@ -176,11 +179,12 @@ __global__ __launch_bounds__(kThreads, 1) void store_rotated_window_rows_kernel(
       for (int b = 0; b < cluster::kBlocks; ++b)
         value += inbox[b][t];
     }
-    __syncthreads();
-    // The inbox is read; the next group's partials may land once this block arrives.
-    if (t == 0 && rank < Tokens && first + static_cast<int64_t>(clusters) * Tokens < p.tokens)
-      device::ptx::mbar_arrive_expect_tx(&gathered, sizeof(inbox));
-    cluster::cluster_arrive();
+    if (more) {
+      __syncthreads();
+      // The inbox is read; the next group's partials may land once this block arrives.
+      if (t == 0 && rank < Tokens) device::ptx::mbar_arrive_expect_tx(&gathered, sizeof(inbox));
+      cluster::cluster_arrive();
+    }
 
     if (stores && tail) {
       const float real = __bfloat162float(__float2bfloat16_rn(raw_tail.x * factor * tail_weight.x));
