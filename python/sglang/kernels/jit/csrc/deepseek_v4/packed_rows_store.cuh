@@ -196,26 +196,50 @@ struct FusedParams {
   float eps;
 };
 
-// As among_largest over the 31 bits of a non-negative float score, stopping once exactly `keep`
-// are at or above the threshold; remaining ties go to the lower coordinate.
-__device__ __forceinline__ bool score_among_largest(uint32_t score, int keep, uint32_t* ties) {
+struct SelectScratch {
+  uint32_t counts[2][16][16];  // [step parity][warp][candidate] keys at or above a candidate.
+  uint32_t ties[16];
+};
+
+// Whether this thread's non-negative float score is among the `keep` largest,
+// ties to the lower coordinate. Fixes four bits of the threshold per barrier: each
+// warp counts its scores above 15 candidates, then each lane sums one candidate.
+__device__ __forceinline__ bool score_among_largest(uint32_t score, int keep, SelectScratch& s) {
   const int d = threadIdx.x, lane = d & 31, warp = d / 32;
   uint32_t threshold = 0;
-  for (int bit = 30; bit >= 0; --bit) {
-    const uint32_t candidate = threshold | (1u << bit);
-    const int count = __syncthreads_count(score >= candidate);
-    if (count >= keep) threshold = candidate;
+#pragma unroll
+  for (int step = 0; step < 8; ++step) {
+    const int width = step < 7 ? 4 : 3;  // 31 bits: seven nibbles, then three bits.
+    const int shift = 27 - 4 * step + (step < 7 ? 0 : 1);
+    uint32_t mine = 0;
+#pragma unroll
+    for (int c = 1; c < (1 << width); ++c) {
+      const uint32_t above = __popc(__ballot_sync(0xffffffffu, score >= (threshold | (c << shift))));
+      if (lane == c) mine = above;
+    }
+    if (lane < 16) s.counts[step & 1][warp][lane] = mine;
+    __syncthreads();
+    uint32_t total = 0;
+    if (lane >= 1 && lane < (1 << width)) {
+#pragma unroll
+      for (int w = 0; w < 16; ++w)
+        total += s.counts[step & 1][w][lane];
+    }
+    // Counts fall as the candidate rises, so the passing candidates are 1..best.
+    const uint32_t passing = __ballot_sync(0xffffffffu, total >= static_cast<uint32_t>(keep));
+    const int best = passing ? 31 - __clz(passing) : 0;
+    threshold |= static_cast<uint32_t>(best) << shift;
     // Exactly `keep` scores at or above: no lower bit or tie can change the set.
-    if (count == keep) return score >= candidate;
+    if (best && __shfl_sync(0xffffffffu, total, best) == static_cast<uint32_t>(keep)) return score >= threshold;
   }
   const int need = keep - __syncthreads_count(score > threshold);
   const bool equal = score == threshold;
   const uint32_t equals = __ballot_sync(0xffffffffu, equal);
-  if (lane == 0) ties[warp] = __popc(equals);
+  if (lane == 0) s.ties[warp] = __popc(equals);
   __syncthreads();
   int tie = __popc(equals & ((1u << lane) - 1u));
   for (int i = 0; i < warp; ++i)
-    tie += ties[i];
+    tie += s.ties[i];
   return score > threshold || (equal && tie < need);
 }
 
@@ -266,7 +290,7 @@ __global__ __launch_bounds__(kDim, 1) void encode_store_rotation_rows_kernel(con
   __shared__ __align__(16) float inbox[kClusterBlocks][tile::kNope];  // Partials of this block's row.
   __shared__ __align__(8) uint64_t loaded, gathered;
   __shared__ float squares[16];
-  __shared__ uint32_t ties[16];
+  __shared__ SelectScratch select;
   __shared__ float2 energies[16];
   __shared__ uint32_t halves[16];
   __shared__ float maxima[16];
@@ -372,7 +396,7 @@ __global__ __launch_bounds__(kDim, 1) void encode_store_rotation_rows_kernel(con
 
   if (slot >= 0 && slot < p.slots) {
     const float score = fabsf(feature) * bias;
-    const bool kept = score_among_largest(__float_as_uint(score), p.keep, ties);
+    const bool kept = score_among_largest(__float_as_uint(score), p.keep, select);
 
     const uint32_t bits = __ballot_sync(0xffffffffu, kept);
     const float energy = feature * feature;
