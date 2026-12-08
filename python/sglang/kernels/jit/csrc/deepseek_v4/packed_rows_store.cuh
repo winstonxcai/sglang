@@ -6,7 +6,6 @@
 #include <sgl_kernel/utils.h>
 
 #include <sgl_kernel/mbarrier.cuh>
-#include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/utils.cuh>
 
 #include <sgl_kernel/deepseek_v4/rotation_tile.cuh>
@@ -417,20 +416,46 @@ __global__ __launch_bounds__(kDim, 1) void encode_store_rotation_rows_kernel(con
   cluster_wait();
 }
 
-// Rows a cluster writes: as few as keep every row's cluster on the GPU at once.
-template <typename Location, int Rows = 1>
-void launch_encode_store(const FusedParams& params, int64_t rows, int clusters, DLDevice device) {
-  if constexpr (Rows < 16) {
-    if ((rows + Rows - 1) / Rows > clusters) return launch_encode_store<Location, Rows * 2>(params, rows, clusters, device);
-  }
+template <int Rows, typename Location>
+auto prepared_kernel() {
   const auto kernel = encode_store_rotation_rows_kernel<Rows, Location>;
   [[maybe_unused]] static const bool ready = [kernel] {
     host::RuntimeDeviceCheck(cudaFuncSetAttribute(kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
     host::RuntimeDeviceCheck(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSliceBytes));
     return true;
   }();
+  return kernel;
+}
+
+// Clusters of 16 the GPU holds at once; fewer than SMs / 16 where a GPC is short of 16 SMs.
+template <typename Location>
+int resident_clusters() {
+  static const int clusters = [] {
+    cudaLaunchAttribute attribute = {};
+    attribute.id = cudaLaunchAttributeClusterDimension;
+    attribute.val.clusterDim = {kClusterBlocks, 1, 1};
+    cudaLaunchConfig_t config = {};
+    config.gridDim = dim3{kClusterBlocks, 1, 1};
+    config.blockDim = dim3{kDim, 1, 1};
+    config.dynamicSmemBytes = kSliceBytes;
+    config.attrs = &attribute;
+    config.numAttrs = 1;
+    int count = 0;
+    host::RuntimeDeviceCheck(cudaOccupancyMaxActiveClusters(&count, prepared_kernel<16, Location>(), &config));
+    return std::max(count, 1);
+  }();
+  return clusters;
+}
+
+// Rows a cluster writes: as few as keep every row's cluster on the GPU at once.
+template <typename Location, int Rows = 1>
+void launch_encode_store(const FusedParams& params, int64_t rows, int clusters, DLDevice device) {
+  if constexpr (Rows < 16) {
+    if ((rows + Rows - 1) / Rows > clusters) return launch_encode_store<Location, Rows * 2>(params, rows, clusters, device);
+  }
   const auto blocks = static_cast<uint32_t>((rows + Rows - 1) / Rows * kClusterBlocks);
-  host::LaunchKernel(blocks, kDim, device, kSliceBytes).enable_cluster(dim3{kClusterBlocks, 1, 1})(kernel, params);
+  host::LaunchKernel(blocks, kDim, device, kSliceBytes)
+      .enable_cluster(dim3{kClusterBlocks, 1, 1})(prepared_kernel<Rows, Location>(), params);
 }
 
 }  // namespace deepseek_v4::packed_store
@@ -493,11 +518,10 @@ void encode_store_rotation_rows(
       .eps = static_cast<float>(eps),
   };
   const auto device = device_.unwrap();
-  const int clusters = std::max(1, static_cast<int>(runtime::get_sm_count(device.device_id)) / store::kClusterBlocks);
   if (location_dtype.is_type<int32_t>()) {
-    store::launch_encode_store<int32_t>(params, N.unwrap(), clusters, device);
+    store::launch_encode_store<int32_t>(params, N.unwrap(), store::resident_clusters<int32_t>(), device);
   } else {
-    store::launch_encode_store<int64_t>(params, N.unwrap(), clusters, device);
+    store::launch_encode_store<int64_t>(params, N.unwrap(), store::resident_clusters<int64_t>(), device);
   }
 }
 
