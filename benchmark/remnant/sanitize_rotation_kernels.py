@@ -163,8 +163,9 @@ def main(argv: list[str] | None = None) -> None:
     for keep in (int(count) for count in args.keep_counts.split(",")):
         planes = store_rows(keep=keep, rows=3 * PAGE - 5, generator=generator)
         expand_rows(planes=planes, generator=generator)
-        # An H100 runs two decode blocks per SM: 4 queries split, 300 do not.
-        for queries, heads, sink in ((4, 16, True), (300, 16, False), (3, 8, True)):
+        # 4 queries split and 300 do not; past 16 heads the pipelined wide block runs.
+        for queries, heads, sink in ((4, 16, True), (300, 16, False), (3, 8, True), (4, 64, True),
+                                     (300, 64, False), (3, 40, True)):
             decode_rows(planes=planes, window=window, queries=queries, heads=heads, sink=sink,
                         generator=generator)
     torch.cuda.synchronize()
