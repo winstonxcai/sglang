@@ -197,7 +197,7 @@ struct FusedParams {
 };
 
 struct SelectScratch {
-  __align__(16) uint32_t histogram[4][256];  // One per radix round, so no round waits to clear one.
+  uint32_t histogram[4][256];  // One per radix round, so no round waits to clear one.
   uint32_t ties[16];
 };
 
@@ -205,14 +205,10 @@ struct SelectScratch {
 // this round, and how many of its keys to keep.
 __device__ __forceinline__ void pick_digit(const uint32_t* histogram, uint32_t& digit, uint32_t& need, uint32_t& count) {
   const int lane = threadIdx.x & 31;
-  // Two 16-byte loads a lane: scalar loads at a stride of 8 words conflict 8 ways.
-  const uint4 high = reinterpret_cast<const uint4*>(histogram)[63 - 2 * lane];
-  const uint4 low = reinterpret_cast<const uint4*>(histogram)[62 - 2 * lane];
-  const uint32_t counts[8] = {high.w, high.z, high.y, high.x, low.w, low.z, low.y, low.x};
-  uint32_t total = 0;
+  uint32_t counts[8], total = 0;
 #pragma unroll
   for (int j = 0; j < 8; ++j)
-    total += counts[j];
+    total += counts[j] = histogram[255 - 8 * lane - j];
   uint32_t above = total;
 #pragma unroll
   for (int offset = 1; offset < 32; offset *= 2) {
