@@ -125,7 +125,7 @@ __global__ __launch_bounds__(kDim) void encode_rotation_rows_kernel(const __grid
 
 // One block per row and one thread per coordinate. A row that the plan skips,
 // or whose destination is out of range, writes nothing.
-template <typename Location>
+template <typename Location, int Stop = 0>
 __global__ __launch_bounds__(kDim) void store_rotation_rows_kernel(const __grid_constant__ Params p) {
   const int64_t row = blockIdx.x;
   const int d = threadIdx.x;
@@ -139,17 +139,29 @@ __global__ __launch_bounds__(kDim) void store_rotation_rows_kernel(const __grid_
   __shared__ uint32_t halves[16];
 
   const float feature = p.features[row * kDim + d];
+  if constexpr (Stop == 1) {
+    if (feature == 12345.f) p.values[0] = 1;
+    return;
+  }
 
   // Ties keep the lower coordinate, as the stable descending sort of the reference does.
   const float score = fabsf(feature) * p.selection[d];
   const uint64_t key = (static_cast<uint64_t>(__float_as_uint(score)) << 9) | static_cast<uint64_t>(kDim - 1 - d);
   const bool kept = among_largest(key, p.keep);
+  if constexpr (Stop == 2) {
+    if (kept && feature == 12345.f) p.values[0] = 1;
+    return;
+  }
   const int rank = compact_rank(kept, halves, p.bitmap + slot * kWords);
 
   const float energy = feature * feature;
   const float total = block_sum(energy, scratch);
   const float retained = block_sum(kept ? energy : 0.f, scratch);
   const float gain = sqrtf((total + kEnergyEps) / (retained + kEnergyEps));
+  if constexpr (Stop == 3) {
+    if (gain == 12345.f && rank == 7) p.values[0] = 1;
+    return;
+  }
   const float value = kept ? __bfloat162float(__float2bfloat16_rn(feature * gain)) : 0.f;
 
   // A 64-coordinate scale group is two warps: each takes its maximum, then the pair's.
@@ -289,6 +301,10 @@ void store_rotation_rows(
   if (location_dtype.is_type<int32_t>()) {
     LaunchKernel(blocks, store::kDim, device)(store::store_rotation_rows_kernel<int32_t>, params);
   } else {
+    // Scratch ablation: each stage alone, then the full write.
+    LaunchKernel(blocks, store::kDim, device)(store::store_rotation_rows_kernel<int64_t, 1>, params);
+    LaunchKernel(blocks, store::kDim, device)(store::store_rotation_rows_kernel<int64_t, 2>, params);
+    LaunchKernel(blocks, store::kDim, device)(store::store_rotation_rows_kernel<int64_t, 3>, params);
     LaunchKernel(blocks, store::kDim, device)(store::store_rotation_rows_kernel<int64_t>, params);
   }
 }
