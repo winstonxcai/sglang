@@ -106,15 +106,30 @@ __global__ __launch_bounds__(kThreads, 1) void store_rotated_window_rows_kernel(
   const float slice_weight = t < Tokens * cluster::kSliceRows
       ? __bfloat162float(p.weight[base + t % cluster::kSliceRows])
       : 0.f;
+  const float2 tail_weight = t >= kNope && t < kNope + (kDim - kNope) / 2
+      ? float2{__bfloat162float(p.weight[2 * t - kNope]), __bfloat162float(p.weight[2 * t - kNope + 1])}
+      : float2{0.f, 0.f};
   asm volatile("griddepcontrol.wait;" ::: "memory");
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 
-  // Warp w finds row w's RMSNorm factor.
+  // Every row read is issued here, so the block waits on one round trip.
+  const int r_in = t / cluster::kSliceRows, k_in = t % cluster::kSliceRows;
+  const bool has_input = t < Tokens * cluster::kSliceRows && first + r_in < p.tokens;
+  const float raw_input = has_input ? __bfloat162float(p.rows[(first + r_in) * p.row_stride + base + k_in]) : 0.f;
+  const int64_t token = first + rank;
+  const bool owns = rank < Tokens && token < p.tokens;
+  const int64_t slot = owns ? index_at(p.locations, p.wide_locations, token) : -1;
+  const int pair = t - kNope;
+  const bool tail = owns && pair >= 0 && pair < (kDim - kNope) / 2;
+  const int64_t position = tail ? index_at(p.positions, p.wide_positions, token) : 0;
+  const bf16_t* tail_values = p.rows + token * p.row_stride + kNope + 2 * pair;
+  const float2 raw_tail =
+      tail ? float2{__bfloat162float(tail_values[0]), __bfloat162float(tail_values[1])} : float2{0.f, 0.f};
+  // Warp w finds row w's RMSNorm factor; rows may be strided, so loads stay scalar.
   if (warp < Tokens) {
-    const int64_t token = first + warp;
     float sum = 0.f;
-    if (token < p.tokens) {
-      const bf16_t* row = p.rows + token * p.row_stride;
+    if (first + warp < p.tokens) {
+      const bf16_t* row = p.rows + (first + warp) * p.row_stride;
 #pragma unroll
       for (int i = 0; i < kDim / 32; ++i) {
         const float x = __bfloat162float(row[lane + 32 * i]);
@@ -126,16 +141,11 @@ __global__ __launch_bounds__(kThreads, 1) void store_rotated_window_rows_kernel(
       sum += __shfl_xor_sync(0xffffffffu, sum, offset);
     if (lane == 0) factors[warp] = device::math::rsqrt(sum / kDim + p.eps);
   }
+  const float2 freq = tail ? reinterpret_cast<const float2*>(p.freqs + position * (kDim - kNope))[pair] : float2{0.f, 0.f};
   __syncthreads();
   // Rounded to BF16, as the two-launch path rounds its normed rows.
-  if (t < Tokens * cluster::kSliceRows) {
-    const int r = t / cluster::kSliceRows, k = t % cluster::kSliceRows;
-    const int64_t token = first + r;
-    inputs[r][k] = token < p.tokens
-        ? __bfloat162float(__float2bfloat16_rn(
-              __bfloat162float(p.rows[token * p.row_stride + base + k]) * factors[r] * slice_weight))
-        : 0.f;
-  }
+  if (t < Tokens * cluster::kSliceRows)
+    inputs[r_in][k_in] = has_input ? __bfloat162float(__float2bfloat16_rn(raw_input * factors[r_in] * slice_weight)) : 0.f;
   __syncthreads();
   device::ptx::mbar_wait_parity(&loaded, 0);
 
@@ -150,20 +160,12 @@ __global__ __launch_bounds__(kThreads, 1) void store_rotated_window_rows_kernel(
   // Every block stays until each row's block holds all of its partials.
   cluster::cluster_arrive();
 
-  const int64_t token = first + rank;
-  const int64_t slot = rank < Tokens && token < p.tokens ? index_at(p.locations, p.wide_locations, token) : -1;
   if (slot >= 0 && slot < p.slots) {
     const Row row = row_at(p.cache, slot, p.page_bits, p.page_bytes);
     if (t >= kNope) {
-      if (t < kNope + (kDim - kNope) / 2) {
-        const int pair = t - kNope;
-        const int64_t position = index_at(p.positions, p.wide_positions, token);
-        const float2 freq = reinterpret_cast<const float2*>(p.freqs + position * (kDim - kNope))[pair];
-        const bf16x2_t raw = reinterpret_cast<const bf16x2_t*>(p.rows + token * p.row_stride + kNope)[pair];
-        const float real = __bfloat162float(__float2bfloat16_rn(__low2float(raw) * factors[rank] *
-                                                                __bfloat162float(p.weight[kNope + 2 * pair])));
-        const float imag = __bfloat162float(__float2bfloat16_rn(__high2float(raw) * factors[rank] *
-                                                                __bfloat162float(p.weight[kNope + 2 * pair + 1])));
+      if (tail) {
+        const float real = __bfloat162float(__float2bfloat16_rn(raw_tail.x * factors[rank] * tail_weight.x));
+        const float imag = __bfloat162float(__float2bfloat16_rn(raw_tail.y * factors[rank] * tail_weight.y));
         reinterpret_cast<bf16x2_t*>(row.data + kNope)[pair] =
             __floats2bfloat162_rn(real * freq.x - imag * freq.y, real * freq.y + imag * freq.x);
       }
