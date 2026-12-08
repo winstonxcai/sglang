@@ -345,6 +345,21 @@ def test_build_directory_entries_are_dropped(tmp_path):
     assert [entry.relpath for entry in entries] == [str(outside)]
 
 
+def test_build_directory_behind_a_symlink_is_still_dropped(tmp_path):
+    """A cache dir reached through a symlink, as a Modal volume mount is, must not record its own units.
+
+    Dependencies are resolved before the comparison; an unresolved build dir let the
+    generated unit through, it vanished on publish, and no leaf ever validated again.
+    """
+    real = tmp_path / "volume"
+    (tmp_path / "mount").symlink_to(real, target_is_directory=True)
+    build_dir = tmp_path / "mount" / "build"
+    generated = _write(build_dir / "cuda.cu", "// generated")
+    outside = _write(tmp_path / "real.h", "// real")
+    entries = cache._to_entries(dependencies=[generated, outside], build_dir=build_dir)
+    assert [entry.relpath for entry in entries] == [str(outside.resolve())]
+
+
 def test_publish_loses_the_race_gracefully(tmp_path):
     """Two processes building identical content: the loser adopts the winner's leaf."""
     winner = tmp_path / "leaf"

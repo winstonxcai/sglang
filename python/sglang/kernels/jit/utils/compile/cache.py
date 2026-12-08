@@ -475,13 +475,15 @@ def _to_entries(
     inputs ``build_key`` covers.
     """
     seen: Dict[Tuple[str, str], _DepEntry] = {}
+    # Dependencies are resolved, so the build dir must be too; a mounted volume is a symlink.
+    resolved_build_dir = build_dir.resolve()
     for candidate in dependencies:
         path = (
             candidate.resolve()
             if candidate.is_absolute()
             else (build_dir / candidate).resolve()
         )
-        if path.is_relative_to(build_dir) or not path.is_file():
+        if path.is_relative_to(resolved_build_dir) or not path.is_file():
             continue
         digest = _file_digest(path)
         if digest is None:
