@@ -50,6 +50,7 @@ def _jit_packed_rows_store_module() -> Module:
             "deepseek_v4/rotated_window_store.cuh",
         ],
         cuda_wrappers=[
+            ("encode_rotation_rows", "encode_rotation_rows"),
             ("store_rotation_rows", "store_rotation_rows"),
             ("store_rotated_window_rows", "store_rotated_window_rows"),
             ("store_rotated_window_values", "store_rotated_window_values"),
@@ -175,12 +176,32 @@ def decode_packed_rows(
     return out, lse
 
 
+def encode_rotation_rows(
+    *, rows: torch.Tensor, encoder: torch.Tensor, eps: float, plan: torch.Tensor
+) -> torch.Tensor:
+    """Features of a decode step's latent rows under a rotation mask, in one launch.
+
+    Returns float32 ``[rows, 512]`` with ``rmsnorm(row) @ encoder`` for each row
+    whose sequence length is a multiple of 4. `store_rotation_rows` skips the
+    other rows, whose features stay uninitialized.
+
+    * ``rows``: float32 ``[rows, 512]`` latents before RMSNorm.
+    * ``encoder``: float32 ``[512, 512]``, the norm weight folded into its rows;
+      the 64 RoPE coordinates must be diagonal.
+    * ``eps``: RMSNorm epsilon.
+    * ``plan``: int32 ``[rows, 4]`` decode plan words.
+    """
+    features = torch.empty_like(rows)
+    _jit_packed_rows_store_module().encode_rotation_rows(
+        rows, encoder, eps, plan, features
+    )
+    return features
+
+
 def store_rotation_rows(
     *,
-    rows: torch.Tensor,
-    encoder: torch.Tensor | None,
+    features: torch.Tensor,
     selection: torch.Tensor,
-    eps: float,
     plan: torch.Tensor,
     locations: torch.Tensor,
     decode: bool,
@@ -194,19 +215,15 @@ def store_rotation_rows(
     ties to the lower coordinate, scaled so the kept energy equals the row's,
     then rounded to BF16 and stored as E4M3 with one UE8M0 scale per 64.
 
-    * ``rows``: float32 ``[rows, 512]``. Latents before RMSNorm when ``encoder``
-      is given, else features.
-    * ``encoder``: float32 ``[512, 512]`` or None. Features are
-      ``rmsnorm(row) @ encoder``, the norm weight folded into its rows.
+    * ``features``: float32 ``[rows, 512]``.
     * ``selection``: float32 ``[512]``, exp of the score bias.
-    * ``eps``: RMSNorm epsilon; used only with ``encoder``.
     * ``plan``: int32 ``[rows, 4]`` compressor plan words.
     * ``locations``: int32 or int64 destination slots. A decode plan has exactly
       one per row; a prefill plan indexes them. A negative slot skips its row.
     * ``values``, ``bitmap``, ``scales``: as in `expand_packed_rows`.
     """
     _jit_packed_rows_store_module().store_rotation_rows(
-        rows, encoder, selection, eps, plan, locations, decode, values, bitmap, scales
+        features, selection, plan, locations, decode, values, bitmap, scales
     )
 
 

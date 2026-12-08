@@ -294,7 +294,7 @@ def assert_stored_values_match(written, expected):
     ],
 )
 def test_rotation_mask_rows_match_the_reference(count, phase, layout):
-    """Decode multiplies by the encoder in the kernel; prefill hands it one GEMM's features."""
+    """Decode computes features in a launch of its own; prefill with one GEMM."""
     torch.manual_seed(20261208)
     x = torch.randn((2048, 512), device="cuda")
     x *= torch.randn((2048, 1), device="cuda").exp()
