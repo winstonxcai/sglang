@@ -59,9 +59,11 @@ from sglang.benchmark.remnant.cases import (
     benchmark_modes,
     case_seed,
     case_suite,
+    decode_banks,
     matrix_digest,
     padded_native_heads as cases_padded_heads,
     paired_ratios,
+    parse_keep_counts,
     parse_prefill_keep_counts,
     parser,
     prefill_path_layouts,
@@ -306,8 +308,8 @@ class Operation:
     keep_count: int = 256
     label: str | None = None
     validate_output: Callable | None = None
-    # Writes one call performs; timing reports one of them.
-    writes: int = 1
+    # Kernel calls one `call` performs, over rotating copies; timing reports one of them.
+    inner_calls: int = 1
 
     @property
     def key(self) -> str:
@@ -577,8 +579,15 @@ def decode_operations(
     keep_count: int = 256,
     modes: tuple[str, ...] | None = None,
     reader: str = "scalar",
+    keep_counts: tuple[int, ...] = (),
 ) -> tuple[list[Operation], dict]:
     modes = benchmark_modes(keep_count, None if modes is None else ",".join(modes))
+    # (mode, count, label): `keep_counts` times the packed mode once per count.
+    paths = [
+        (mode, count, f"packed{count}" if keep_counts and mode != "baseline" else None)
+        for mode in modes
+        for count in ((keep_count,) if mode == "baseline" else keep_counts or (keep_count,))
+    ]
     rows = case.batch * case.topk
     rng = torch.Generator(device="cuda").manual_seed(case_seed(case, seed))
     x = torch.randn((rows, 512), device="cuda", generator=rng, dtype=torch.float32)
@@ -628,26 +637,39 @@ def decode_operations(
     check_baseline_storage(
         baseline_cache, x, weight, raw_rows * 4, freqs, case.name + "/baseline"
     )
-    caches = {}
-    for mode in modes:
+    # Keyed like the operations: the mode, or packed<count> under `keep_counts`.
+    caches, matched = {}, {}
+    for mode, count, label in paths:
         if mode == "baseline":
             continue
-        configure(mode, keep_count)
-        caches[mode] = packed_storage(rows, keep_count)
-        packed_write(mode, x, weight, metadata, loc, caches[mode])
-    matched = None
-    for mode, cache in caches.items():
-        buffers = tuple(t.flatten(0, 1)[:rows] for t in cache)
-        mask = topmag_keep_mask(x, keep_count / 512)
-        expected = pack_rows_ref(x, mask, weight, EPS, keep_count=keep_count)
+        key = label or mode
+        configure(mode, count)
+        caches[key] = packed_storage(rows, count)
+        packed_write(mode, x, weight, metadata, loc, caches[key])
+        buffers = tuple(t.flatten(0, 1)[:rows] for t in caches[key])
+        mask = topmag_keep_mask(x, count / 512)
+        expected = pack_rows_ref(x, mask, weight, EPS, keep_count=count)
         assert torch.equal(buffers[1], expected[1]), (
-            f"{case.name}/{mode}: selection differs"
+            f"{case.name}/{key}: selection differs"
         )
         decoded = unpack_rows_ref(*buffers)
         check_fp8_storage(
-            decoded, buffers[2], x, weight, EPS, case.name + "/" + mode, mask
+            decoded, buffers[2], x, weight, EPS, case.name + "/" + key, mask
         )
-        matched = rotate_tail(decoded, raw_rows * 4, freqs)
+        matched[key] = rotate_tail(decoded, raw_rows * 4, freqs)
+    banks = decode_banks(
+        case, min(584 if mode == "baseline" else count + 72 for mode, count, _ in paths)
+    )
+    # Bank 0 is the checked storage; the others are byte copies of it.
+    spare = range(banks - 1)
+    swa_banks = [swa_storage] + [swa_storage.clone() for _ in spare]
+    baseline_banks = [baseline_cache] + [
+        baseline_cache.clone() for _ in (spare if "baseline" in modes else ())
+    ]
+    cache_banks = {
+        key: [cache] + [tuple(t.clone() for t in cache) for _ in spare]
+        for key, cache in caches.items()
+    }
     operations = []
     native_q, _, real_heads = native_query(q)
     freqs_real = torch.view_as_real(freqs)
@@ -657,11 +679,14 @@ def decode_operations(
         width=case.topk,
         sm_count=torch.cuda.get_device_properties(0).multi_processor_count,
     )
-    for mode in modes:
-        configure(mode, keep_count)
+    for mode, count, label in paths:
+        configure(mode, count)
         mla_meta = flash_mla.get_mla_metadata()[0]
         tensor = mode == "remnant" and reader == "tensor"
-        def call(mode=mode, mla_meta=mla_meta, tensor=tensor):
+        key = label or mode
+
+        def read(bank, mode=mode, count=count, key=key, mla_meta=mla_meta, tensor=tensor):
+            window = baseline_view(swa_banks[bank])
             if tensor:
                 out = torch.empty_like(q)
                 lse = torch.empty((case.batch, case.heads, 1), device="cuda")
@@ -671,20 +696,20 @@ def decode_operations(
                         (case.batch, tensor_splits, case.heads, DECODE_PARTIAL), device="cuda"
                     )
                 PACKED_ROWS_MODULE.packed_rows_decode(
-                    out, lse, partials, q, baseline_view(swa_storage), swa_indices, swa_lengths,
-                    *caches[mode], physical, raw, lengths, freqs_real, None, 512**-0.5,
+                    out, lse, partials, q, window, swa_indices, swa_lengths,
+                    *cache_banks[key][bank], physical, raw, lengths, freqs_real, None, 512**-0.5,
                 )
                 return out, lse
             if mode == "remnant":
                 return flash_mla.remnant_attention(
-                    q, baseline_view(swa_storage), swa_indices, swa_lengths, physical, lengths,
-                    *caches[mode], raw, torch.view_as_real(freqs), None, 512**-0.5, keep_count,
+                    q, window, swa_indices, swa_lengths, physical, lengths,
+                    *cache_banks[key][bank], raw, torch.view_as_real(freqs), None, 512**-0.5, count,
                 )
             if real_heads is not None:
                 native_q[..., :real_heads, :].copy_(q)
             out, lse = flash_mla.flash_mla_with_kvcache(
                 native_q,
-                baseline_view(swa_storage),
+                window,
                 None,
                 None,
                 512,
@@ -695,18 +720,27 @@ def decode_operations(
                 topk_length=swa_lengths,
                 extra_topk_length=lengths,
                 extra_indices_in_kvcache=physical,
-                extra_k_cache=baseline_view(baseline_cache),
+                extra_k_cache=baseline_view(baseline_banks[bank]),
             )
             # Output is [B,Q,H,512] and LSE [B,H,Q].
             return (out, lse) if real_heads is None else (out[:, :, :real_heads], lse[:, :real_heads])
 
-        def reference(mode=mode):
-            dense = decode_baseline(baseline_cache)[:rows] if mode == "baseline" else matched
+        def call(read=read):
+            for bank in range(banks):
+                output = read(bank)
+            return output
+
+        def reference(mode=mode, key=key):
+            dense = decode_baseline(baseline_cache)[:rows] if mode == "baseline" else matched[key]
             return attention_reference(q, swa, dense, physical, lengths)
 
-        def validate(mode=mode, call=call, reference=reference):
-            configure(mode, keep_count)
-            check_output(call(), reference(), f"{case.name}/{mode}")
+        def validate(mode=mode, count=count, key=key, read=read, call=call, reference=reference):
+            configure(mode, count)
+            expected = reference()
+            check_output(call(), expected, f"{case.name}/{key}")
+            if banks > 1:
+                # `call` returned its last copy's output; bank 0 is the checked storage.
+                check_output(read(0), expected, f"{case.name}/{key}")
 
         kernels = ("attention_kernel",) if mode == "remnant" else ("splitkv", "combine")
         if tensor:
@@ -728,13 +762,16 @@ def decode_operations(
                     physical,
                     raw,
                     lengths,
+                    (swa_banks, baseline_banks, cache_banks),
                 ),
                 validate,
                 kernels,
-                keep_count,
+                count,
+                label,
+                inner_calls=banks,
             )
         )
-    return operations, {
+    identity = {
         "common_inputs_sha256": tensor_hash(
             dict(
                 x=x,
@@ -755,7 +792,13 @@ def decode_operations(
         "baseline_layout": "unpruned upstream layout",
         "baseline_query_heads": native_q.shape[-2],
         "page_size": PAGE_SIZE,
+        "cache_policy": case.cache_policy,
+        "buffer_banks": banks,
     }
+    if keep_counts:
+        del identity["packed_keep_count"], identity["packed_record_bytes"]
+        identity["path_layouts"] = prefill_path_layouts(keep_counts, reader)
+    return operations, identity
 
 
 def store_inputs(case: StoreCase, seed: int):
@@ -952,7 +995,7 @@ def rotation_store_operations(case: StoreCase, seed: int) -> tuple[list[Operatio
     banks = ROTATION_WEIGHT_BANKS if case.phase == "decode" else 1
     matrices = [matrix] + [matrix.clone() for _ in range(banks - 1)]
     for op in operations:
-        op.call, op.writes = repeated(op.call, banks), banks
+        op.call, op.inner_calls = repeated(op.call, banks), banks
     for count in ROTATION_KEEP_COUNTS:
         buffers = packed_storage(case.rows, count)
 
@@ -988,7 +1031,7 @@ def rotation_store_operations(case: StoreCase, seed: int) -> tuple[list[Operatio
                 kernels,
                 count,
                 f"rotation{count}",
-                writes=banks,
+                inner_calls=banks,
             )
         )
     identity["path_layouts"] = {
@@ -1081,7 +1124,7 @@ def window_store_operations(case: StoreCase, seed: int) -> tuple[list[Operation]
                 validate,
                 kernels,
                 label=key,
-                writes=banks,
+                inner_calls=banks,
             )
         )
     return operations, {
@@ -1396,12 +1439,12 @@ def capture(op: Operation, warmup: int) -> tuple[torch.cuda.CUDAGraph, object]:
 
 def time_case(case, operations: list[Operation], args) -> dict:
     graph_mode = isinstance(case, DecodeCase) or case.phase == "decode"
-    writes = {op.writes for op in operations}
-    if len(writes) != 1:
-        raise ValueError("the operations of a case must perform equally many writes")
-    writes = writes.pop()
-    # A sample still covers about the requested number of writes.
-    repeats = max(1, (args.repeats if graph_mode else args.prefill_repeats) // writes)
+    inner_calls = {op.inner_calls for op in operations}
+    if len(inner_calls) != 1:
+        raise ValueError("the operations of a case must perform equally many inner calls")
+    inner_calls = inner_calls.pop()
+    # A sample still covers about the requested number of kernel calls.
+    repeats = max(1, (args.repeats if graph_mode else args.prefill_repeats) // inner_calls)
     calls, retained = {}, []
     for op in operations:
         op.validate()
@@ -1421,7 +1464,8 @@ def time_case(case, operations: list[Operation], args) -> dict:
         case_seed(case, args.seed),
         repeats,
         before=lambda key: configure(by_key[key].mode, by_key[key].keep_count),
-        sample=lambda call, count: measure(call, count) / writes,
+        balanced=args.round_order == "balanced",
+        sample=lambda call, count: measure(call, count) / inner_calls,
     )
     for op in operations:
         op.validate()
@@ -1431,7 +1475,7 @@ def time_case(case, operations: list[Operation], args) -> dict:
     return {
         "execution": "cuda_graph" if graph_mode else "eager",
         "repeats": repeats,
-        **({"writes_per_call": writes} if writes > 1 else {}),
+        **({"inner_calls": inner_calls} if inner_calls > 1 else {}),
         "paths": {m: summary(v) for m, v in samples.items()},
         "paired_ratios": paired_ratios(samples),
     }
@@ -1704,7 +1748,10 @@ def main() -> None:
                     )
                 elif factory is decode_operations:
                     operations, identity = factory(
-                        case, args.seed, args.keep_count, modes, args.decode_reader
+                        case, args.seed, args.keep_count, modes, args.decode_reader,
+                        parse_keep_counts(args.decode_keep_counts, "--decode-keep-counts")
+                        if args.decode_keep_counts
+                        else (),
                     )
                 elif is_rotation:
                     operations, identity = factory(case, args.seed)

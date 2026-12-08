@@ -18,7 +18,7 @@ from pathlib import Path
 
 PROTOCOL = "remnant-shared-cache-v3"
 PREFILL_PROTOCOL = "remnant-packed-prefill-v3"
-ROTATION_STORE_PROTOCOL = "remnant-rotation-store-v2"
+ROTATION_STORE_PROTOCOL = "remnant-rotation-store-v3"
 FP4_DECODE_PROTOCOL = "remnant-v41-shared-cache-v3"
 RESULT_SCHEMA_VERSION = 3
 PREFILL_BACKEND = "flashmla"
@@ -50,6 +50,11 @@ def prefill_variants(keep_counts: tuple[int, ...] = PREFILL_KEEP_COUNTS) -> tupl
 PREFILL_VARIANTS = prefill_variants()
 PREFILL_STAGES = ("complete",)
 PREFILL_POLICIES = ("warm", "rotating")
+DECODE_POLICIES = ("warm", "rotating")
+ROUND_ORDERS = ("shuffled", "balanced")
+# Four times the 50 MB L2 of an H100, walked between two uses of one buffer copy.
+DECODE_ROTATING_BYTES = 200 << 20
+DECODE_MAX_BANKS = 2048  # Arbitrary; bounds a graph of the smallest decode case.
 
 
 @dataclass(frozen=True)
@@ -60,10 +65,21 @@ class DecodeCase:
     topk: int = 512
     swa_length: int = 64
     query_length: int = 1
+    cache_policy: str = "warm"
+
+    def __post_init__(self) -> None:
+        if self.cache_policy not in DECODE_POLICIES:
+            raise ValueError(f"unsupported decode case: {self}")
+
+    @property
+    def fixture_name(self) -> str:
+        # The cache policy must not change shared numerical inputs.
+        return f"h{self.heads}_b{self.batch}_k{self.topk_length}"
 
     @property
     def name(self) -> str:
-        return f"h{self.heads}_b{self.batch}_k{self.topk_length}"
+        suffix = "" if self.cache_policy == "warm" else f"_{self.cache_policy}"
+        return self.fixture_name + suffix
 
 
 @dataclass(frozen=True)
@@ -76,8 +92,8 @@ class FP4DecodeCase(DecodeCase):
     swa_page_size: int = 256
 
     @property
-    def name(self) -> str:
-        return f"v41_{super().name}_swa{self.swa_length}_p{self.swa_page_size}_g{self.global_page_size}"
+    def fixture_name(self) -> str:
+        return f"v41_{super().fixture_name}_swa{self.swa_length}_p{self.swa_page_size}_g{self.global_page_size}"
 
 
 def fp4_decode_cases() -> list[FP4DecodeCase]:
@@ -204,7 +220,10 @@ def case_seed(case: DecodeCase | StoreCase | PrefillReadCase, seed: int) -> int:
     namespace, name = (
         ("remnant-packed-prefill-v1", case.fixture_name)
         if isinstance(case, PrefillReadCase)
-        else ("remnant-shared-cache-v1", case.name)
+        else (
+            "remnant-shared-cache-v1",
+            case.fixture_name if isinstance(case, DecodeCase) else case.name,
+        )
     )
     return int.from_bytes(
         hashlib.sha256(f"{namespace}:{seed}:{name}".encode()).digest()[:4], "little"
@@ -259,11 +278,35 @@ def parse_modes(value: str) -> tuple[str, ...]:
     return result
 
 
-def parse_prefill_keep_counts(value: str) -> tuple[int, ...]:
-    result = tuple(positive_ints(value, "--prefill-keep-counts"))
+def parse_keep_counts(value: str, name: str) -> tuple[int, ...]:
+    result = tuple(positive_ints(value, name))
     if list(result) != sorted(result) or any(k not in KEEP_COUNTS for k in result):
-        raise ValueError(f"--prefill-keep-counts: ascending values from {KEEP_COUNTS}")
+        raise ValueError(f"{name}: ascending values from {KEEP_COUNTS}")
     return result
+
+
+def parse_prefill_keep_counts(value: str) -> tuple[int, ...]:
+    return parse_keep_counts(value, "--prefill-keep-counts")
+
+
+def parse_decode_policies(value: str) -> tuple[str, ...]:
+    result = tuple(value.split(","))
+    if len(set(result)) != len(result) or any(x not in DECODE_POLICIES for x in result):
+        raise ValueError(f"--decode-policies: choose unique policies from {DECODE_POLICIES}")
+    return result
+
+
+def decode_banks(case: DecodeCase, record_bytes: int) -> int:
+    """Buffer copies a decode case cycles through, given its smallest row record.
+
+    A decode step reads every other layer between two reads of one layer, so the
+    rows a serving read touches are not in L2. Warm cases keep one copy.
+    """
+    if case.cache_policy == "warm":
+        return 1
+    # A window row is a 584-byte stock record in every variant.
+    call_bytes = case.batch * (case.topk * record_bytes + case.swa_length * 584)
+    return max(4, min(DECODE_MAX_BANKS, -(-DECODE_ROTATING_BYTES // call_bytes)))
 
 
 def benchmark_modes(keep_count: int = 256, modes: str | None = None) -> tuple[str, ...]:
@@ -456,6 +499,21 @@ def parser() -> argparse.ArgumentParser:
         help="How the decode suite's remnant mode reads packed rows",
     )
     p.add_argument(
+        "--decode-keep-counts",
+        help="Time the decode suite's remnant mode once per count, as packed<count>",
+    )
+    p.add_argument(
+        "--decode-policies",
+        default="warm",
+        help="Decode buffers: warm, or rotating copies that leave the rows out of L2",
+    )
+    p.add_argument(
+        "--round-order",
+        choices=ROUND_ORDERS,
+        default="shuffled",
+        help="balanced gives each path each position equally often",
+    )
+    p.add_argument(
         "--profile-replay-id",
         help="Owning profiler identity for deterministic application replay",
     )
@@ -510,10 +568,26 @@ def selected_cases(args) -> list:
             raise ValueError(
                 f"--decode-reader tensor takes at most {DECODE_TENSOR_MAX_HEADS} heads"
             )
+    policies = parse_decode_policies(args.decode_policies)
+    if args.decode_keep_counts or policies != ("warm",):
+        if args.suite not in ("all", "decode"):
+            raise ValueError(
+                "--decode-keep-counts and --decode-policies require --suite all or decode"
+            )
+        if args.profile_mode:
+            raise ValueError("profiling takes one warm decode path")
+    if args.decode_keep_counts:
+        parse_keep_counts(args.decode_keep_counts, "--decode-keep-counts")
+        if "remnant" not in modes:
+            raise ValueError("--decode-keep-counts times the remnant mode")
     cases = []
     if args.suite in ("all", "decode"):
         cases += [
-            DecodeCase(head, batch, length) for head in h for batch in b for length in k
+            DecodeCase(head, batch, length, cache_policy=policy)
+            for head in h
+            for batch in b
+            for length in k
+            for policy in policies
         ]
     if args.suite in ("all", "store"):
         cases += store_cases()

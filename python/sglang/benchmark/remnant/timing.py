@@ -18,11 +18,13 @@ def round_orders(
         raise ValueError("Timing needs at least one path and one round")
     rng = random.Random(seed)
     if balanced:
-        if len(keys) != 2 or rounds % 2:
+        if len(keys) < 2 or rounds % len(keys):
             raise ValueError(
-                "Balanced timing requires two paths and an even round count"
+                "Balanced timing requires two or more paths and a round count they divide"
             )
-        orders = [list(keys), list(reversed(keys))] * (rounds // 2)
+        # Each path takes each position equally often.
+        rotations = [list(keys[i:] + keys[:i]) for i in range(len(keys))]
+        orders = rotations * (rounds // len(keys))
         rng.shuffle(orders)
         return orders
     orders = []

@@ -22,6 +22,19 @@ store binary with `--baseline-store-library` or set
 with the tensor-core readers from the CPU-built library named by
 `--packed-rows-library`. The decode reader takes at most 16 heads.
 
+`--decode-keep-counts 64,128,192` times the decode suite's packed mode once per
+width in the same rounds, as `packed<count>`. `--decode-policies warm,rotating`
+adds a rotating case beside each warm one. A decode step reads every other
+layer between two reads of one layer, so the rows a serving read touches are
+out of L2. A rotating case therefore replays one graph over byte copies of the
+window and row buffers, enough for the smallest variant to walk 200 MB, four
+times an H100's L2, and reports the time of one call. A replay's fixed cost
+is spread over those calls, as in the write suite. A warm case replays one
+call on fixed buffers and reads its rows from L2. `--round-order balanced`
+gives each path each position of a round equally often and needs a round count
+the paths divide. These options time outside the default matrix, which the
+timing judge still requires unchanged.
+
 `--suite rotation-store` times the writes of a rotation-mask layer. Its
 compressed-row cases compare the baseline store, the top-magnitude 256 store
 and the rotation writer at 64, 128 and 192 kept features. Its window cases

@@ -518,8 +518,11 @@ def verify_prefill_profile_launches(mode, profile):
             export(remnant_launches + ["unpack_cache_kernel"])
 
 
-@pytest.mark.parametrize("writes", [1, 4])
-def test_prefill_timing_preserves_variant_configuration_and_pairing(writes):
+@pytest.mark.parametrize("inner_calls", [1, 4])
+@pytest.mark.parametrize("round_order,rounds", [("shuffled", 2), ("balanced", 3)])
+def test_prefill_timing_preserves_variant_configuration_and_pairing(
+    inner_calls, round_order, rounds
+):
     import ast
     import random
     from types import SimpleNamespace
@@ -538,7 +541,7 @@ def test_prefill_timing_preserves_variant_configuration_and_pairing(writes):
             keep_count=count,
             call=lambda v=v: v,
             validate=Mock(),
-            writes=writes,
+            inner_calls=inner_calls,
         )
         for key, mode, count, v in (
             ("baseline", "baseline", 256, 1.0),
@@ -569,18 +572,23 @@ def test_prefill_timing_preserves_variant_configuration_and_pairing(writes):
         namespace,
     )
     args = SimpleNamespace(
-        repeats=100, prefill_repeats=20, warmup=0, rounds=2, seed=cases.SEED
+        repeats=100, prefill_repeats=20, warmup=0, rounds=rounds, seed=cases.SEED,
+        round_order=round_order,
     )
     result = namespace["time_case"](cases.PrefillReadCase(64, 4096, 8), ops, args)
-    # A call that does several writes is timed as one of them, over as many writes.
-    assert result["paths"]["packed192"]["samples"] == [2.0 / writes, 2.0 / writes]
-    assert result["repeats"] == 20 // writes
-    assert result.get("writes_per_call", 1) == writes
+    # A call that makes several kernel calls is timed as one of them, over as many.
+    assert result["paths"]["packed192"]["samples"] == [2.0 / inner_calls] * rounds
+    assert result["repeats"] == 20 // inner_calls
+    assert result.get("inner_calls", 1) == inner_calls
     assert result["paired_ratios"]["packed192_over_baseline"]["mean"] == 2.0
-    assert ("remnant", 192) in [c.args for c in configure.call_args_list]
+    timed = [c.args for c in configure.call_args_list][-3 * rounds :]
+    assert ("remnant", 192) in timed
+    if round_order == "balanced":
+        # Each path leads one round, takes the middle of one and closes one.
+        assert all(len(set(timed[position::3])) == 3 for position in range(3))
     assert all(op.validate.call_count == 2 for op in ops)
-    ops[0].writes += 1
-    with pytest.raises(ValueError, match="equally many writes"):
+    ops[0].inner_calls += 1
+    with pytest.raises(ValueError, match="equally many inner calls"):
         namespace["time_case"](cases.PrefillReadCase(64, 4096, 8), ops, args)
 
 
@@ -871,7 +879,7 @@ def test_gpu_graph_replay_changes_queries_lengths_and_selections(keep_count, ben
         captured = [benchmark.capture(op, 3) for op in ops]
         # Shared tensors retain their addresses. Duplicate selections, invalid
         # entries and partial lengths exercise reconstruction and direct reads.
-        _, q, _, _, _, _, _, physical, raw, lengths = ops[0].owned
+        _, q, _, _, _, _, _, physical, raw, lengths, _ = ops[0].owned
         q.mul_(0.75)
         physical[:, :, 1] = physical[:, :, 0]
         raw[:, :, 1] = raw[:, :, 0]
@@ -1794,7 +1802,7 @@ def test_single_mode_benchmark_timing(mode):
         call=lambda: 3.0,
         validate=Mock(),
         validate_output=None,
-        writes=1,
+        inner_calls=1,
     )
     namespace = dict(
         Operation=object,
@@ -1819,6 +1827,16 @@ def test_single_mode_benchmark_timing(mode):
 def test_balanced_timing_still_requires_two_paths():
     with pytest.raises(ValueError, match="Balanced"):
         shared_timing.round_orders(("baseline",), 30, 1, balanced=True)
+    paths = ("baseline", "packed64", "packed128", "packed192", "packed256")
+    with pytest.raises(ValueError, match="Balanced"):
+        shared_timing.round_orders(paths, 99, 1, balanced=True)
+    orders = shared_timing.round_orders(paths, 100, 1, balanced=True)
+    assert all(sorted(order) == sorted(paths) for order in orders)
+    assert all(
+        [order[position] for order in orders].count(path) == 20
+        for path in paths
+        for position in range(5)
+    )
 
 
 def test_glm_artifact_metadata_binds_verified_source_binary_and_abi(
@@ -2668,6 +2686,37 @@ def test_tensor_decode_reader_needs_decode_cases_of_sixteen_heads():
     assert cases.parser().parse_args([]).decode_reader == "scalar"
     for bad in (["--suite", "decode", "--decode-reader", "tensor"],
                 ["--suite", "prefill-read", "--heads", "16", "--decode-reader", "tensor"]):
+        with pytest.raises(ValueError):
+            cases.selected_cases(cases.parser().parse_args(bad))
+
+
+def test_decode_keep_counts_and_rotating_buffers_select_decode_cases():
+    args = cases.parser().parse_args(
+        ["--suite", "decode", "--heads", "16", "--batches", "1,64", "--decode-reader", "tensor",
+         "--decode-keep-counts", "64,128,192", "--decode-policies", "warm,rotating"])
+    selected = cases.selected_cases(args)
+    assert [c.name for c in selected] == [
+        "h16_b1_k512", "h16_b1_k512_rotating", "h16_b64_k512", "h16_b64_k512_rotating"]
+    # A policy changes the buffers a case reads, never its inputs.
+    assert cases.case_seed(selected[0], cases.SEED) == cases.case_seed(selected[1], cases.SEED)
+    assert cases.case_seed(selected[0], cases.SEED) != cases.case_seed(selected[2], cases.SEED)
+    defaults = cases.selected_cases(cases.parser().parse_args(["--suite", "decode"]))
+    assert {c.cache_policy for c in defaults} == {"warm"}
+    for case in selected:
+        banks = cases.decode_banks(case, 64 + 72)
+        if case.cache_policy == "warm":
+            assert banks == 1
+            continue
+        walked = banks * case.batch * (512 * (64 + 72) + 64 * 584)
+        # The smallest variant's copies exceed an H100's 50 MB L2 four times over.
+        assert walked >= 4 * 50 * 2**20 and 4 <= banks <= cases.DECODE_MAX_BANKS
+    for bad in (["--suite", "prefill-read", "--decode-keep-counts", "64"],
+                ["--suite", "prefill-read", "--decode-policies", "rotating"],
+                ["--suite", "decode", "--decode-keep-counts", "128,64"],
+                ["--suite", "decode", "--decode-keep-counts", "64", "--modes", "baseline"],
+                ["--suite", "decode", "--decode-policies", "cold"],
+                ["--suite", "decode", "--decode-policies", "rotating", "--profile-mode", "remnant",
+                 "--case", "h64_b8_k512_rotating"]):
         with pytest.raises(ValueError):
             cases.selected_cases(cases.parser().parse_args(bad))
 
