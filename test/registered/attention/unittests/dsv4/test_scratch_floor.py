@@ -13,6 +13,19 @@ __global__ __launch_bounds__(512, 1) void probe(const float* matrix, float* out)
   extern __shared__ __align__(128) float slice[];
   __shared__ __align__(8) uint64_t loaded;
   if (Mode == 0) { if (threadIdx.x == 0 && blockIdx.x == 0) out[0] = 1.f; return; }
+  if (Mode >= 5) {
+    if (threadIdx.x < 448) {
+      const float4 w = __ldg(reinterpret_cast<const float4*>(matrix + threadIdx.x * 448 + 4 * (blockIdx.x % 112)));
+      reinterpret_cast<float4*>(slice)[threadIdx.x] = w;
+    }
+    __syncthreads();
+    if (Mode == 6) {
+      asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
+      asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
+    }
+    if (threadIdx.x == 0 && slice[blockIdx.x] == 12345.f) out[0] = slice[1];
+    return;
+  }
   if (threadIdx.x == 0) {
     asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(smem(&loaded)));
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
@@ -68,6 +81,8 @@ void run(torch::Tensor matrix, torch::Tensor out, int64_t mode, int64_t blocks, 
       case 2: launch<2>(m, out.data_ptr<float>(), blocks, cluster, stream); break;
       case 3: launch<3>(m, out.data_ptr<float>(), blocks, cluster, stream); break;
       case 4: launch<4>(m, out.data_ptr<float>(), blocks, cluster, stream); break;
+      case 5: launch<5>(m, out.data_ptr<float>(), blocks, cluster, stream); break;
+      case 6: launch<6>(m, out.data_ptr<float>(), blocks, cluster, stream); break;
     }
   }
 }
@@ -82,7 +97,7 @@ def test_cluster_floor():
     lines = []
     for copies, label in ((1, "hot"), (200, "cold")):
         matrix = torch.randn(copies * 448 * 448, device="cuda")
-        for mode, blocks, cluster in ((0, 1, 1), (0, 64, 1), (1, 64, 1), (1, 64, 16), (2, 64, 16), (3, 16, 16), (3, 64, 16), (4, 64, 16), (3, 112, 16)):
+        for mode, blocks, cluster in ((0, 1, 1), (0, 112, 1), (3, 64, 16), (5, 112, 1), (6, 112, 8), (6, 112, 16), (6, 56, 8)):
             repeats = 200
             stream = torch.cuda.Stream()
             with torch.cuda.stream(stream):
