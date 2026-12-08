@@ -196,63 +196,23 @@ struct FusedParams {
   float eps;
 };
 
-struct SelectScratch {
-  uint32_t histogram[2][256];
-  uint32_t pick[2];  // The chosen digit and how many keys of it to keep.
-  uint32_t ties[16];
-};
-
-// Whether this thread's score is among the `keep` largest, ties to the lower
-// coordinate. Four 8-bit radix rounds; histogram[0] must be zero on entry.
-__device__ __forceinline__ bool radix_among_largest(uint32_t score, int keep, SelectScratch& s) {
+// As among_largest over the 31 bits of a non-negative float score, then ties to the lower coordinate.
+__device__ __forceinline__ bool score_among_largest(uint32_t score, int keep, uint32_t* ties) {
   const int d = threadIdx.x, lane = d & 31, warp = d / 32;
-  uint32_t prefix = 0, need = keep;
-#pragma unroll
-  for (int round = 0; round < 4; ++round) {
-    const int shift = 24 - 8 * round;
-    uint32_t* histogram = s.histogram[round & 1];
-    const bool active = round == 0 || (score >> (shift + 8)) == (prefix >> (shift + 8));
-    const uint32_t digit = (score >> shift) & 255u;
-    const uint32_t peers = __match_any_sync(0xffffffffu, active ? digit : 256u);
-    if (active && lane == __ffs(peers) - 1) atomicAdd(histogram + digit, __popc(peers));
-    // The other buffer was last read before the previous round's second barrier.
-    if (d < 256) s.histogram[(round + 1) & 1][d] = 0;
-    __syncthreads();
-    if (warp == 0) {
-      uint32_t counts[8], total = 0;
-#pragma unroll
-      for (int j = 0; j < 8; ++j)
-        total += counts[j] = histogram[255 - 8 * lane - j];
-      uint32_t above = total;
-#pragma unroll
-      for (int offset = 1; offset < 32; offset *= 2) {
-        const uint32_t before = __shfl_up_sync(0xffffffffu, above, offset);
-        if (lane >= offset) above += before;
-      }
-      above -= total;
-      if (above < need && above + total >= need) {
-        bool found = false;
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-          if (!found && above + counts[j] >= need) {
-            s.pick[0] = 255 - 8 * lane - j, s.pick[1] = need - above, found = true;
-          }
-          above += counts[j];
-        }
-      }
-    }
-    __syncthreads();
-    prefix |= s.pick[0] << shift;
-    need = s.pick[1];
+  uint32_t threshold = 0;
+  for (int bit = 30; bit >= 0; --bit) {
+    const uint32_t candidate = threshold | (1u << bit);
+    if (__syncthreads_count(score >= candidate) >= keep) threshold = candidate;
   }
-  const bool equal = score == prefix;
+  const int need = keep - __syncthreads_count(score > threshold);
+  const bool equal = score == threshold;
   const uint32_t equals = __ballot_sync(0xffffffffu, equal);
-  if (lane == 0) s.ties[warp] = __popc(equals);
+  if (lane == 0) ties[warp] = __popc(equals);
   __syncthreads();
-  uint32_t tie = __popc(equals & ((1u << lane) - 1u));
+  int tie = __popc(equals & ((1u << lane) - 1u));
   for (int i = 0; i < warp; ++i)
-    tie += s.ties[i];
-  return score > prefix || (equal && tie < need);
+    tie += ties[i];
+  return score > threshold || (equal && tie < need);
 }
 
 // Relaxed: a release here costs a full memory barrier, and nothing it would order is read across blocks.
@@ -302,7 +262,7 @@ __global__ __launch_bounds__(kDim, 1) void encode_store_rotation_rows_kernel(con
   __shared__ __align__(16) float inbox[kClusterBlocks][tile::kNope];  // Partials of this block's row.
   __shared__ __align__(8) uint64_t loaded, gathered;
   __shared__ float squares[16];
-  __shared__ SelectScratch select;
+  __shared__ uint32_t ties[16];
   __shared__ float2 energies[16];
   __shared__ uint32_t halves[16];
   __shared__ float maxima[16];
@@ -350,7 +310,6 @@ __global__ __launch_bounds__(kDim, 1) void encode_store_rotation_rows_kernel(con
   for (int offset = 16; offset; offset /= 2)
     square += __shfl_xor_sync(0xffffffffu, square, offset);
   if (lane == 0) squares[warp] = square;
-  if (d < 256) select.histogram[0][d] = 0;
   __syncthreads();
   device::ptx::mbar_wait_parity(&loaded, 0);
 
@@ -409,8 +368,7 @@ __global__ __launch_bounds__(kDim, 1) void encode_store_rotation_rows_kernel(con
 
   if (slot >= 0 && slot < p.slots) {
     const float score = fabsf(feature) * bias;
-    const uint64_t key = (static_cast<uint64_t>(__float_as_uint(score)) << 9) | static_cast<uint64_t>(kDim - 1 - d);
-    const bool kept = among_largest(key, p.keep);
+    const bool kept = score_among_largest(__float_as_uint(score), p.keep, ties);
 
     const uint32_t bits = __ballot_sync(0xffffffffu, kept);
     const float energy = feature * feature;
