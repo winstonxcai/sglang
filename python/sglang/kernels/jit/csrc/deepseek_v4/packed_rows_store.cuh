@@ -197,54 +197,60 @@ struct FusedParams {
 };
 
 struct SelectScratch {
-  uint32_t histogram[2][256];
-  uint32_t pick[2];  // The chosen digit and how many keys of it to keep.
+  uint32_t histogram[4][256];  // One per radix round, so no round waits to clear one.
   uint32_t ties[16];
 };
 
+// Every warp finds the same digit: the one holding the need-th largest key of
+// this round, and how many of its keys to keep.
+__device__ __forceinline__ void pick_digit(const uint32_t* histogram, uint32_t& digit, uint32_t& need, uint32_t& count) {
+  const int lane = threadIdx.x & 31;
+  uint32_t counts[8], total = 0;
+#pragma unroll
+  for (int j = 0; j < 8; ++j)
+    total += counts[j] = histogram[255 - 8 * lane - j];
+  uint32_t above = total;
+#pragma unroll
+  for (int offset = 1; offset < 32; offset *= 2) {
+    const uint32_t before = __shfl_up_sync(0xffffffffu, above, offset);
+    if (lane >= offset) above += before;
+  }
+  above -= total;
+  uint32_t found = 0;
+  if (above < need && above + total >= need) {
+    bool done = false;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      if (!done && above + counts[j] >= need) {
+        found = (255u - 8 * lane - j) | (need - above) << 8 | counts[j] << 18, done = true;
+      }
+      above += counts[j];
+    }
+  }
+  const int owner = __ffs(__ballot_sync(0xffffffffu, found != 0)) - 1;
+  found = __shfl_sync(0xffffffffu, found, owner);
+  digit = found & 255u, need = (found >> 8) & 1023u, count = found >> 18;
+}
+
 // Whether this thread's score is among the `keep` largest, ties to the lower
-// coordinate. Four 8-bit radix rounds; histogram[0] must be zero on entry.
+// coordinate. Four 8-bit radix rounds of one barrier each; histograms start at zero.
 __device__ __forceinline__ bool radix_among_largest(uint32_t score, int keep, SelectScratch& s) {
   const int d = threadIdx.x, lane = d & 31, warp = d / 32;
-  uint32_t prefix = 0, need = keep;
+  uint32_t prefix = 0, need = keep, count = 0;
 #pragma unroll
   for (int round = 0; round < 4; ++round) {
     const int shift = 24 - 8 * round;
-    uint32_t* histogram = s.histogram[round & 1];
     const bool active = round == 0 || (score >> (shift + 8)) == (prefix >> (shift + 8));
     const uint32_t digit = (score >> shift) & 255u;
     const uint32_t peers = __match_any_sync(0xffffffffu, active ? digit : 256u);
-    if (active && lane == __ffs(peers) - 1) atomicAdd(histogram + digit, __popc(peers));
-    // The other buffer was last read before the previous round's second barrier.
-    if (d < 256) s.histogram[(round + 1) & 1][d] = 0;
+    if (active && lane == __ffs(peers) - 1) atomicAdd(s.histogram[round] + digit, __popc(peers));
     __syncthreads();
-    if (warp == 0) {
-      uint32_t counts[8], total = 0;
-#pragma unroll
-      for (int j = 0; j < 8; ++j)
-        total += counts[j] = histogram[255 - 8 * lane - j];
-      uint32_t above = total;
-#pragma unroll
-      for (int offset = 1; offset < 32; offset *= 2) {
-        const uint32_t before = __shfl_up_sync(0xffffffffu, above, offset);
-        if (lane >= offset) above += before;
-      }
-      above -= total;
-      if (above < need && above + total >= need) {
-        bool found = false;
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-          if (!found && above + counts[j] >= need) {
-            s.pick[0] = 255 - 8 * lane - j, s.pick[1] = need - above, found = true;
-          }
-          above += counts[j];
-        }
-      }
-    }
-    __syncthreads();
-    prefix |= s.pick[0] << shift;
-    need = s.pick[1];
+    uint32_t chosen;
+    pick_digit(s.histogram[round], chosen, need, count);
+    prefix |= chosen << shift;
   }
+  // Every key equal to the threshold is kept unless there are more of them than needed.
+  if (count == need) return score >= prefix;
   const bool equal = score == prefix;
   const uint32_t equals = __ballot_sync(0xffffffffu, equal);
   if (lane == 0) s.ties[warp] = __popc(equals);
@@ -350,7 +356,8 @@ __global__ __launch_bounds__(kDim, 1) void encode_store_rotation_rows_kernel(con
   for (int offset = 16; offset; offset /= 2)
     square += __shfl_xor_sync(0xffffffffu, square, offset);
   if (lane == 0) squares[warp] = square;
-  if (d < 256) select.histogram[0][d] = 0;
+  for (int i = d; i < 4 * 256; i += kDim)
+    select.histogram[i / 256][i % 256] = 0;
   __syncthreads();
   device::ptx::mbar_wait_parity(&loaded, 0);
 
