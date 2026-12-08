@@ -224,7 +224,7 @@ __global__ __launch_bounds__(kDim, 1) void encode_store_rotation_rows_kernel(con
   extern __shared__ __align__(128) float slice[];  // [kSliceRows, 448] encoder rows
   __shared__ float inputs[Rows][kSliceRows];
   __shared__ __align__(16) float inbox[kClusterBlocks][tile::kNope];  // Partials of this block's row.
-  __shared__ __align__(8) uint64_t loaded, gathered;
+  __shared__ __align__(8) uint64_t loaded[cluster::kChunks], gathered;
   __shared__ float squares[16];
   __shared__ uint32_t ties[16];
   __shared__ float2 energies[16];
@@ -237,7 +237,8 @@ __global__ __launch_bounds__(kDim, 1) void encode_store_rotation_rows_kernel(con
   const int base = rank * kSliceRows;
 
   if (d == 0) {
-    device::ptx::mbar_init(&loaded, 1);
+    for (int c = 0; c < cluster::kChunks; ++c)
+      device::ptx::mbar_init(&loaded[c], 1);
     device::ptx::mbar_init(&gathered, 1);
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
   }
@@ -245,7 +246,7 @@ __global__ __launch_bounds__(kDim, 1) void encode_store_rotation_rows_kernel(con
   // Peers push only after this arrival, once the barriers above are initialized.
   cluster::cluster_arrive();
   if (d == 0 && rank < Rows) device::ptx::mbar_arrive_expect_tx(&gathered, sizeof(inbox));
-  if (warp == 0) cluster::load_slice(slice, p.encoder, kDim, rank, &loaded);
+  if (warp == 0) cluster::load_slice(slice, p.encoder, kDim, rank, loaded);
   // Weights only until here: with PDL the previous kernel may still be writing the rows.
   const float bias = p.selection[d];
   const float diagonal = d >= tile::kNope ? __ldg(p.encoder + static_cast<int64_t>(d) * kDim + d) : 0.f;
@@ -269,11 +270,10 @@ __global__ __launch_bounds__(kDim, 1) void encode_store_rotation_rows_kernel(con
     square += __shfl_xor_sync(0xffffffffu, square, offset);
   if (lane == 0) squares[warp] = square;
   __syncthreads();
-  device::ptx::mbar_wait_parity(&loaded, 0);
 
   if (d < tile::kNope) {
     float4 sums[cluster::kPerThread<Rows>];
-    cluster::slice_partials<Rows>(slice, inputs, sums);
+    cluster::slice_partials<Rows>(slice, loaded, inputs, sums);
     cluster::cluster_wait();
     cluster::push_partials<Rows>(sums, inbox, &gathered, rank);
   } else {

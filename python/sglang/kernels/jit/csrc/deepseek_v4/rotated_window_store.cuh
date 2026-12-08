@@ -85,7 +85,7 @@ __global__ __launch_bounds__(kThreads, 1) void store_rotated_window_rows_kernel(
   extern __shared__ __align__(128) float slice[];  // [28, 448] decoder rows
   __shared__ float inputs[Tokens][cluster::kSliceRows];
   __shared__ __align__(16) float inbox[cluster::kBlocks][kNope];  // Partials of this block's row.
-  __shared__ __align__(8) uint64_t loaded, gathered;
+  __shared__ __align__(8) uint64_t loaded[cluster::kChunks], gathered;
   __shared__ float factors[Tokens];
   __shared__ float peaks[kWarps];
 
@@ -97,7 +97,8 @@ __global__ __launch_bounds__(kThreads, 1) void store_rotated_window_rows_kernel(
   const int pair = t - kNope;
 
   if (t == 0) {
-    device::ptx::mbar_init(&loaded, 1);
+    for (int c = 0; c < cluster::kChunks; ++c)
+      device::ptx::mbar_init(&loaded[c], 1);
     device::ptx::mbar_init(&gathered, 1);
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
   }
@@ -105,7 +106,7 @@ __global__ __launch_bounds__(kThreads, 1) void store_rotated_window_rows_kernel(
   // Peers push only after this arrival, once the barriers above are initialized.
   cluster::cluster_arrive();
   if (t == 0 && rank < Tokens) device::ptx::mbar_arrive_expect_tx(&gathered, sizeof(inbox));
-  if (warp == 0) cluster::load_slice(slice, p.decoder, kNope, rank, &loaded);
+  if (warp == 0) cluster::load_slice(slice, p.decoder, kNope, rank, loaded);
   // Weights only until here: with PDL the previous kernel may still be writing the rows.
   const float slice_weight =
       t < Tokens * cluster::kSliceRows ? __bfloat162float(p.weight[base + k_in]) : 0.f;
@@ -155,12 +156,11 @@ __global__ __launch_bounds__(kThreads, 1) void store_rotated_window_rows_kernel(
     // Read now: the next group rewrites factors once this block passes its next barrier.
     const float factor = owns ? factors[rank] : 0.f;
     __syncthreads();
-    device::ptx::mbar_wait_parity(&loaded, 0);
 
     // The wait pairs with the last arrival: every row's block has emptied its inbox.
     if (t < kNope) {
       float4 sums[cluster::kPerThread<Tokens>];
-      cluster::slice_partials<Tokens>(slice, inputs, sums);
+      cluster::slice_partials<Tokens>(slice, loaded, inputs, sums);
       cluster::cluster_wait();
       cluster::push_partials<Tokens>(sums, inbox, &gathered, rank);
     } else {
