@@ -255,6 +255,25 @@ __device__ __forceinline__ bool radix_among_largest(uint32_t score, int keep, Se
   return score > prefix || (equal && tie < need);
 }
 
+// As among_largest over the 31 bits of a non-negative float score, then ties to the lower coordinate.
+__device__ __forceinline__ bool score_among_largest(uint32_t score, int keep, uint32_t* ties) {
+  const int d = threadIdx.x, lane = d & 31, warp = d / 32;
+  uint32_t threshold = 0;
+  for (int bit = 30; bit >= 0; --bit) {
+    const uint32_t candidate = threshold | (1u << bit);
+    if (__syncthreads_count(score >= candidate) >= keep) threshold = candidate;
+  }
+  const int need = keep - __syncthreads_count(score > threshold);
+  const bool equal = score == threshold;
+  const uint32_t equals = __ballot_sync(0xffffffffu, equal);
+  if (lane == 0) ties[warp] = __popc(equals);
+  __syncthreads();
+  int tie = __popc(equals & ((1u << lane) - 1u));
+  for (int i = 0; i < warp; ++i)
+    tie += ties[i];
+  return score > threshold || (equal && tie < need);
+}
+
 // Relaxed: a release here costs a full memory barrier, and nothing it would order is read across blocks.
 __device__ __forceinline__ void cluster_arrive() {
   asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
@@ -409,8 +428,7 @@ __global__ __launch_bounds__(kDim, 1) void encode_store_rotation_rows_kernel(con
 
   if (slot >= 0 && slot < p.slots) {
     const float score = fabsf(feature) * bias;
-    const uint64_t key = (static_cast<uint64_t>(__float_as_uint(score)) << 9) | static_cast<uint64_t>(kDim - 1 - d);
-    const bool kept = among_largest(key, p.keep);
+    const bool kept = score_among_largest(__float_as_uint(score), p.keep, select.ties);
 
     const uint32_t bits = __ballot_sync(0xffffffffu, kept);
     const float energy = feature * feature;
