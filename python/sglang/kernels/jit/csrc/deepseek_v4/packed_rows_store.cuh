@@ -308,12 +308,14 @@ __global__ __launch_bounds__(kDim, 1) void encode_store_rotation_rows_kernel(con
     const uint32_t bits = __ballot_sync(0xffffffffu, kept);
     const float energy = feature * feature;
     float2 sums = {energy, kept ? energy : 0.f};
+    float largest = kept ? fabsf(feature) : 0.f;
 #pragma unroll
     for (int offset = 16; offset; offset /= 2) {
       sums.x += __shfl_down_sync(0xffffffffu, sums.x, offset);
       sums.y += __shfl_down_sync(0xffffffffu, sums.y, offset);
+      largest = fmaxf(largest, __shfl_down_sync(0xffffffffu, largest, offset));
     }
-    if (lane == 0) halves[warp] = __brev(bits), energies[warp] = sums;
+    if (lane == 0) halves[warp] = __brev(bits), energies[warp] = sums, maxima[warp] = largest;
     __syncthreads();
     if (d < kWords) p.bitmap[slot * kWords + d] = (static_cast<uint64_t>(halves[2 * d]) << 32) | halves[2 * d + 1];
     int rank_in_row = __popc(bits & ((1u << lane) - 1u));
@@ -325,14 +327,8 @@ __global__ __launch_bounds__(kDim, 1) void encode_store_rotation_rows_kernel(con
     }
     const float gain = sqrtf((total + kEnergyEps) / (retained + kEnergyEps));
     const float value = kept ? __bfloat162float(__float2bfloat16_rn(feature * gain)) : 0.f;
-
-    float maximum = fabsf(value);
-#pragma unroll
-    for (int offset = 16; offset; offset /= 2)
-      maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, offset));
-    if (lane == 0) maxima[warp] = maximum;
-    __syncthreads();
-    maximum = fmaxf(maxima[d / 64 * 2], maxima[d / 64 * 2 + 1]);
+    // Scaling by gain > 0 and BF16 rounding are monotone, so this is the largest |value| of the 64.
+    const float maximum = __bfloat162float(__float2bfloat16_rn(fmaxf(maxima[d / 64 * 2], maxima[d / 64 * 2 + 1]) * gain));
     const float group_scale = __fdiv_rn(fmaxf(maximum, 1.e-4f), 448.f);
     int exponent;
     const float mantissa = frexpf(group_scale, &exponent);
