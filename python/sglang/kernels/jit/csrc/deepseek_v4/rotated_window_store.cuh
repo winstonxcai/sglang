@@ -16,6 +16,7 @@
 
 #include <tvm/ffi/container/tensor.h>
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cooperative_groups.h>
@@ -75,9 +76,10 @@ SGL_DEVICE Row row_at(uint8_t* cache, int64_t slot, int32_t page_bits, int64_t p
   };
 }
 
-// A cluster of 16 blocks writes `Tokens` rows. Block b normalizes every row,
-// multiplies its values at decoder rows 28b..28b+27 into partials of every
-// output and pushes row r's to block r, which sums, quantizes and stores the row.
+// A cluster of 16 blocks writes groups of `Tokens` rows, group g by cluster
+// g % clusters. Block b multiplies each row's normed values at decoder rows
+// 28b..28b+27 into partials of every output and pushes row r's to block r,
+// which sums, quantizes and stores the row.
 template <int Tokens>
 __global__ __launch_bounds__(kThreads, 1) void store_rotated_window_rows_kernel(const __grid_constant__ Params p) {
   extern __shared__ __align__(128) float slice[];  // [28, 448] decoder rows
@@ -88,9 +90,11 @@ __global__ __launch_bounds__(kThreads, 1) void store_rotated_window_rows_kernel(
   __shared__ float peaks[kWarps];
 
   const int rank = static_cast<int>(cooperative_groups::this_cluster().block_rank());
-  const int64_t first = static_cast<int64_t>(blockIdx.x / cluster::kBlocks) * Tokens;
+  const int clusters = static_cast<int>(gridDim.x) / cluster::kBlocks;
   const int t = threadIdx.x, lane = t & 31, warp = t / 32;
   const int base = rank * cluster::kSliceRows;
+  const int r_in = t / cluster::kSliceRows, k_in = t % cluster::kSliceRows;
+  const int pair = t - kNope;
 
   if (t == 0) {
     device::ptx::mbar_init(&loaded, 1);
@@ -103,78 +107,88 @@ __global__ __launch_bounds__(kThreads, 1) void store_rotated_window_rows_kernel(
   if (t == 0 && rank < Tokens) device::ptx::mbar_arrive_expect_tx(&gathered, sizeof(inbox));
   if (warp == 0) cluster::load_slice(slice, p.decoder, kNope, rank, &loaded);
   // Weights only until here: with PDL the previous kernel may still be writing the rows.
-  const float slice_weight = t < Tokens * cluster::kSliceRows
-      ? __bfloat162float(p.weight[base + t % cluster::kSliceRows])
-      : 0.f;
-  const float2 tail_weight = t >= kNope && t < kNope + (kDim - kNope) / 2
-      ? float2{__bfloat162float(p.weight[2 * t - kNope]), __bfloat162float(p.weight[2 * t - kNope + 1])}
+  const float slice_weight =
+      t < Tokens * cluster::kSliceRows ? __bfloat162float(p.weight[base + k_in]) : 0.f;
+  const float2 tail_weight = pair >= 0 && pair < (kDim - kNope) / 2
+      ? float2{__bfloat162float(p.weight[kNope + 2 * pair]), __bfloat162float(p.weight[kNope + 2 * pair + 1])}
       : float2{0.f, 0.f};
   asm volatile("griddepcontrol.wait;" ::: "memory");
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 
-  // Every row read is issued here, so the block waits on one round trip.
-  const int r_in = t / cluster::kSliceRows, k_in = t % cluster::kSliceRows;
-  const bool has_input = t < Tokens * cluster::kSliceRows && first + r_in < p.tokens;
-  const float raw_input = has_input ? __bfloat162float(p.rows[(first + r_in) * p.row_stride + base + k_in]) : 0.f;
-  const int64_t token = first + rank;
-  const bool owns = rank < Tokens && token < p.tokens;
-  const int64_t slot = owns ? index_at(p.locations, p.wide_locations, token) : -1;
-  const int pair = t - kNope;
-  const bool tail = owns && pair >= 0 && pair < (kDim - kNope) / 2;
-  const int64_t position = tail ? index_at(p.positions, p.wide_positions, token) : 0;
-  const bf16_t* tail_values = p.rows + token * p.row_stride + kNope + 2 * pair;
-  const float2 raw_tail =
-      tail ? float2{__bfloat162float(tail_values[0]), __bfloat162float(tail_values[1])} : float2{0.f, 0.f};
-  // Warp w finds row w's RMSNorm factor; rows may be strided, so loads stay scalar.
-  if (warp < Tokens) {
-    float sum = 0.f;
-    if (first + warp < p.tokens) {
-      const bf16_t* row = p.rows + (first + warp) * p.row_stride;
+  uint32_t phase = 0;
+  for (int64_t first = static_cast<int64_t>(blockIdx.x / cluster::kBlocks) * Tokens; first < p.tokens;
+       first += static_cast<int64_t>(clusters) * Tokens, phase ^= 1) {
+    // Every row read is issued here, so the block waits on one round trip.
+    const bool has_input = t < Tokens * cluster::kSliceRows && first + r_in < p.tokens;
+    const float raw_input = has_input ? __bfloat162float(p.rows[(first + r_in) * p.row_stride + base + k_in]) : 0.f;
+    const int64_t token = first + rank;
+    const bool owns = rank < Tokens && token < p.tokens;
+    const int64_t slot = owns ? index_at(p.locations, p.wide_locations, token) : -1;
+    const bool tail = owns && pair >= 0 && pair < (kDim - kNope) / 2;
+    const int64_t position = tail ? index_at(p.positions, p.wide_positions, token) : 0;
+    const bf16_t* tail_values = p.rows + token * p.row_stride + kNope + 2 * pair;
+    const float2 raw_tail =
+        tail ? float2{__bfloat162float(tail_values[0]), __bfloat162float(tail_values[1])} : float2{0.f, 0.f};
+    // Warp w finds row w's RMSNorm factor; rows may be strided, so loads stay scalar.
+    if (warp < Tokens) {
+      float sum = 0.f;
+      if (first + warp < p.tokens) {
+        const bf16_t* row = p.rows + (first + warp) * p.row_stride;
 #pragma unroll
-      for (int i = 0; i < kDim / 32; ++i) {
-        const float x = __bfloat162float(row[lane + 32 * i]);
-        sum = fmaf(x, x, sum);
+        for (int i = 0; i < kDim / 32; ++i) {
+          const float x = __bfloat162float(row[lane + 32 * i]);
+          sum = fmaf(x, x, sum);
+        }
       }
+#pragma unroll
+      for (int offset = 16; offset; offset /= 2)
+        sum += __shfl_xor_sync(0xffffffffu, sum, offset);
+      if (lane == 0) factors[warp] = device::math::rsqrt(sum / kDim + p.eps);
     }
-#pragma unroll
-    for (int offset = 16; offset; offset /= 2)
-      sum += __shfl_xor_sync(0xffffffffu, sum, offset);
-    if (lane == 0) factors[warp] = device::math::rsqrt(sum / kDim + p.eps);
-  }
-  const float2 freq = tail ? reinterpret_cast<const float2*>(p.freqs + position * (kDim - kNope))[pair] : float2{0.f, 0.f};
-  __syncthreads();
-  // Rounded to BF16, as the two-launch path rounds its normed rows.
-  if (t < Tokens * cluster::kSliceRows)
-    inputs[r_in][k_in] = has_input ? __bfloat162float(__float2bfloat16_rn(raw_input * factors[r_in] * slice_weight)) : 0.f;
-  __syncthreads();
-  device::ptx::mbar_wait_parity(&loaded, 0);
+    const float2 freq =
+        tail ? reinterpret_cast<const float2*>(p.freqs + position * (kDim - kNope))[pair] : float2{0.f, 0.f};
+    __syncthreads();
+    // Rounded to BF16, as the two-launch path rounds its normed rows.
+    if (t < Tokens * cluster::kSliceRows)
+      inputs[r_in][k_in] =
+          has_input ? __bfloat162float(__float2bfloat16_rn(raw_input * factors[r_in] * slice_weight)) : 0.f;
+    // Read now: the next group rewrites factors once this block passes its next barrier.
+    const float factor = owns ? factors[rank] : 0.f;
+    __syncthreads();
+    device::ptx::mbar_wait_parity(&loaded, 0);
 
-  if (t < kNope) {
-    float4 sums[cluster::kPerThread<Tokens>];
-    cluster::slice_partials<Tokens>(slice, inputs, sums);
-    cluster::cluster_wait();
-    cluster::push_partials<Tokens>(sums, inbox, &gathered, rank);
-  } else {
-    cluster::cluster_wait();
-  }
-  // Every block stays until each row's block holds all of its partials.
-  cluster::cluster_arrive();
-
-  if (slot >= 0 && slot < p.slots) {
-    const Row row = row_at(p.cache, slot, p.page_bits, p.page_bytes);
-    if (t >= kNope) {
-      if (tail) {
-        const float real = __bfloat162float(__float2bfloat16_rn(raw_tail.x * factors[rank] * tail_weight.x));
-        const float imag = __bfloat162float(__float2bfloat16_rn(raw_tail.y * factors[rank] * tail_weight.y));
-        reinterpret_cast<bf16x2_t*>(row.data + kNope)[pair] =
-            __floats2bfloat162_rn(real * freq.x - imag * freq.y, real * freq.y + imag * freq.x);
-      }
+    // The wait pairs with the last arrival: every row's block has emptied its inbox.
+    if (t < kNope) {
+      float4 sums[cluster::kPerThread<Tokens>];
+      cluster::slice_partials<Tokens>(slice, inputs, sums);
+      cluster::cluster_wait();
+      cluster::push_partials<Tokens>(sums, inbox, &gathered, rank);
     } else {
-      device::ptx::mbar_wait_parity(&gathered, 0);
-      float value = 0.f;
+      cluster::cluster_wait();
+    }
+
+    if (rank < Tokens) device::ptx::mbar_wait_parity(&gathered, phase);
+    const bool stores = slot >= 0 && slot < p.slots;
+    const Row row = row_at(p.cache, stores ? slot : 0, p.page_bits, p.page_bytes);
+    float value = 0.f;
+    if (rank < Tokens && t < kNope) {
 #pragma unroll
       for (int b = 0; b < cluster::kBlocks; ++b)
         value += inbox[b][t];
+    }
+    __syncthreads();
+    // The inbox is read; the next group's partials may land once this block arrives.
+    if (t == 0 && rank < Tokens && first + static_cast<int64_t>(clusters) * Tokens < p.tokens)
+      device::ptx::mbar_arrive_expect_tx(&gathered, sizeof(inbox));
+    cluster::cluster_arrive();
+
+    if (stores && tail) {
+      const float real = __bfloat162float(__float2bfloat16_rn(raw_tail.x * factor * tail_weight.x));
+      const float imag = __bfloat162float(__float2bfloat16_rn(raw_tail.y * factor * tail_weight.y));
+      reinterpret_cast<bf16x2_t*>(row.data + kNope)[pair] =
+          __floats2bfloat162_rn(real * freq.x - imag * freq.y, real * freq.y + imag * freq.x);
+    }
+    if (stores && t < kNope) {
       float peak = fabsf(value);
 #pragma unroll
       for (int step = 16; step; step /= 2)
@@ -190,19 +204,19 @@ __global__ __launch_bounds__(kThreads, 1) void store_rotated_window_rows_kernel(
       if (!(t & 1)) reinterpret_cast<fp8x2_e4m3_t*>(row.data)[t / 2] = fp8::pack_fp8(value * inverse, next * inverse);
       if (!(t % kTile)) row.scale[t / kTile] = static_cast<uint8_t>(scale);
     }
-  } else if (rank < Tokens) {
-    device::ptx::mbar_wait_parity(&gathered, 0);
   }
   cluster::cluster_wait();
 }
 
-// Rows a cluster writes: as few as keep every row's cluster on the GPU at once.
+// Rows a cluster writes per group: as few as keep every group's cluster on the GPU
+// at once, up to 16; past 16 * clusters rows each cluster takes several groups.
 template <int Tokens = 1>
 void launch_rows(const Params& params, int64_t tokens, int clusters, DLDevice device) {
   if constexpr (Tokens < cluster::kBlocks) {
     if ((tokens + Tokens - 1) / Tokens > clusters) return launch_rows<Tokens * 2>(params, tokens, clusters, device);
   }
-  const auto blocks = static_cast<uint32_t>((tokens + Tokens - 1) / Tokens * cluster::kBlocks);
+  const int64_t groups = std::min<int64_t>((tokens + Tokens - 1) / Tokens, clusters);
+  const auto blocks = static_cast<uint32_t>(groups * cluster::kBlocks);
   host::LaunchKernel(blocks, kThreads, device, cluster::kSliceBytes)
       .enable_cluster(dim3{cluster::kBlocks, 1, 1})
       .enable_pdl()(cluster::prepared<store_rotated_window_rows_kernel<Tokens>>(), params);
