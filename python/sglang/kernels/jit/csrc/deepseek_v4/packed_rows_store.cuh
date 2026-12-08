@@ -196,13 +196,17 @@ struct FusedParams {
   float eps;
 };
 
-// As among_largest over the 31 bits of a non-negative float score, then ties to the lower coordinate.
+// As among_largest over the 31 bits of a non-negative float score, stopping once exactly `keep`
+// are at or above the threshold; remaining ties go to the lower coordinate.
 __device__ __forceinline__ bool score_among_largest(uint32_t score, int keep, uint32_t* ties) {
   const int d = threadIdx.x, lane = d & 31, warp = d / 32;
   uint32_t threshold = 0;
   for (int bit = 30; bit >= 0; --bit) {
     const uint32_t candidate = threshold | (1u << bit);
-    if (__syncthreads_count(score >= candidate) >= keep) threshold = candidate;
+    const int count = __syncthreads_count(score >= candidate);
+    if (count >= keep) threshold = candidate;
+    // Exactly `keep` scores at or above: no lower bit or tie can change the set.
+    if (count == keep) return score >= candidate;
   }
   const int need = keep - __syncthreads_count(score > threshold);
   const bool equal = score == threshold;
