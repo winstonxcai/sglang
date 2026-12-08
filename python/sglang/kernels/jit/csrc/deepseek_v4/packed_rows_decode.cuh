@@ -386,12 +386,13 @@ struct Decode {
 constexpr int kWideHeads = 64;  // WGMMA N of the value product; fewer heads are zero padded.
 constexpr int kHalfHeads = kWideHeads / 2;
 constexpr int kHalfDim = kDim / 2;
-constexpr int kWideThreads = 384;  // Two consumer warpgroups, then one producer warpgroup.
+constexpr int kWideThreads = 512;  // Two consumer warpgroups, then two producer warpgroups.
 constexpr int kConsumers = 256;
+constexpr int kProducers = kWideThreads - kConsumers;
 // Two K tiles, the 64-head query and the staged rows must fit an H100's 227 KB of shared memory.
 constexpr int kWideMaxKeep = 256;
-// Registers per thread after the split; 128 * 56 + 256 * 224 fits the 64K file.
-constexpr int kProducerRegisters = 56, kConsumerRegisters = 224;
+// Registers per thread after the split; 256 * 64 + 256 * 192 fills the 64K file.
+constexpr int kProducerRegisters = 64, kConsumerRegisters = 192;
 // Named barriers; 0 is __syncthreads.
 constexpr int kBarrierFull = 1, kBarrierEmpty = 3, kBarrierConsumers = 5;
 
@@ -403,7 +404,7 @@ __device__ __forceinline__ void named_arrive(int id, int count) {
   asm volatile("bar.arrive %0, %1;" ::"r"(id), "r"(count) : "memory");
 }
 
-// Up to 64 heads. A producer warpgroup expands each row tile once into one of two
+// Up to 64 heads. Two producer warpgroups expand each row tile once into one of two
 // buffers while two consumer warpgroups use the other: each scores and normalizes
 // 32 heads, then accumulates all heads over its 256 value coordinates.
 template <int Keep>
@@ -472,10 +473,10 @@ struct DecodeWide {
       const int b = i & 1;
       if (i >= 2) named_sync(kBarrierEmpty + b, kWideThreads);
       Tensor sK = make_tensor(make_smem_ptr(ss.k[b].data()), KLayout{});
-      // 128 threads cover the 64 rows by four parts in two passes.
+      // The producers cover the 64 rows by four parts.
 #pragma unroll
-      for (int pass = 0; pass < 2; ++pass) {
-        const uint32_t lane_thread = thread + pass * 128;
+      for (int pass = 0; pass < kTile * 4 / kProducers; ++pass) {
+        const uint32_t lane_thread = thread + pass * kProducers;
         if (tile < window_tiles) {
           Base::expand_window_tile(p, sK, ss.valid[b], query, tile * kTile, window, lane_thread);
         } else {
