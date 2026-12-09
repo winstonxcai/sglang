@@ -418,3 +418,13 @@ def test_installing_a_mask_folds_the_checkpoint_weights_once():
     # A second fold would rotate the weights twice.
     with pytest.raises(RuntimeError, match="already has a rotation mask"):
         MqaAttentionBase.install_rotation_mask(layer, mask)
+
+    # The full model on H100 loaded wo_a dequantized to BF16 and refused the mask.
+    bf16 = fold.dequantize_blocks(*wo).to(torch.bfloat16)
+    layer.wq_b, layer.wo_a_folded, layer.wo_a_fp8 = linear(*wq), None, False
+    layer.wo_a = SimpleNamespace(weight=torch.nn.Parameter(bf16, requires_grad=False))
+    MqaAttentionBase.install_rotation_mask(layer, mask)
+    assert torch.equal(
+        layer.wo_a_folded.reshape(wo[0].shape),
+        fold.folded_output_weight(codes=wo[0], scales=wo[1], decoder=mask.decoder),
+    )

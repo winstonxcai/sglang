@@ -1057,10 +1057,13 @@ class MqaAttentionBase(nn.Module):
         """
         if self.wo_a_folded is not None:
             raise RuntimeError(f"layer {self.layer_id} already has a rotation mask")
-        if self.compress_ratio != 4 or not self.wo_a_fp8:
+        if (
+            self.compress_ratio != 4
+            or self.wq_b.weight.dtype != torch.float8_e4m3fn
+        ):
             raise ValueError(
                 f"layer {self.layer_id}: a rotation mask needs a ratio-4 layer "
-                "with block-FP8 wq_b and wo_a"
+                "with block-FP8 wq_b"
             )
         decoder = mask.decoder.to(self.wq_b.weight.device)
         codes, scales = _mask_fold.folded_query_weight(
@@ -1070,11 +1073,17 @@ class MqaAttentionBase(nn.Module):
         )
         self.wq_b.weight.data.copy_(codes)
         self.wq_b.weight_scale_inv.data.copy_(scales)
-        folded = _mask_fold.folded_output_weight(
-            codes=self.wo_a.weight.data,
-            scales=self.wo_a.weight_scale_inv.data,
-            decoder=decoder,
-        )
+        if self.wo_a_fp8:
+            folded = _mask_fold.folded_output_weight(
+                codes=self.wo_a.weight.data,
+                scales=self.wo_a.weight_scale_inv.data,
+                decoder=decoder,
+            )
+        else:
+            # Without the FP8 wo_a GEMM the loader dequantizes wo_a to BF16, exactly.
+            folded = _mask_fold.fold_output_weight(
+                self.wo_a.weight.data, decoder
+            ).to(torch.bfloat16)
         self.wo_a_folded = folded.view(self.n_local_groups, self.o_lora_rank, -1)
         norm_weight = self.compressor.norm.weight.data
         self.compressor.mask_encoder = _mask_fold.write_encoder(
