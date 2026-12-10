@@ -880,15 +880,6 @@ class MqaAttentionBase(nn.Module):
         ), (
             f"compress_ratio: expected one of (0, 1, 2, 4, 128), got {self.compress_ratio}"
         )
-        if (
-            self.compress_ratio == 4
-            and self.n_local_heads > 16
-            and get_model().kv_cache_reader == "tensor"
-        ):
-            raise ValueError(
-                "--kv-cache-reader tensor reads at most 16 heads per GPU; "
-                f"this rank holds {self.n_local_heads}"
-            )
 
         assert self.head_dim == config.head_dim
         assert config.num_key_value_heads == 1
