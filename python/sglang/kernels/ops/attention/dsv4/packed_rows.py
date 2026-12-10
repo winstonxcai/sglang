@@ -132,7 +132,7 @@ def decode_packed_rows(
     or RoPE position is out of range, weighs nothing.
 
     * ``q``: BF16 ``[queries, 1, heads, 512]``, at most 64 heads; past 16, keep is at most 256.
-    * ``window``: uint8 ``[pages, page_size, 1, 584]`` SWA pages, 16-byte aligned.
+    * ``window``: uint8 or FP8 e4m3 ``[pages, page_size, 1, 584]`` SWA pages, 16-byte aligned.
     * ``window_ids``: int32 ``[queries, 1, window_width]`` SWA slots.
     * ``window_lengths``, ``lengths``: int32 ``[queries]``.
     * ``values``, ``bitmap``, ``scales``: as in `expand_packed_rows`.

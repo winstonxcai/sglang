@@ -754,7 +754,7 @@ void launch(const Params& params, int64_t queries, DLDevice device) {
 ///        partition per query; splits is at most 32.
 /// \param q BF16 [queries, 1, heads, 512], heads at most 64; past 16 a wider block runs,
 ///        which takes keep at most 256.
-/// \param window uint8 [pages, page_size, 1, 584] SWA pages.
+/// \param window uint8 or FP8 e4m3 [pages, page_size, 1, 584] SWA pages; the pool types its raw bytes as FP8.
 /// \param window_ids int32 [queries, 1, window_width] SWA slots.
 /// \param window_lengths int32 [queries].
 /// \param values uint8 [pages, page_size, keep], keep in 64..448 step 64.
@@ -805,7 +805,7 @@ void packed_rows_decode(
   TensorMatcher({B, H, 1}).with_dtype<float>().with_device(device_).verify(lse);
   TensorMatcher({WP, WS, 1, 584})
       .with_strides({-1, 584, -1, 1})
-      .with_dtype<uint8_t>()
+      .with_dtype<uint8_t, fp8_e4m3_t>()
       .with_device(device_)
       .verify(window);
   TensorMatcher({B, 1, W}).with_dtype<int32_t>().with_device(device_).verify(window_ids);
