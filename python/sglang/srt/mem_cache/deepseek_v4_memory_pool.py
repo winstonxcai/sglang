@@ -150,13 +150,13 @@ def resolve_compressed_kv_layout(
     is lossless for them; ratios 4 / 128 are not fp4-rounded and stay fp8."""
     if option == "sm90_remnant":
         if kv_layout is not KVLayout.V4:
-            raise ValueError("SM90 FP4 requires V4 SWA")
+            raise ValueError("V4.1 Remnant requires V4 SWA")
         # Empty C4/C128 placeholder pools are still constructed by V4.1.
         if compress_ratio in (4, 128):
             return KVLayout.V4
         if compress_ratio not in (1, 2):
-            raise ValueError("SM90 FP4 global caches require ratio 1 or 2")
-        return KVLayout.V41_FP4_REMNANT
+            raise ValueError("V4.1 Remnant global caches require ratio 1 or 2")
+        return KVLayout.V41_FP8_REMNANT
     if option is not None:
         option = option.lower()
         assert option in (
@@ -181,12 +181,15 @@ def select_dsv4_kv_layout() -> Tuple[KVLayout, Optional[str]]:
     """The (main-cache layout, compressed-cache option) for a new DeepSeek-V4
     family pool; the V4.1 layouts exist only in SM100 / SM103 FlashMLA or gfx950
     AITER attention."""
-    if get_model().cache_model_family == "dsv41" and get_model().kv_cache_format == "remnant":
+    if (
+        get_model().cache_model_family == "dsv41"
+        and get_model().kv_cache_format == "remnant"
+    ):
         if not get_platform().is_sm90 or get_exec().kernel.dsv4_attn_backend not in (
             "auto",
             "flashmla",
         ):
-            raise ValueError("Explicit V4.1 FP4 requires SM90 FlashMLA")
+            raise ValueError("V4.1 Remnant requires SM90 FlashMLA")
         return KVLayout.V4, "sm90_remnant"
     mode = envs.SGLANG_DSV4_KV_LAYOUT.get().lower()
     option = envs.SGLANG_DSV4_COMPRESSED_KV_LAYOUT.get().lower()
@@ -271,7 +274,7 @@ class DeepSeekV4SingleKVPool(KVCache):
                 if self.custom_mem_pool
                 else nullcontext()
             ):
-                if self.kv_layout is KVLayout.V41_FP4_REMNANT:
+                if self.kv_layout is KVLayout.V41_FP8_REMNANT:
                     if len(self.remnant_owner_layers) != self.layer_num:
                         raise ValueError(
                             "V4.1 Remnant requires one profile per cache owner"
@@ -360,17 +363,17 @@ class DeepSeekV4SingleKVPool(KVCache):
         """Quantize ``cache_k`` ``[n, 512]`` bf16 into this pool's layout at ``loc``.
         ``freqs_cis`` (V4.1 only) rotates the RoPE tail in-kernel, so the input is
         the un-rotated latent and the fp4 / fp8 rounding happens once."""
-        if self.kv_layout is KVLayout.V41_FP4_REMNANT:
-            from sgl_kernel.flash_mla import remnant_store_fp4
+        if self.kv_layout is KVLayout.V41_FP8_REMNANT:
+            from sgl_kernel.flash_mla import remnant_store_fp8
 
+            assert freqs_cis is None, "Remnant takes the finished (rotated) rows"
             owner = self.remnant_owner_layers[layer_id]
-            remnant_store_fp4(
+            remnant_store_fp8(
                 cache_k,
                 loc,
                 self.kv_buffer[layer_id],
                 self.page_size,
                 get_model().remnant_profile.count_for(owner),
-                freqs_cis,
             )
             return
         return fused_store_cache(
@@ -1765,8 +1768,10 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             extra["layouts"] = _sg_lr.packed_layouts(
                 self.compression_ratios, self._stage_start, self._stage_end
             )
-        if kv_layout is KVLayout.V41_FP4_REMNANT:
-            extra["remnant_owner_layers"] = self.sources_by_ratio[global_page_size // page_size]
+        if kv_layout is KVLayout.V41_FP8_REMNANT:
+            extra["remnant_owner_layers"] = self.sources_by_ratio[
+                global_page_size // page_size
+            ]
         return cls(
             size,
             page_size,
@@ -2101,7 +2106,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         kernel detects the extra cache's format from."""
         _, _, compress_kv_pool = self.layer_mapping[layer_id]
         assert compress_kv_pool is not None
-        if compress_kv_pool.kv_layout is KVLayout.V41_FP4_REMNANT:
+        if compress_kv_pool.kv_layout is KVLayout.V41_FP8_REMNANT:
             return get_model().remnant_profile.row_bytes(layer_id)
         return compress_kv_pool.kv_cache_total_dim
 
@@ -2369,7 +2374,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         _, compress_layer_id, compress_kv_pool = self.layer_mapping[layer_id]
         assert compress_kv_pool is not None
         if freqs_cis is not None:
-            assert compress_kv_pool.kv_layout.is_fp4, (
+            assert compress_kv_pool.kv_layout is KVLayout.V41_FP4, (
                 "in-kernel RoPE is for the fp4 cache; fp8 caches take the finished value"
             )
         return compress_kv_pool.set_key_buffer_fused(

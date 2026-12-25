@@ -143,5 +143,7 @@ SGLang v0.5.22 exposes `--kv-cache-format baseline|remnant`. Omission selects
 upstream dispatch. All models accept `--kv-cache-keep-count` and
 `--kv-cache-layer-keep-counts` for Remnant. The default is 256 and supported
 counts are 64..448 in steps of 64. V4.1 baseline uses stock SM90 584-byte
-global rows. GLM Remnant infers FP8 E4M3 and TileLang. Vision-capable GLM
-checkpoints require `--language-model-only`. Remnant rejects HiCache.
+global rows. V4.1 Remnant prunes the same FP8 rows to keep-count + 72 bytes;
+the `v41-fp4-decode` suite here still times the earlier FP4 rows, which the
+server no longer uses. GLM Remnant infers FP8 E4M3 and TileLang. Remnant
+rejects HiCache.

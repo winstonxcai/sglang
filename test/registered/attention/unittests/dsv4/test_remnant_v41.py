@@ -1,4 +1,4 @@
-"""Model-free SM90 FP4 contracts using the upstream independent CPU oracle.
+"""Model-free SM90 contracts for V4.1 Remnant: native FP8 rows, pruned.
 
 Author: Winston Cai.
 These fixtures qualify storage/attention engineering, never model/task quality.
@@ -16,14 +16,14 @@ from types import SimpleNamespace
 import pytest
 import torch
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
+from sglang.kernels.ops.attention.dsv4.torch_quant import (
+    ceil_pow2,
+    fake_quant_compressed_kv,
+)
 from sglang.srt.remnant.config import (
     resolve_cache_profile,
 )
 from sglang.test.ci.ci_register import register_cuda_ci
-from sglang.test.kernels.deepseek_v4.dsv41_kv_quant_reference import (
-    dequantize_k_cache_v41_fp4,
-    quantize_k_cache_v41_fp4,
-)
 
 from .test_remnant_flashmla import _make_swa_cache
 from .test_remnant_pool import _gpu_storages
@@ -56,108 +56,98 @@ def _profile(count=256, overrides=None):
 
 
 def _oracle(x: torch.Tensor, keep_count: int) -> tuple[torch.Tensor, torch.Tensor]:
-    """CPU-only oracle: dense quantization precedes independent stable selection."""
+    """CPU-only oracle for finished rows [pages, page_size, 512] of the producer."""
     assert x.device.type == "cpu" and x.ndim == 3
-    x = x.detach()
-    dense = quantize_k_cache_v41_fp4(x)
-    p = x.shape[1]
-    values = dequantize_k_cache_v41_fp4(dense, p)
-    pages = x.shape[0]
-    value_bytes = keep_count // 2
-    data_bytes = value_bytes + 64
-    out = torch.zeros((pages, p * (data_bytes + 32)), dtype=torch.uint8)
-    data = dense[:, : p * 256].reshape(pages, p, 256)
-    codes = torch.stack((data & 15, data >> 4), dim=-1).flatten(-2)
+    pages, p, _ = x.shape
+    dense = x.detach().float()
+    tiles = dense.reshape(pages, p, 8, 64)
+    # The V4 store floors amax itself, unlike the V4.1 FP8 layout.
+    scale = ceil_pow2(tiles.abs().amax(-1).clamp_min(1e-4) / 448)
+    codes = (tiles / scale[..., None]).to(torch.float8_e4m3fn)
+    values = (codes.float() * scale[..., None]).flatten(-2).bfloat16()
     selected = (
-        torch.argsort(values.abs(), dim=-1, descending=True, stable=True)[
+        torch.argsort(dense.abs(), dim=-1, descending=True, stable=True)[
             ..., :keep_count
         ]
         .sort(dim=-1)
         .values
     )
-    kept_codes = codes.gather(-1, selected)
+    data_bytes = keep_count + 64
+    out = torch.zeros((pages, p * (data_bytes + 8)), dtype=torch.uint8)
     dst = out[:, : p * data_bytes].reshape(pages, p, data_bytes)
-    dst[..., :value_bytes] = kept_codes[..., 0::2] | (kept_codes[..., 1::2] << 4)
+    dst[..., :keep_count] = codes.view(torch.uint8).flatten(-2).gather(-1, selected)
     mask = torch.zeros_like(values, dtype=torch.bool).scatter_(-1, selected, True)
     # Form bytes in coordinate order, then reverse each word's eight bytes for
     # little-endian uint64 storage. This avoids production rank/prefix logic.
     weights = torch.tensor([128, 64, 32, 16, 8, 4, 2, 1], dtype=torch.int64)
     bitmap_bytes = (mask.reshape(pages, p, 8, 8, 8) * weights).sum(-1).flip(-1)
-    dst[..., value_bytes:] = bitmap_bytes.flatten(-2).to(torch.uint8)
-    values.masked_fill_(~mask, 0)
-    out[:, p * data_bytes :] = dense[:, p * 256 : p * 288]
-    return out, values
+    dst[..., keep_count:] = bitmap_bytes.flatten(-2).to(torch.uint8)
+    out[:, p * data_bytes :] = (torch.log2(scale) + 127).to(torch.uint8).flatten(1)
+    return out, values.masked_fill(~mask, 0)
 
 
-def test_fp4_startup_contract():
+def test_v41_startup_contract():
     profile = _profile(64, {2: 448, 20: 256})
-    assert profile.row_bytes(2) == profile.row_bytes(3) == 320
-    assert profile.row_bytes(8) == 128
-    assert profile.row_bytes(20) == 224
+    assert profile.row_bytes(2) == profile.row_bytes(3) == 520
+    assert profile.row_bytes(8) == 136
+    assert profile.row_bytes(20) == 328
 
 
 @GPU
 @pytest.mark.parametrize("keep_count", COUNTS)
 @pytest.mark.parametrize("page", [128, 256])
-@pytest.mark.parametrize("pattern", ["random", "ties", "zeros", "boundaries"])
-def test_fp4_store_and_reader(keep_count, page, pattern):
-    from sgl_kernel.flash_mla import remnant_store_fp4
+@pytest.mark.parametrize("pattern", ["producer", "random", "ties", "zeros", "scales"])
+def test_v41_store_and_reader(keep_count, page, pattern):
+    from sgl_kernel.flash_mla import remnant_store_fp8
 
     g = torch.Generator().manual_seed(73)
     x = torch.randn((page, 512), generator=g).bfloat16()
-    if pattern == "ties":
+    if pattern == "producer":
+        x = fake_quant_compressed_kv(x)
+    elif pattern == "ties":
         x[:] = 1
         x[:, 448:] = 2  # selected tail coordinates exercise bitmap word 7
     elif pattern == "zeros":
         x.zero_()
         x[:, 1::2] = -0.0
-    elif pattern == "boundaries":
-        x[:] = torch.tensor(
-            [0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0, 6.0] * 64
-        ).bfloat16()
-    # Per-row RoPE, BF16 tail rounding, then quantize exactly once.
-    angle = torch.arange(page * 32, dtype=torch.float32).reshape(page, 32) * 0.003
-    freq = torch.polar(torch.ones_like(angle), angle)
-    rotated = x.clone()
-    pairs = x[:, 448:].float().reshape(page, 32, 2)
-    rot = torch.view_as_complex(pairs) * freq
-    rotated[:, 448:] = torch.view_as_real(rot).flatten(1).bfloat16()
+    elif pattern == "scales":
+        # Exact powers of two times 448 sit on the scale rounding boundary.
+        exponent = (torch.arange(page * 512) % 17 - 14).reshape(page, 512)
+        x = (x.sign() * 448 * torch.exp2(exponent.float())).bfloat16()
     source = torch.zeros((2, page, 512), dtype=torch.bfloat16)
-    source[1] = rotated
+    source[1] = x
     expected, _ = _oracle(source, keep_count)
     # Page zero is reserved and remains byte-zero (not quantized zero scales).
     expected[0].zero_()
     cache = torch.zeros_like(expected, device="cuda")
     locations = torch.arange(page, page * 2, device="cuda", dtype=torch.int64)
-    x_gpu, f_gpu = x.cuda(), freq.cuda()
-    remnant_store_fp4(x_gpu, locations, cache, page, keep_count, f_gpu)
+    x_gpu = x.cuda()
+    remnant_store_fp8(x_gpu, locations, cache, page, keep_count)
     torch.testing.assert_close(cache.cpu(), expected, rtol=0, atol=0)
     # A valid base does not imply aligned later pages.
     misaligned_pages = torch.empty(
         (2, cache.shape[1] + 1), device="cuda", dtype=torch.uint8
     )
     with pytest.raises(RuntimeError, match="aligned padded"):
-        remnant_store_fp4(
-            x_gpu[:1], locations[:1], misaligned_pages, page, keep_count, None
-        )
+        remnant_store_fp8(x_gpu[:1], locations[:1], misaligned_pages, page, keep_count)
     before = cache.clone()
     bad = torch.tensor([0, -1, page * 2], device="cuda", dtype=torch.int64)
-    remnant_store_fp4(x_gpu[:3], bad, cache, page, keep_count, f_gpu[:3])
+    remnant_store_fp8(x_gpu[:3], bad, cache, page, keep_count)
     assert torch.equal(cache, before)
 
 
 def _attention_case(keep_count: int, heads: int, page: int):
-    from sgl_kernel.flash_mla import remnant_store_fp4
+    from sgl_kernel.flash_mla import remnant_store_fp8
 
     torch.manual_seed(37)
-    x = torch.randn((2, page, 512)).bfloat16()
+    x = fake_quant_compressed_kv(torch.randn((2, page, 512)).bfloat16())
     x[0].zero_()
     expected, values = _oracle(x, keep_count)
     expected[0].zero_()
     cache = torch.zeros_like(expected, device="cuda")
     loc = torch.arange(page, 2 * page, device="cuda", dtype=torch.int64)
     x_gpu = x[1].cuda()
-    remnant_store_fp4(x_gpu, loc, cache, page, keep_count, None)
+    remnant_store_fp8(x_gpu, loc, cache, page, keep_count)
     swa = _make_swa_cache(2, 128, torch.device("cuda"))
     swa_raw = swa.view(torch.uint8).as_strided((2, swa.stride(0)), (swa.stride(0), 1))
     # Balance SWA and global contributions so loader faults cannot hide behind
@@ -205,7 +195,7 @@ def _attention_case(keep_count: int, heads: int, page: int):
         swa=swa,
         indices=indices,
         cache=cache,
-        cache_view=cache.view(2, page, 1, keep_count // 2 + 96),
+        cache_view=cache.view(2, page, 1, keep_count + 72),
         extra=extra,
         lengths=lengths,
         swa_values=swa_values,
@@ -283,23 +273,23 @@ def _run_remnant(t):
 @pytest.mark.parametrize("keep_count", COUNTS)
 @pytest.mark.parametrize("heads", [64, 128])
 @pytest.mark.parametrize("page", [128, 256])
-def test_fp4_remnant(keep_count, heads, page):
+def test_v41_remnant(keep_count, heads, page):
     t = _attention_case(keep_count, heads, page)
     for actual, reference in zip(_run_remnant(t), _attention_reference(t)):
         torch.testing.assert_close(actual.cpu(), reference, atol=0.02, rtol=0.02)
 
 
 @GPU
-def test_fp4_large_offsets():
+def test_v41_large_offsets():
     """Place the second physical page beyond 2 GiB for both writer and reader."""
-    from sgl_kernel.flash_mla import remnant_store_fp4
+    from sgl_kernel.flash_mla import remnant_store_fp8
 
     t = _attention_case(256, 64, 128)
-    row_bytes = 224
+    row_bytes = 328
     stride = 2**31 + 256
     storage = torch.empty(stride + t.page * row_bytes, device="cuda", dtype=torch.uint8)
     pages = storage.as_strided((2, t.page * row_bytes), (stride, 1))
-    remnant_store_fp4(t.x, t.loc, pages, t.page, 256, None)
+    remnant_store_fp8(t.x, t.loc, pages, t.page, 256)
     torch.testing.assert_close(pages[1], t.cache[1], rtol=0, atol=0)
     t.cache_view = storage.as_strided(
         (2, t.page, 1, row_bytes), (stride, row_bytes, row_bytes, 1)
@@ -311,8 +301,8 @@ def test_fp4_large_offsets():
 @GPU
 @pytest.mark.parametrize("keep_count", [64, 256, 448])
 @pytest.mark.parametrize("heads", [64, 128])
-def test_fp4_graph_and_stream(keep_count, heads):
-    from sgl_kernel.flash_mla import remnant_store_fp4
+def test_v41_graph_and_stream(keep_count, heads):
+    from sgl_kernel.flash_mla import remnant_store_fp8
 
     t = _attention_case(keep_count, heads, 128)
     stream = torch.cuda.Stream()
@@ -320,7 +310,7 @@ def test_fp4_graph_and_stream(keep_count, heads):
     with torch.cuda.stream(stream):
 
         def run():
-            remnant_store_fp4(t.x, t.loc, t.cache, t.page, keep_count, None)
+            remnant_store_fp8(t.x, t.loc, t.cache, t.page, keep_count)
             return _run_remnant(t)
 
         run()
@@ -346,7 +336,7 @@ def test_fp4_graph_and_stream(keep_count, heads):
 
 
 @GPU
-def test_fp4_pool_allocations(tmp_path):
+def test_v41_pool_allocations(tmp_path):
     """Reconcile actual fixed-capacity storage, separately accounting for shared layers."""
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
         DeepSeekV4SingleKVPool,
@@ -389,12 +379,12 @@ def test_fp4_pool_allocations(tmp_path):
                         remnant_owner_layers=(2,),
                         kv_layout=KVLayout.V4
                         if profile is None
-                        else KVLayout.V41_FP4_REMNANT,
+                        else KVLayout.V41_FP8_REMNANT,
                     )
                     stride = (
                         math.ceil(page * 584 / 576) * 576
                         if profile is None
-                        else page * 128
+                        else page * 136
                     )
                     assert (
                         sum(_gpu_storages(edge).values())
@@ -512,7 +502,7 @@ def test_fp4_pool_allocations(tmp_path):
             # Source layers 2/8/14 own C2 rows, layer 20 owns C1 rows.
             # Stock H100 pages align a 584-byte row area to 576 bytes.
             expected_global = 0
-            for layer, row_bytes in zip(SOURCES, (128, 224, 320, 224)):
+            for layer, row_bytes in zip(SOURCES, (136, 328, 520, 328)):
                 page = 256 // RATIOS[layer]
                 slots = full // RATIOS[layer]
                 stride = (
@@ -551,8 +541,8 @@ def test_fp4_pool_allocations(tmp_path):
 @GPU
 @pytest.mark.parametrize("ratio", [1, 2])
 @pytest.mark.parametrize("keep_count", [64, 256, 448])
-def test_fp4_compressor_boundary(ratio, keep_count):
-    from sgl_kernel.flash_mla import remnant_store_fp4
+def test_v41_compressor_boundary(ratio, keep_count):
+    from sgl_kernel.flash_mla import remnant_store_fp8
     from sglang.srt.layers.attention.deepseek_v4_backend import DeepseekV4AttnBackend
     from sglang.srt.layers.attention.dsv4.dsv41_sparse import DeepseekV41Compressor
 
@@ -576,20 +566,11 @@ def test_fp4_compressor_boundary(ratio, keep_count):
         captured["index_latent"] = latent.clone()
         return torch.zeros((n, 128), device="cuda", dtype=torch.bfloat16)
 
-    layout = KVLayout.V41_FP4_REMNANT
-    cache = torch.zeros(
-        (2, 128 * (keep_count // 2 + 96)), device="cuda", dtype=torch.uint8
-    )
+    layout = KVLayout.V41_FP8_REMNANT
+    cache = torch.zeros((2, 128 * (keep_count + 72)), device="cuda", dtype=torch.uint8)
 
-    def store(**kwargs):
-        remnant_store_fp4(
-            kwargs["cache_k"],
-            kwargs["loc"],
-            cache,
-            128,
-            keep_count,
-            kwargs["freqs_cis"],
-        )
+    def store(*, layer_id, loc, cache_k):
+        remnant_store_fp8(cache_k, loc, cache, 128, keep_count)
 
     def index_store(**kwargs):
         captured["index_written"] = kwargs["cache_k"].clone()
@@ -628,24 +609,25 @@ def test_fp4_compressor_boundary(ratio, keep_count):
         * compressor.norm.weight.float()
     ).bfloat16()
     torch.testing.assert_close(latent, expected_norm, rtol=2**-6, atol=2**-20)
-    from sglang.srt.layers.attention.dsv4.dsv41_sparse import rope_tail
+    from sglang.srt.layers.attention.dsv4.dsv41_sparse import _rope_fq4
 
-    rotated = rope_tail(latent, freq, 64).cpu()
+    # Pruning starts from the same rotated, FP4-rounded rows native stores.
     source = torch.zeros((2, 128, 512), dtype=torch.bfloat16)
-    source[1, :n] = rotated
+    source[1, :n] = _rope_fq4(latent, freq, 64, compressed_kv=True).cpu()
     expected, _ = _oracle(source, keep_count)
     expected[0].zero_()
     # Untouched rows stay byte-zero rather than receiving quantized zero scales.
-    expected[1, n * (keep_count // 2 + 64) : 128 * (keep_count // 2 + 64)].zero_()
-    expected[1, 128 * (keep_count // 2 + 64) + n * 32 :].zero_()
+    data_bytes = keep_count + 64
+    expected[1, n * data_bytes : 128 * data_bytes].zero_()
+    expected[1, 128 * data_bytes + n * 8 :].zero_()
     torch.testing.assert_close(cache.cpu(), expected, rtol=0, atol=0)
 
 
 @GPU
 @pytest.mark.parametrize("keep_count", [64, 256, 448])
 @torch.inference_mode()
-def test_fp4_c2_decode_store(keep_count, monkeypatch):
-    """Actual C2 decode pooling carries state into the unpruned/Remnant FP4 writer.
+def test_v41_c2_decode_store(keep_count, monkeypatch):
+    """Actual C2 decode pooling carries state into the Remnant writer.
 
     Author: Winston Cai. Synthetic identity/zero-gate projections make the CPU
     expected pair an exact average, independent of the production pooling code.
@@ -679,7 +661,7 @@ def test_fp4_c2_decode_store(keep_count, monkeypatch):
         ratio=2,
         request_scoped=True,
     )
-    layout = KVLayout.V41_FP4_REMNANT
+    layout = KVLayout.V41_FP8_REMNANT
     page = 128
     from sglang.srt.mem_cache import deepseek_v4_memory_pool as pool_module
 
@@ -710,8 +692,8 @@ def test_fp4_c2_decode_store(keep_count, monkeypatch):
     def index_store(**kwargs):
         captured["index_locations"] = kwargs["loc"].clone()
 
-    def store(*, layer_id, loc, cache_k, freqs_cis):
-        kv_pool.set_key_buffer_fused(0, loc, cache_k, freqs_cis)
+    def store(*, layer_id, loc, cache_k):
+        kv_pool.set_key_buffer_fused(0, loc, cache_k)
 
     pool = SimpleNamespace(
         get_attention_compress_states=lambda _: state,
@@ -757,7 +739,7 @@ def test_fp4_c2_decode_store(keep_count, monkeypatch):
     expected_state[:, 512:] = -float("inf")
     expected_cache = torch.zeros(kv_pool.kv_buffer[0].shape, dtype=torch.uint8)
     # Independent physical record widths, also asserted by the startup fixture.
-    data_bytes = keep_count // 2 + 64
+    data_bytes = keep_count + 64
     coordinates = torch.arange(512)
     for step, (positions, raw_locations, output_locations) in enumerate(calls):
         x_cpu = torch.stack(
@@ -791,20 +773,21 @@ def test_fp4_c2_decode_store(keep_count, monkeypatch):
         rotated[:, 448:] = (
             torch.view_as_real(tail * freqs_cpu[group_positions]).flatten(1).bfloat16()
         )
+        finished = fake_quant_compressed_kv(rotated)
         for row, loc in enumerate(output_locations):
             if loc <= 0:
                 continue
             # The indexer must see all coordinates even when the global writer
             # subsequently removes half of them in Packed mode.
             assert torch.count_nonzero(expected_latent[row]) == 512
-            record, _ = _oracle(rotated[row].reshape(1, 1, 512), keep_count)
+            record, _ = _oracle(finished[row].reshape(1, 1, 512), keep_count)
             page_id, slot = divmod(loc, page)
             expected_cache[page_id, slot * data_bytes : (slot + 1) * data_bytes] = (
                 record[0, :data_bytes]
             )
-            scale_start = page * data_bytes + slot * 32
-            expected_cache[page_id, scale_start : scale_start + 32] = record[
-                0, data_bytes : data_bytes + 32
+            scale_start = page * data_bytes + slot * 8
+            expected_cache[page_id, scale_start : scale_start + 8] = record[
+                0, data_bytes:
             ]
         core.raw_out_loc = torch.tensor(raw_locations, device="cuda", dtype=torch.int64)
         core.c2_out_loc = torch.tensor(
@@ -835,17 +818,16 @@ def test_fp4_c2_decode_store(keep_count, monkeypatch):
         )
 
 
-def test_fp4_backend_dispatch():
+def test_v41_backend_dispatch():
     import sys
     from unittest import mock
 
     from sglang.srt.layers.attention import deepseek_v4_backend as module
     from sglang.srt.layers.attention.deepseek_v4_backend import DSV4AttnMetadata
-    from sglang.srt.remnant import capture
 
     for ratio, layer_id in ((1, 20), (2, 3)):
         profile = _profile(64, {2: 448})
-        row_bytes = 96 + profile.count_for(layer_id) // 2
+        row_bytes = profile.count_for(layer_id) + 72
         core = mock.Mock(spec=DSV4AttnMetadata)
         core.swa_page_indices = torch.zeros((1, 64), dtype=torch.int32)
         core.swa_topk_lengths = torch.tensor([64], dtype=torch.int32)
@@ -863,7 +845,7 @@ def test_fp4_backend_dispatch():
         )
         pool.get_extra_key_page_size.return_value = 128
         pool.get_extra_key_bytes_per_token.return_value = row_bytes
-        pool.get_extra_key_layout.return_value = KVLayout.V41_FP4_REMNANT
+        pool.get_extra_key_layout.return_value = KVLayout.V41_FP8_REMNANT
         backend = SimpleNamespace(
             mtp_enabled=False,
             trtllm_attn=False,
@@ -892,7 +874,6 @@ def test_fp4_backend_dispatch():
                 "get_model",
                 return_value=SimpleNamespace(remnant_profile=profile),
             ),
-            mock.patch.object(capture, "enabled", return_value=False),
             mock.patch.dict(
                 sys.modules,
                 {"sgl_kernel.flash_mla": SimpleNamespace(remnant_attention=remnant)},
@@ -917,7 +898,7 @@ def test_fp4_backend_dispatch():
 
 @GPU
 @pytest.mark.parametrize("heads", [64, 128])
-def test_fp4_fragment_masks(heads):
+def test_v41_fragment_masks(heads):
     # Multiple queries, partial final tiles and a validity mask that changes by query.
     t = _attention_case(256, heads, 128)
     t.q = t.q[:, :1].expand(-1, 3, -1, -1).contiguous()

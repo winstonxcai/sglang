@@ -240,7 +240,7 @@ MODELS = {
 }
 ROWS = {
     "dsv4": [136, 200, 264, 328, 392, 456, 520],
-    "dsv41": [128, 160, 192, 224, 256, 288, 320],
+    "dsv41": [136, 200, 264, 328, 392, 456, 520],
     "glm53": [128, 192, 256, 320, 384, 448, 512],
 }
 
@@ -368,7 +368,7 @@ def test_layer_row_geometry(family, count):
     "family,owner,expected",
     [
         ("dsv4", 2, 1968),
-        ("dsv41", 1, 1536),
+        ("dsv41", 1, 2304),
         ("glm53", 2, 1920),
     ],
 )
@@ -484,13 +484,13 @@ def test_parent_launchers():
     [
         ("baseline", 1, 716),
         ("baseline", 2, 358),
-        ("remnant", 1, 260),
-        ("remnant", 2, 226),
+        ("remnant", 1, 268),
+        ("remnant", 2, 326),
     ],
 )
 def test_v41_pool_sizing_preserves_upstream_baseline(mode, ratio, expected):
     # Upstream budgets 584 logical bytes per global row on SM90. The owner
-    # geometry for Remnant is 128 or 320 plus the unchanged index allocation.
+    # geometry for Remnant is 136 or 520 plus the unchanged index allocation.
     function = production_node(
         "model_executor/pool_configurator.py",
         ast.FunctionDef,
@@ -502,7 +502,7 @@ def test_v41_pool_sizing_preserves_upstream_baseline(mode, ratio, expected):
     pool = SimpleNamespace(
         kv_bytes=584,
         low_ratio_index_bytes=132,
-        _get_paged_kv_bytes_per_token=lambda r: {1: 128, 2: 320}[r],
+        _get_paged_kv_bytes_per_token=lambda r: {1: 136, 2: 520}[r],
     )
     assert ns[function.name](pool, ratio) == expected
 
@@ -759,6 +759,7 @@ def test_flashmla_wrappers_dispatch_to_serving_extension():
     binding = "python/sglang/kernels/aot/python/sgl_kernel/flash_mla.py"
     store_c4 = _load_function(binding, "remnant_store_c4", namespace)
     store_fp4 = _load_function(binding, "remnant_store_fp4", namespace)
+    store_fp8 = _load_function(binding, "remnant_store_fp8", namespace)
     attention = _load_function(binding, "remnant_attention", namespace)
 
     planes = (sentinel.values, sentinel.bitmap, sentinel.scales)
@@ -769,6 +770,10 @@ def test_flashmla_wrappers_dispatch_to_serving_extension():
     store_fp4(sentinel.x, sentinel.ids, sentinel.pages, 32, 64)
     serving_ops.remnant_store_fp4.assert_called_once_with(
         sentinel.x, sentinel.ids, sentinel.pages, 32, 64, None
+    )
+    store_fp8(sentinel.x, sentinel.ids, sentinel.pages, 32, 64)
+    serving_ops.remnant_store_fp8.assert_called_once_with(
+        sentinel.x, sentinel.ids, sentinel.pages, 32, 64
     )
     swa, extra = Mock(), Mock()
     attention(sentinel.q, swa, sentinel.ids, None, sentinel.ids, None, extra,
@@ -785,6 +790,7 @@ def test_flashmla_wrappers_dispatch_to_serving_extension():
         None,
         ("remnant_store_c4", "CUDA"),
         ("remnant_store_fp4", "CUDA"),
+        ("remnant_store_fp8", "CUDA"),
         ("remnant_attention", "CUDA"),
         ("remnant_attention", "Meta"),
     ],
@@ -793,6 +799,7 @@ def test_flashmla_kernel_verification(missing):
     required = {
         ("sgl_kernel::remnant_store_c4", "CUDA"),
         ("sgl_kernel::remnant_store_fp4", "CUDA"),
+        ("sgl_kernel::remnant_store_fp8", "CUDA"),
         ("sgl_kernel::remnant_attention", "CUDA"),
         ("sgl_kernel::remnant_attention", "Meta"),
     }
@@ -806,7 +813,12 @@ def test_flashmla_kernel_verification(missing):
         seen.append((name, key))
         return (name, key) in available
 
-    schemas = SimpleNamespace(remnant_store_c4=1, remnant_store_fp4=1, remnant_attention=1)
+    schemas = SimpleNamespace(
+        remnant_store_c4=1,
+        remnant_store_fp4=1,
+        remnant_store_fp8=1,
+        remnant_attention=1,
+    )
     torch = SimpleNamespace(
         ops=SimpleNamespace(sgl_kernel=schemas),
         _C=SimpleNamespace(_dispatch_has_kernel_for_dispatch_key=has_kernel),

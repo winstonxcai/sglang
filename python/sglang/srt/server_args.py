@@ -269,14 +269,12 @@ class ServerArgs:
                 hf_config, "kv_source_layer_ids", None
             ):
                 raise ValueError(
-                    "Explicit V4.1 FP4 requires low-ratio caches with kv_source_layers"
+                    "V4.1 Remnant requires low-ratio caches with kv_source_layers"
                 )
             if any(r not in (0, 1, 2) for r in ratios):
-                raise ValueError(
-                    "Explicit V4.1 FP4 requires only ratio-1/2 global caches"
-                )
+                raise ValueError("V4.1 Remnant requires only ratio-1/2 global caches")
             if "DSpark" in str(getattr(hf_config, "architectures", ())):
-                raise ValueError("Explicit V4.1 FP4 does not support DSpark")
+                raise ValueError("V4.1 Remnant does not support DSpark")
         if self._kv_cache_model_family != "dsv4":
             return
 

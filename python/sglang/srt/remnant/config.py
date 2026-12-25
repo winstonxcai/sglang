@@ -116,10 +116,8 @@ class CacheProfile:
         return self.counts[self.owners[layer_id]]
 
     def row_bytes(self, layer_id: int) -> int:
-        count = self.count_for(layer_id)
-        if self.family == "dsv41":
-            return count // 2 + 64 + 32
-        return count + 64 + (8 if self.family == "dsv4" else 0)
+        # FP8 values, a 64 B bitmap and, on DeepSeek, one scale per 64 coordinates.
+        return self.count_for(layer_id) + 64 + (0 if self.family == "glm53" else 8)
 
     def page_bytes(self, layer_id: int, page_size: int) -> int:
         if page_size <= 0:
@@ -297,7 +295,7 @@ def resolve_dsv4_prefill_backend(backend: str = "auto") -> str:
 
 
 def validate_v41_cache_args(args: Any) -> None:
-    """Validate opt-in FP4 independently of V4 C4 dispatch publication."""
+    """Validate V4.1 Remnant independently of V4 C4 dispatch publication."""
     mode = getattr(args, "kv_cache_format", "baseline")
     if mode != "remnant" or model_family_of(args) != "dsv41":
         return

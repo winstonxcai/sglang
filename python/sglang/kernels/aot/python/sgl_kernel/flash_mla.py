@@ -491,6 +491,7 @@ def verify_remnant_kernels() -> None:
     for name, dispatch_key in (
         ("remnant_store_c4", "CUDA"),
         ("remnant_store_fp4", "CUDA"),
+        ("remnant_store_fp8", "CUDA"),
         ("remnant_attention", "CUDA"),
         ("remnant_attention", "Meta"),
     ):
@@ -517,6 +518,15 @@ def remnant_store_fp4(latent, locations, pages, page_size, count, freqs_cis=None
     freqs = None if freqs_cis is None else torch.view_as_real(freqs_cis)
     return torch.ops.sgl_kernel.remnant_store_fp4(
         latent, locations, pages, page_size, count, freqs
+    )
+
+
+def remnant_store_fp8(rows, locations, pages, page_size, count):
+    """Prune finished native rows into one V4.1 cache owner's FP8 paged storage."""
+    if _flashmla_import_error is not None:
+        raise _IMPORT_ERROR from _flashmla_import_error
+    return torch.ops.sgl_kernel.remnant_store_fp8(
+        rows, locations, pages, page_size, count
     )
 
 
