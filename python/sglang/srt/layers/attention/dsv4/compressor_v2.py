@@ -19,7 +19,6 @@ from sglang.kernels.ops.attention.dsv4 import (
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
 from sglang.srt import remnant as _sg_lr
 from sglang.srt.environ import envs
-from sglang.srt.remnant import capture as _capture
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.deepseek_v4_backend import DSV4Metadata
@@ -94,8 +93,6 @@ class CompressorBackendMixin:
         kv_cache_rope: Optional[torch.Tensor] = None,
         packed_pool=None,
         packed_layer_id: Optional[int] = None,
-        capture_batch=None,
-        capture_layer=None,
     ) -> None:
         assert compress_ratio == 4 or compress_ratio == 128
         assert rotate == is_indexer == (head_dim == 128)
@@ -130,18 +127,6 @@ class CompressorBackendMixin:
             out=compress_out,
             is_online=is_online,
         )
-
-        if _capture.enabled() and compress_ratio == 4 and not is_indexer:
-            _capture.observer().observe_raw(
-                capture_layer,
-                capture_batch,
-                kv_compressed,
-                plan,
-                out_loc,
-                norm.weight,
-                norm.variance_epsilon,
-                freqs_cis_cache,
-            )
 
         if compress_ratio == 4 and not is_indexer and _sg_lr.packed_enabled():
             if kv_layout is not KVLayout.V4:
@@ -303,8 +288,6 @@ class CompressorBackendMixin:
             bf16_store=bf16_store,
             packed_pool=packed_pool,
             packed_layer_id=packed_layer_id,
-            capture_batch=forward_batch,
-            capture_layer=layer_id,
             kv_scale_cache=kv_scale_cache,
             rope_cache=(
                 (compressor.fp4_cos, compressor.fp4_sin) if use_hip_fp4 else None

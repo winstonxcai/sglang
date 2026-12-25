@@ -70,12 +70,6 @@ def validate(args: Any, hf_config: Any, *, model_dtype: Any) -> None:
         or getattr(args, "pp_size", 1) != 1
     ):
         unsupported.append("requires TP1/2/4/8 and PP1")
-    if getattr(hf_config, "vision_config", None) is not None and not getattr(
-        args, "language_model_only", False
-    ):
-        unsupported.append(
-            "multimodal GLM configuration requires --language-model-only"
-        )
     for name in (
         "enable_two_batch_overlap",
         "enable_kv_cache_sharding",

@@ -549,11 +549,9 @@ class DSV4AttnMetadata:
             )
         self.trtllm_swa_lens = _tile_padded(
             SWA_WINDOW,
-            (
-                self.swa_topk_lengths.clamp_min(SWA_WINDOW)
-                if swa_width > SWA_WINDOW
-                else None
-            ),
+            self.swa_topk_lengths.clamp_min(SWA_WINDOW)
+            if swa_width > SWA_WINDOW
+            else None,
         )
         for ratio in self.low_ratios:
             lengths = self.sparse_topk_lengths(ratio)
@@ -1208,14 +1206,7 @@ class DeepseekV4AttnBackend(
         self._bcg_tail_metadata: Dict[int, DSV4Metadata] = {}
         self.dsa_topk_backend: DSATopKBackend = DSATopKBackend.resolve(model_runner)
         self.dsv4_prefill_backend = getattr(kernel, "dsv4_prefill_backend", "auto")
-        # Author: Winston Cai. Freeze debug/CLI precedence before any cache reader
-        # is selected; later attention calls never reinterpret the environment.
-        self._q8kv8_sparse_prefill = use_dsv4_q8kv8_sparse_prefill(
-            self.dsv4_prefill_backend
-        )
-        if self._q8kv8_sparse_prefill and get_model().cache_model_family == "dsv41" and get_model().kv_cache_format == "remnant":
-            raise ValueError("Explicit V4.1 FP4 requires BF16 sparse prefill")
-        if self._q8kv8_sparse_prefill:
+        if use_dsv4_q8kv8_sparse_prefill(self.dsv4_prefill_backend):
             if not get_platform().is_sm90:
                 raise ValueError(
                     "DeepSeek-V4 flashmla_sparse_q8 prefill requires SM90 CUDA GPUs."
@@ -1268,7 +1259,7 @@ class DeepseekV4AttnBackend(
                 )
             if self.token_to_kv_pool.request_window is not None:
                 raise RuntimeError("Packed does not support encoder SWA bounded replay")
-            if self._q8kv8_sparse_prefill:
+            if use_dsv4_q8kv8_sparse_prefill(self.dsv4_prefill_backend):
                 raise RuntimeError("Packed currently requires BF16 sparse prefill")
             if self.token_to_kv_pool._unified_kv:
                 raise RuntimeError("packed is incompatible with unified KV")
@@ -3828,7 +3819,7 @@ class DeepseekV4AttnBackend(
                 and self.forward_metadata.late_layer_tail is None
                 and token_to_kv_pool.request_window is None
             ):
-                if self._q8kv8_sparse_prefill:
+                if use_dsv4_q8kv8_sparse_prefill(self.dsv4_prefill_backend):
                     return self._forward_prefill_sparse_q8kv8(
                         q=q,
                         layer_id=layer_id,
@@ -3922,7 +3913,7 @@ class DeepseekV4AttnBackend(
                         extra_indices=extra_indices,
                         extra_topk_length=extra_topk_lengths,
                     )
-                attention_result = flash_mla_with_kvcache(
+                o = flash_mla_with_kvcache(
                     q=q,
                     k_cache=swa_k_cache,
                     head_dim_v=self.head_dim_v,
@@ -3937,31 +3928,9 @@ class DeepseekV4AttnBackend(
                     extra_k_cache=extra_k_cache,
                     extra_indices_in_kvcache=extra_indices,
                     extra_topk_length=extra_topk_lengths,
-                )
-                o = attention_result[0]
+                )[0]
 
             o = o.squeeze(1)
-            from sglang.srt.remnant import capture as _capture
-
-            if _capture.enabled() and compress_ratio == 4:
-                _capture.observer().observe_attention(
-                    layer_id,
-                    forward_batch,
-                    q,
-                    swa_k_cache,
-                    extra_k_cache,
-                    swa_page_indices,
-                    extra_indices,
-                    swa_topk_lengths,
-                    extra_topk_lengths,
-                    attn_sink,
-                    self.softmax_scale,
-                    o,
-                    SWA_WINDOW,
-                    token_to_kv_pool.page_size // 4,
-                    flashmla_metadata,
-                    attention_result[1] if not get_platform().is_sm120 else None,
-                )
             return o
 
         raise NotImplementedError("ragged attention")
@@ -3980,12 +3949,6 @@ class DeepseekV4AttnBackend(
         workspace that flash_mla_sparse_fwd reads through per-query rebased indices."""
         if _is_xpu:
             from sgl_kernel import flash_mla_sparse_fwd
-        elif get_platform().is_sm90 and get_model().cache_model_family == "dsv41" and get_model().kv_cache_format == "remnant":
-            # Author: Winston Cai. All explicit-FP4 layers, including C0/SWA,
-            # share the role-divergent prefill synchronization specialization.
-            from sgl_kernel.flash_mla import (
-                flash_mla_fp4_sparse_fwd as flash_mla_sparse_fwd,
-            )
         else:
             from sgl_kernel.flash_mla import flash_mla_sparse_fwd
 

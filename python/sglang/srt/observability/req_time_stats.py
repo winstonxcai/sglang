@@ -11,10 +11,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Utilities for Request Time Stats.
-
-Remnant request timing metadata: Author: Winston Cai.
-"""
+"""Utilities for Request Time Stats."""
 
 from __future__ import annotations
 
@@ -515,9 +512,6 @@ class APIServerReqTimeStats(ReqTimeStatsBase):
                 self.created_time
             )
         if self.created_time > 0.0 and self.first_token_time > self.created_time:
-            meta_info["first_output_ts"] = convert_time_to_realtime(
-                self.first_token_time
-            )
             meta_info["first_token_latency"] = self.get_first_token_latency()
         if self.api_server_dispatch_finish_time > 0.0:
             meta_info["api_server_dispatch_finish_ts"] = convert_time_to_realtime(

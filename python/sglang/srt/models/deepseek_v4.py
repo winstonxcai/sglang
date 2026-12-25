@@ -188,9 +188,7 @@ from sglang.srt.multimodal.deepseek_v41_image_processing import (
     image_token_types,
     materialize_image_gpu,
 )
-from sglang.srt.remnant import deepseek_profile_for_layer
 from sglang.srt.runtime_context import (
-    get_model,
     get_device,
     get_exec,
     get_forward,
@@ -1034,11 +1032,6 @@ class MqaAttentionBase(nn.Module):
         )
 
     def _kernel_num_heads(self, num_tokens: int) -> int:
-        if get_platform().is_sm90 and deepseek_profile_for_layer(
-            get_model().remnant_profile, self.layer_id
-        ) is not None:
-            return self.n_local_heads
-
         if self.attn_tp_size == 1:
             return self.n_local_heads
 
@@ -2521,12 +2514,8 @@ class MQALayer(MqaAttentionBase):
             fuse_mxfp8_quant = (
                 self.use_flashinfer_mxfp8_wo_b and not get_forward().sp_active
             )
-            from sglang.srt.remnant import capture as _capture
-
             fuse_rope_wo_a = (
-                self.use_fused_wo_a
-                and 0 < o.shape[0] <= _FUSED_WO_A_MAX_TOKENS
-                and not _capture.enabled()
+                self.use_fused_wo_a and 0 < o.shape[0] <= _FUSED_WO_A_MAX_TOKENS
             )
 
             if _is_npu:
@@ -2550,16 +2539,6 @@ class MQALayer(MqaAttentionBase):
                     inverse=True,
                 )
 
-            if _capture.enabled() and self.compress_ratio == 4:
-                _capture.observer().observe_output(
-                    self.layer_id,
-                    forward_batch,
-                    o,
-                    self.freqs_cis,
-                    positions,
-                    self.attn_tp_rank,
-                    self.n_local_heads,
-                )
             o = o.view(o.shape[0], self.n_local_groups, -1)
 
             if fuse_rope_wo_a:

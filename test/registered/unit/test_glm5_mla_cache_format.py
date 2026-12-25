@@ -140,11 +140,9 @@ def test_glm_text_only_checkpoint_without_vision_tower():
     )
 
 
-def test_multimodal_checkpoint_requires_text_only_launch():
+def test_multimodal_checkpoint_keeps_its_native_launch():
     multimodal = SimpleNamespace(text_config=MODEL, vision_config=object())
-    with pytest.raises(ValueError, match="language-model-only"):
-        config.validate(args(), multimodal, model_dtype="bfloat16")
-    config.validate(args(language_model_only=True), multimodal, model_dtype="bfloat16")
+    config.validate(args(), multimodal, model_dtype="bfloat16")
 
 
 @pytest.mark.parametrize(
@@ -569,102 +567,6 @@ def test_yaml_resolves_distinct_merged_owners(parser, tmp_path):
     assert parser.parse_args(
         merger.merge_config_with_args(["--config", str(file)])
     ).kv_cache_layer_keep_counts == '{"1": 448}'
-
-
-@pytest.mark.parametrize(
-    "cache_format,has_vision,explicit,disaggregated,text_only,mrope",
-    [
-        ("remnant", False, False, False, True, False),
-        ("remnant", False, True, False, True, False),
-        ("remnant", True, True, False, True, False),
-        ("remnant", True, False, False, None, None),
-        ("baseline", True, False, False, False, True),
-        ("baseline", True, False, True, True, True),
-    ],
-)
-def test_glm_model_constructor_selects_vision_and_positions(
-    cache_format, has_vision, explicit, disaggregated, text_only, mrope
-):
-    # Load the real constructor and weight filtering with only the model
-    # building blocks replaced. No checkpoint, CUDA, Triton, or TileLang.
-    class Module:
-        def determine_num_fused_shared_experts(self):
-            pass
-
-        def named_parameters(self):
-            return ()
-
-    calls = []
-    text = SimpleNamespace(
-        **vars(MODEL),
-        tie_word_embeddings=True,
-        rope_scaling={"mrope_section": [16, 24, 24]},
-        mhc=False,
-        n_routed_experts=0,
-    )
-    hf = SimpleNamespace(
-        text_config=text,
-        vision_config=object() if has_vision else None,
-        language_only=disaggregated,
-        language_model_only=explicit,
-    )
-    settings = args(kv_cache_format=cache_format, language_model_only=explicit)
-    if text_only is None:
-        with pytest.raises(ValueError, match="language-model-only"):
-            config.validate(settings, hf, model_dtype="bfloat16")
-        return
-    config.validate(settings, hf, model_dtype="bfloat16")
-
-    def vision_constructor(vision, **kwargs):
-        calls.append(("vision", vision))
-        return object()
-
-    module = ast.ClassDef(
-        name="Glm",
-        bases=[ast.Name(id="Module", ctx=ast.Load())],
-        keywords=[],
-        body=[
-            production_node(
-                "models/glm5_next.py",
-                ast.FunctionDef,
-                name,
-                "Glm5NextForConditionalGeneration",
-            )
-            for name in ("__init__", "load_weights")
-        ],
-        decorator_list=[],
-    )
-    namespace = dict(
-        Module=Module,
-        vision_utils=SimpleNamespace(
-            update_vit_attn_dummy_heads_config=lambda item: calls.append(("heads", item)),
-            pad_vit_attn_dummy_heads=lambda *a: calls.append(("pad", a[1])),
-        ),
-        get_parallel=lambda: SimpleNamespace(
-            pp_group=SimpleNamespace(is_last_rank=True, world_size=1)
-        ),
-        is_deepseek_dsa=lambda _: True,
-        Glm5NextModel=lambda *a, **kw: SimpleNamespace(embed_tokens=object()),
-        add_prefix=lambda name, prefix: name,
-        LogitsProcessor=lambda _: object(),
-        LazyValue=lambda factory: factory,
-        get_attn_tp_context=lambda: SimpleNamespace(init_context=lambda *a: None),
-        get_mm=lambda: SimpleNamespace(mm_enable_dp_encoder=False),
-        Glm5NextVisionModel=vision_constructor,
-        FusedMoE=SimpleNamespace(make_expert_params_mapping=lambda **kw: ()),
-        DeepseekV2WeightLoaderMixin=SimpleNamespace(post_load_weights=lambda *a, **kw: None),
-    )
-    exec("from __future__ import annotations\n" + ast.unparse(module), namespace)
-    model = namespace["Glm"](hf)
-    assert model.language_only is text_only
-    assert model.is_mrope_enabled is mrope
-    assert (model.visual is None) is text_only
-    model.load_weights([("visual.test.weight", object())])
-    assert calls == (
-        []
-        if text_only
-        else [("heads", hf), ("vision", hf.vision_config), ("pad", "visual.test.weight")]
-    )
 
 
 def _load_function(relative, name, namespace):

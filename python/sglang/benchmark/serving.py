@@ -5,7 +5,6 @@
 
 """
 Benchmark online serving with dynamic requests.
-Author: Winston Cai. (recorded tool-call benchmark support)
 
 Usage:
 python3 -m sglang.benchmark.serving --backend sglang --num-prompt 10
@@ -147,12 +146,7 @@ def _combine_openai_chat_content(message: Dict[str, Any]) -> str:
     # standard field when both are present to avoid counting the same tokens
     # twice on servers that expose aliases.
     reasoning = message.get("reasoning_content") or message.get("reasoning") or ""
-    # Tool-call-only responses are real output too. Keep their deltas for
-    # first-output timing; serialized text is only a retokenization diagnostic,
-    # while the server's usage count supplies generated-token throughput.
-    tool_calls = message.get("tool_calls")
-    tool_text = json.dumps(tool_calls, ensure_ascii=False) if tool_calls else ""
-    return reasoning + (message.get("content") or "") + tool_text
+    return reasoning + (message.get("content") or "")
 
 
 def wait_for_endpoint(url: str, timeout_sec: int = 60) -> bool:
@@ -494,8 +488,6 @@ async def async_request_openai_chat_completions(
 
         generated_text = ""
         output_len = request_func_input.output_len
-        usage_received = False
-        require_usage = bool((payload.get("stream_options") or {}).get("include_usage"))
         ttft = 0.0
         st = time.perf_counter()
         output.start_time = st
@@ -549,15 +541,9 @@ async def async_request_openai_chat_completions(
                                 data = json.loads(chunk)
                                 # Check for usage info in final chunks. OpenAI-compatible
                                 # servers may emit usage-only chunks with choices=[].
-                                reported_tokens = (data.get("usage") or {}).get(
-                                    "completion_tokens"
+                                output_len = (data.get("usage") or {}).get(
+                                    "completion_tokens", output_len
                                 )
-                                if (
-                                    type(reported_tokens) is int
-                                    and reported_tokens >= 0
-                                ):
-                                    output_len = reported_tokens
-                                    usage_received = True
                                 _record_server_prompt_len(data, output)
 
                                 if getattr(args, "cache_report", False):
@@ -589,12 +575,6 @@ async def async_request_openai_chat_completions(
                                     most_recent_timestamp = timestamp
                                     generated_text += content
 
-                        if require_usage and not usage_received:
-                            raise ValueError(
-                                "Server omitted requested streaming completion-token usage"
-                            )
-                        if require_usage and ttft == 0.0:
-                            raise ValueError("Server returned no output event")
                         output.generated_text = generated_text
                         output.success = True
                         output.latency = latency

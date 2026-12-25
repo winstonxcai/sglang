@@ -2333,20 +2333,21 @@ def test_v4_and_glm_cutoff_ties_count_and_bitmap(count):
 
 @pytest.mark.parametrize("queries", [1, 17], ids=["decode", "prefill"])
 @pytest.mark.parametrize(
-    "family,cache_format,layer_id,ratio,local_heads,rank,expected_heads,remnant",
+    "family,cache_format,layer_id,ratio,local_heads,rank,remnant",
     [
-        ("dsv4", "remnant", 0, 4, 8, 3, 8, True),
-        ("dsv4", "remnant", 1, 0, 8, 3, 64, False),
-        ("dsv41", "remnant", 1, 2, 16, 1, 16, True),
-        ("dsv41", "remnant", 3, 2, 8, 5, 8, True),
-        ("dsv41", "baseline", 3, 2, 8, 5, 64, False),
-        ("dsv4", "remnant", 0, 4, 64, 0, 64, True),
+        ("dsv4", "remnant", 0, 4, 8, 3, True),
+        ("dsv4", "remnant", 1, 0, 8, 3, False),
+        ("dsv41", "remnant", 1, 2, 16, 1, True),
+        ("dsv41", "remnant", 3, 2, 8, 5, True),
+        ("dsv41", "baseline", 3, 2, 8, 5, False),
+        ("dsv4", "remnant", 0, 4, 64, 0, True),
     ],
 )
 def test_deepseek_head_width_reaches_attention(
-    queries, family, cache_format, layer_id, ratio, local_heads, rank, expected_heads,
-    remnant, monkeypatch,
+    queries, family, cache_format, layer_id, ratio, local_heads, rank, remnant,
+    monkeypatch,
 ):
+    """Both cache formats must see the same 64 padded heads as upstream."""
     import ast
     from types import SimpleNamespace
     from unittest.mock import Mock
@@ -2392,7 +2393,7 @@ def test_deepseek_head_width_reaches_attention(
         trtllm_attn=False,
         is_dsv41=family == "dsv41",
         _use_sparse_prefill=lambda *a, **k: queries > 1,
-        _q8kv8_sparse_prefill=False,
+        dsv4_prefill_backend="auto",
         _forward_prefill_sparse=Mock(),
         head_dim_v=512,
         softmax_scale=512**-0.5,
@@ -2402,6 +2403,7 @@ def test_deepseek_head_width_reaches_attention(
         "get_model": lambda: model,
         "deepseek_profile_for_layer": cache.deepseek_profile_for_layer,
         "_is_xpu": False,
+        "use_dsv4_q8kv8_sparse_prefill": lambda policy: False,
         "_maybe_precompute_flashmla_sched_meta": Mock(),
         "DSV4AttnMetadata": type(core),
         "DeepSeekV4TokenToKVPool": type(pool),
@@ -2430,7 +2432,7 @@ def test_deepseek_head_width_reaches_attention(
         _attn_sink_local=None,
     )
     heads = env["_kernel_num_heads"](layer, queries)
-    assert heads == expected_heads
+    assert heads == 64
     sink = env["_local_attn_sink"](layer, heads)
     expected = list(range(rank * local_heads, (rank + 1) * local_heads))
     assert sink.tolist() == expected + [0] * (heads - local_heads)
@@ -2440,10 +2442,6 @@ def test_deepseek_head_width_reaches_attention(
     monkeypatch.setitem(
         sys.modules, "sgl_kernel.flash_mla",
         SimpleNamespace(remnant_attention=run_remnant, flash_mla_with_kvcache=run_baseline),
-    )
-    monkeypatch.setitem(
-        sys.modules, "sglang.srt.remnant",
-        SimpleNamespace(capture=SimpleNamespace(enabled=lambda: False)),
     )
     env["_forward_attention"](
         backend, q, q, q, layer, SimpleNamespace(), ratio,
