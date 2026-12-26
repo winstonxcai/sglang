@@ -1305,11 +1305,11 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         return ceil_align(cap + headroom, self.page_size)
 
     def _get_paged_kv_bytes_per_token(self, compress_ratio: int = 0) -> float:
-        if compress_ratio in (1, 2, 4) and get_model().kv_cache_format == "remnant":
+        if compress_ratio in (1, 2, 4) and get_model().kv_cache_format != "baseline":
             from sglang.srt.remnant.dsv4 import keep_counts, row_bytes
 
             counts = keep_counts(
-                self.stage_owner_layers[compress_ratio], get_model().kv_cache_keep_count
+                self.stage_owner_layers[compress_ratio], get_model().kv_cache_survivors
             )
             return sum(map(row_bytes, counts)) / len(counts)
         # Unified rings, the NPU pool and the trtllm uniform-FP8 pool do not go
@@ -1353,7 +1353,7 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         compress state is priced per SWA slot (c4) or as fixed bytes (c128, ratio 2)."""
         if ratio in (1, 2):
             kv_bytes = self.kv_bytes
-            if get_model().kv_cache_format == "remnant":
+            if get_model().kv_cache_format != "baseline":
                 kv_bytes = self._get_paged_kv_bytes_per_token(ratio)
             return (kv_bytes + self.low_ratio_index_bytes) / ratio
         if ratio == 4:

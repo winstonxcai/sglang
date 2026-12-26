@@ -87,7 +87,7 @@ def write_profile(path, *, matching):
 
 def profile_args(path):
     return dict(
-        kv_cache_format="remnant",
+        kv_cache_format="attune",
         kv_cache_mask_profile=str(path),
         kv_cache_mask_profile_sha256=hashlib.sha256(
             Path(path).read_bytes()
@@ -174,7 +174,7 @@ class TestRemnantServer(CustomTestCase):
             os.environ["SGLANG_JIT_DEEPGEMM_PRECOMPILE"] = "0"  # compile what is used
             cases = {
                 "native": {},
-                "pruned": dict(kv_cache_format="remnant", kv_cache_keep_count=384),
+                "pruned": dict(kv_cache_format="mustafar", kv_cache_survivors=384),
                 "rotated": write_profile(root / "rotated.pt", matching=True),
                 "mismatched": write_profile(root / "mismatched.pt", matching=False),
             }

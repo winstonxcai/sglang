@@ -52,21 +52,26 @@ class Model(msgspec.Struct):
     kv_cache_format: A[
         str,
         Arg(
-            help="KV cache rows. Remnant keeps only the largest-magnitude coordinates "
-            "of each 512-dimensional latent (DeepSeek-V4 and V4.1 Flash, GLM-5.3-Flash).",
-            choices=["baseline", "remnant"],
+            help="KV cache rows. Mustafar (arXiv 2505.22913) keeps only the largest "
+            "magnitudes of each 512-dimensional latent (DeepSeek-V4 and V4.1 Flash, "
+            "GLM-5.3-Flash). Attune chooses them in a trained basis and needs "
+            "--kv-cache-mask-profile (DeepSeek-V4-Flash).",
+            choices=["baseline", "mustafar", "attune"],
         ),
     ] = "baseline"
-    kv_cache_keep_count: A[
+    kv_cache_survivors: A[
         int,
-        Arg(help="Coordinates a Remnant row keeps, 64 through 384 in steps of 64."),
+        Arg(
+            help="Coordinates of 512 that a Mustafar row keeps, 64 through 448 in steps "
+            "of 64. At 448 a GLM-5.3-Flash row is as large as a baseline one."
+        ),
     ] = 256
     kv_cache_mask_profile: A[
         Optional[str],
         Arg(
-            help="File of trained rotations for Remnant rows on DeepSeek-V4-Flash. Each "
+            help="File of trained rotations for Attune rows on DeepSeek-V4-Flash. Each "
             "compressed layer stores its rows in its rotated basis and keeps the "
-            "profile's own count, in place of --kv-cache-keep-count."
+            "profile's own count, so --kv-cache-survivors does not apply."
         ),
     ] = None
     kv_cache_mask_profile_sha256: A[

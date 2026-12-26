@@ -1,4 +1,4 @@
-"""Launch checks, row sizes and pool dispatch of ``--kv-cache-format remnant``.
+"""Launch checks, row sizes and pool dispatch of ``--kv-cache-format mustafar`` and ``attune``.
 
 Author: Winston Cai.
 """
@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -35,7 +35,7 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 GLM = SimpleNamespace(text_config=SimpleNamespace(model_type="glm5_next_text"))
 DSV4 = SimpleNamespace(model_type="deepseek_v4", compress_ratios=[0, 4, 128, 4])
 DSV41 = SimpleNamespace(model_type="deepseek_v41")
-FORMATS = [("baseline", 584, 512), ("remnant", 328, 320)]
+FORMATS = [("baseline", 584, 512), ("mustafar", 328, 320)]
 
 
 def orthogonal(n=448):
@@ -56,6 +56,7 @@ def write_profile(directory, keep_counts):
     path = Path(directory) / "profile.pt"
     torch.save({"format": "remnant-rotation-mask-v1", "layers": layers}, path)
     return dict(
+        kv_cache_format="attune",
         kv_cache_mask_profile=str(path),
         kv_cache_mask_profile_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
     )
@@ -63,11 +64,11 @@ def write_profile(directory, keep_counts):
 
 def launch_args(**changes):
     values = dict(
-        kv_cache_format="remnant",
+        kv_cache_format="mustafar",
         kv_cache_mask_profile=None,
         kv_cache_mask_profile_sha256=None,
         enable_unified_cache_external_linker=False,
-        kv_cache_keep_count=256,
+        kv_cache_survivors=256,
         speculative_algorithm=None,
         disaggregation_mode="null",
         dcp_size=1,
@@ -97,13 +98,14 @@ class TestRemnantLaunchChecks(CustomTestCase):
 
     def test_supported_launches(self):
         for hf_config in (GLM, DSV4, DSV41):
-            for keep in (64, 256, 384):
-                self.validate(hf_config, kv_cache_keep_count=keep)
+            for keep in (64, 256, 448):
+                self.validate(hf_config, kv_cache_survivors=keep)
 
     def test_rejects_paths_that_cannot_read_pruned_rows(self):
         for hf_config, changes in (
-            (GLM, dict(kv_cache_keep_count=448)),
-            (GLM, dict(kv_cache_keep_count=100)),
+            (GLM, dict(kv_cache_survivors=512)),
+            (DSV4, dict(kv_cache_format="attune")),  # needs a mask profile
+            (GLM, dict(kv_cache_survivors=100)),
             (GLM, dict(is_sm90=False)),
             (GLM, dict(kv_cache_dtype="bfloat16")),
             (GLM, dict(dsa_decode_backend="flashmla_kv")),
@@ -256,7 +258,7 @@ class TestRemnantPools(CustomTestCase):
             with self.subTest(kv_cache_format=kv_cache_format):
                 self.publish(kv_cache_format)
                 pool = self.make_v41_pool()
-                is_pruned = kv_cache_format == "remnant"
+                is_pruned = kv_cache_format == "mustafar"
                 self.assertIs(type(pool.swa_kv_pool), DeepSeekV4SingleKVPool)
                 for layer_id, page_size in ((2, 128), (3, 256), (4, 256)):
                     _, _, kv_pool = pool.layer_mapping[layer_id]
@@ -279,7 +281,7 @@ class TestRemnantPools(CustomTestCase):
                     )
 
     def test_v41_writes_go_to_the_pruned_store(self):
-        self.publish("remnant")
+        self.publish("mustafar")
         pool = self.make_v41_pool()
         rows, slots = torch.zeros(1, 512, dtype=torch.bfloat16), torch.tensor([300])
         with patch.object(dsv4, "store_remnant_rows") as store:
@@ -294,7 +296,7 @@ class TestRemnantPools(CustomTestCase):
             with self.subTest(kv_cache_format=kv_cache_format):
                 self.publish(kv_cache_format)
                 pool = self.make_v4_pool()
-                is_pruned = kv_cache_format == "remnant"
+                is_pruned = kv_cache_format == "mustafar"
                 c4 = pool.layer_mapping[3].compress_kv_pool
                 self.assertIs(type(c4) is dsv4.RemnantC4KVPool, is_pruned)
                 self.assertEqual(pool.get_extra_key_bytes_per_token(3), row_bytes)
@@ -320,7 +322,7 @@ class TestRemnantPools(CustomTestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         profile = write_profile(directory.name, {1: 64, 3: 192})
-        self.publish("remnant", **profile)
+        self.publish(**profile)
         return rotation.layer_masks()
 
     def test_each_masked_layer_has_its_own_row_width(self):
@@ -368,7 +370,7 @@ class TestRemnantPools(CustomTestCase):
                 self.assertTrue(torch.equal(decoder, masks[layer_id].decoder))
 
     def test_v4_compressor_stores_latents_before_norm_and_rope(self):
-        self.publish("remnant")
+        self.publish("mustafar")
         self.check_compressor_store(None, "norm_store_remnant_rows")
 
     def test_v4_compressor_stores_masked_latents_in_the_trained_basis(self):
@@ -443,6 +445,22 @@ class TestRemnantPools(CustomTestCase):
                     ),
                     row_bytes,
                 )
+
+    def test_glm_reader_is_told_the_rows_are_pruned(self):
+        """At 448 survivors a pruned row is as wide as a native one, so its width says nothing."""
+        from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
+
+        kv, indices = torch.zeros(4, 1, 512), torch.zeros(1, 64, dtype=torch.int32)
+        module = "sglang.kernels.ops.attention.dsa.tilelang_kernel"
+        for kv_cache_format, pruned in (("baseline", False), ("mustafar", True)):
+            self.publish(kv_cache_format, kv_cache_survivors=448)
+            kernel = SimpleNamespace(tilelang_sparse_fwd=Mock())
+            with patch.dict("sys.modules", {module: kernel}):
+                DeepseekSparseAttnBackend._forward_tilelang(
+                    None, torch.zeros(1, 64, 512), kv, 512, indices, 1.0
+                )
+            call = kernel.tilelang_sparse_fwd.call_args
+            self.assertIs(call.kwargs["pruned"], pruned)
 
 
 if __name__ == "__main__":

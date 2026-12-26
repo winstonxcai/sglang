@@ -24,7 +24,7 @@ def remnant_source() -> str:
 
 @tilelang.jit(out_idx=[4], pass_configs=pass_configs)
 def remnant_store_kernel(keep_count: int):
-    assert keep_count in range(64, 385, 64)
+    assert keep_count in range(64, 449, 64)
     rows, slots = T.symbolic("rows"), T.symbolic("slots")
     row_stride = T.symbolic("row_stride")
     source = remnant_source()

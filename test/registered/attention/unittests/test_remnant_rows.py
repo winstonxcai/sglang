@@ -24,7 +24,7 @@ register_cuda_ci(
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
-KEEP_COUNTS = [64, 128, 192, 256, 384]
+KEEP_COUNTS = [64, 128, 192, 256, 384, 448]
 ROTATED_KEEP_COUNTS = [64, 128, 192]
 PATTERNS = ["finished", "random", "ties", "zeros", "wide"]
 V4_PATTERNS = ["random", "ties", "zeros", "wide"]
@@ -613,7 +613,7 @@ def test_glm_attention_matches_native_on_dense_rows(keep, heads, batch):
         indices[0, :, :1000] = -1
         q = torch.randn((batch, heads, 512), device="cuda", dtype=torch.bfloat16)
         torch.testing.assert_close(
-            tilelang_sparse_fwd(q, cache, indices, SCALE),
+            tilelang_sparse_fwd(q, cache, indices, SCALE, pruned=True),
             tilelang_sparse_fwd(q, dense, indices, SCALE),
             rtol=0,
             atol=0,
