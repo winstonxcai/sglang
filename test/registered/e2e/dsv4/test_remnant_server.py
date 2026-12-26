@@ -171,6 +171,7 @@ class TestRemnantServer(CustomTestCase):
                 config = json.load(response) | {"num_hidden_layers": LAYERS}
             (root / "config.json").write_text(json.dumps(config))
             os.environ["SGLANG_DSV4_FP4_EXPERTS"] = "1"  # no weights to detect it from
+            os.environ["SGLANG_JIT_DEEPGEMM_PRECOMPILE"] = "0"  # compile what is used
             cases = {
                 "native": {},
                 "pruned": dict(kv_cache_format="remnant", kv_cache_keep_count=384),
@@ -179,20 +180,19 @@ class TestRemnantServer(CustomTestCase):
             }
             if os.environ.get("REMNANT_MASK_PROFILE"):
                 cases["trained"] = profile_args(os.environ["REMNANT_MASK_PROFILE"])
-            results = {name: serve(directory, **cache) for name, cache in cases.items()}
-
-        native = results["native"]["prompt"]
-        error = {
-            name: ((r["prompt"] - native).norm() / (native - native.mean()).norm())
-            for name, r in results.items()
-        }
-        for name, r in results.items():
-            print(
-                f"RESULT {name}: prompt error vs native {error[name]:.4f}, "
-                f"decode vs prefill {r['decode_vs_prefill']:.4f}, "
-                f"prefix cache vs prefill {r['cached_vs_prefill']:.4f}",
-                flush=True,
-            )
+            results, error = {}, {}
+            for name, cache in cases.items():
+                r = results[name] = serve(directory, **cache)
+                native = results["native"]["prompt"]
+                error[name] = (r["prompt"] - native).norm() / (
+                    native - native.mean()
+                ).norm()
+                print(
+                    f"RESULT {name}: prompt error vs native {error[name]:.4f}, "
+                    f"decode vs prefill {r['decode_vs_prefill']:.4f}, "
+                    f"prefix cache vs prefill {r['cached_vs_prefill']:.4f}",
+                    flush=True,
+                )
         # A rotated row keeps as many values as a pruned one, so it loses about as much.
         self.assertGreater(error["pruned"], 0)
         self.assertLess(error["rotated"], 1.5 * error["pruned"])
