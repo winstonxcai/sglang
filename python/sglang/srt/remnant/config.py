@@ -1,4 +1,4 @@
-"""Startup checks for ``--kv-cache-format mustafar`` and ``remnant``.
+"""Startup checks for ``--kv-cache-format mustafar`` and ``attune``.
 
 Author: Winston Cai. Only paths that would misread or bypass a pruned row are rejected.
 """
@@ -17,8 +17,8 @@ KEEP_COUNTS = range(64, 449, 64)
 
 def mask_profile_problems(args: Any, config: Any) -> list[str]:
     """Why the trained rotations cannot serve this model; reads the profile."""
-    if args.kv_cache_format != "remnant":
-        return ["--kv-cache-mask-profile needs --kv-cache-format remnant"]
+    if args.kv_cache_format != "attune":
+        return ["--kv-cache-mask-profile needs --kv-cache-format attune"]
     if config.model_type != "deepseek_v4":
         return ["--kv-cache-mask-profile supports DeepSeek-V4 only"]
     if args.kv_cache_mask_profile_sha256 is None:
@@ -81,7 +81,7 @@ def validate(args: Any, model_config: Any) -> None:
             problems.append("both DSA backends must be tilelang")
     else:
         problems.append(f"model type {config.model_type} is not supported")
-    if args.kv_cache_format == "remnant" and args.kv_cache_mask_profile is None:
+    if args.kv_cache_format == "attune" and args.kv_cache_mask_profile is None:
         problems.append("it needs --kv-cache-mask-profile")
     if args.kv_cache_mask_profile is not None:
         problems += mask_profile_problems(args, config)
