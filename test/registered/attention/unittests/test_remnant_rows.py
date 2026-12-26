@@ -465,7 +465,9 @@ def test_v41_rotated_rows_match_reference(keep, n, pattern):
     features = rotate(x.double(), encoder.double().T)
     mask = largest((features * bias.double().exp()).float(), keep, lower_wins=True)
     kept = features.masked_fill(~mask, 0)
-    gain = features.norm(dim=-1, keepdim=True) / kept.norm(dim=-1, keepdim=True)
+    # The floor matters here: a "zeros" row holds about 1e-12 of energy.
+    energy, left = (v.square().sum(-1, keepdim=True) + 1e-12 for v in (features, kept))
+    gain = (energy / left).sqrt()
     written = slots > 0
     expected = torch.zeros((8 * page_size, 512))
     expected[slots[written]] = quantize((kept * gain).bfloat16().float())[written]
@@ -707,7 +709,7 @@ def test_glm_attention_matches_native_on_dense_rows(keep, heads, batch):
         indices[0, :, :1000] = -1
         q = torch.randn((batch, heads, 512), device="cuda", dtype=torch.bfloat16)
         torch.testing.assert_close(
-            tilelang_sparse_fwd(q, cache, indices, SCALE),
+            tilelang_sparse_fwd(q, cache, indices, SCALE, pruned=True),
             tilelang_sparse_fwd(q, dense, indices, SCALE),
             rtol=0,
             atol=0,
