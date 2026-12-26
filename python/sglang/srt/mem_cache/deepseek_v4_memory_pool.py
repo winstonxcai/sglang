@@ -23,6 +23,7 @@ from sglang.kernels.ops.attention.dsv4.kv_layout import (
 from sglang.kernels.ops.attention.dsv4.kv_norm_rope_store import (
     fused_k_norm_rope_uniform_fp8,
 )
+from sglang.kernels.ops.attention.dsv4.rotated_rows import store_rotated_window
 from sglang.kernels.ops.attention.dsv4.unified_kv_kernels import layout
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.environ import envs
@@ -903,6 +904,8 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
     # object.__new__ stubs (disagg wire test) skip __init__; False is the env
     # default, so the fp8 PD/HiCache refuses don't AttributeError on them.
     _unified_kv_fp8 = False
+    # Layers whose window rows are stored in a trained basis, and its matrix.
+    window_decoders: Mapping[int, torch.Tensor] = {}
 
     def __init__(
         self,
@@ -1183,8 +1186,14 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         ratio_pool_cls = {}
         if get_model().kv_cache_format == "remnant":
             from sglang.srt.remnant.dsv4 import pool_classes
+            from sglang.srt.remnant.rotation import layer_masks
 
-            ratio_pool_cls = pool_classes(get_model().kv_cache_keep_count)
+            ratio_pool_cls = pool_classes(
+                self.sources_by_ratio, get_model().kv_cache_keep_count
+            )
+            self.window_decoders = {
+                layer: mask.decoder.to(device) for layer, mask in layer_masks().items()
+            }
         self._init_compressed_pools(
             stage_ratios=stage_ratios,
             page_size=page_size,
@@ -1875,8 +1884,13 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
     def get_extra_key_bytes_per_token(self, layer_id: int) -> int:
         """Last dim of the ``(pages, page_size, 1, bytes)`` view the attention
         kernel detects the extra cache's format from."""
-        _, _, compress_kv_pool = self.layer_mapping[layer_id]
+        _, source, compress_kv_pool = self.layer_mapping[layer_id]
         assert compress_kv_pool is not None
+        if get_model().kv_cache_format == "remnant":
+            from sglang.srt.remnant.dsv4 import RemnantKVPool, row_bytes
+
+            if isinstance(compress_kv_pool, RemnantKVPool):
+                return row_bytes(compress_kv_pool.keep_counts[source])
         return compress_kv_pool.kv_cache_total_dim
 
     def get_swa_key_layout(self) -> KVLayout:
@@ -2067,6 +2081,19 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                 positions,
                 swa_loc,
                 self.swa_kv_pool.get_key_buffer(self._swa_local_layer_id(layer_id)),
+            )
+            return
+        if layer_id in self.window_decoders:
+            store_rotated_window(
+                kv,
+                kv_weight,
+                eps,
+                freqs_cis,
+                positions,
+                swa_loc,
+                self.get_swa_raw_buffer(layer_id),
+                self.swa_page_size,
+                decoder=self.window_decoders[layer_id],
             )
             return
         fused_k_norm_rope_flashmla(

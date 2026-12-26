@@ -237,7 +237,11 @@ class CompressorBackendMixin:
             _, source, compress_kv_pool = token_to_kv_pool.layer_mapping[layer_id]
             assert compress_kv_pool is not None
             if isinstance(compress_kv_pool, RemnantC4KVPool):
-                set_latents = partial(compress_kv_pool.set_latents, source)
+                set_latents = partial(
+                    compress_kv_pool.set_latents,
+                    source,
+                    rotation=getattr(compressor, "rotation", None),
+                )
             kv_cache = token_to_kv_pool.get_extra_key_buffer(layer_id)
             page_size = token_to_kv_pool.get_extra_key_page_size(layer_id)
             # The pool's page format (V4, or the V4.1 fp8 / fp4 layouts).

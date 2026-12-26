@@ -4,7 +4,7 @@ Author: Winston Cai.
 """
 
 from functools import partial
-from typing import Callable, Optional
+from typing import Callable, Optional, Sequence
 
 import torch
 
@@ -19,8 +19,10 @@ from sglang.kernels.ops.attention.dsv4.remnant_rows import (
     norm_store_remnant_rows,
     store_remnant_rows,
 )
+from sglang.kernels.ops.attention.dsv4.rotated_rows import store_rotated_rows
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4SingleKVPool
+from sglang.srt.remnant.rotation import RowWriter, layer_masks
 
 
 def row_bytes(keep_count: int) -> int:
@@ -28,21 +30,29 @@ def row_bytes(keep_count: int) -> int:
     return keep_count + 64 + 8
 
 
+def keep_counts(layers: Sequence[int], keep_count: int) -> list[int]:
+    """What each of `layers` keeps: its trained mask's count, or `keep_count` without one."""
+    masks = layer_masks()
+    return [masks[i].keep_count if i in masks else keep_count for i in layers]
+
+
 class RemnantKVPool(DeepSeekV4SingleKVPool):
     """V4.1's ratio-1 and ratio-2 caches, which receive finished rows."""
 
     rope: Optional[Rope] = None
 
-    def __init__(self, *args, keep_count: int, **kwargs):
-        self.keep_count = keep_count
+    def __init__(self, *args, keep_counts: Sequence[int], **kwargs):
+        self.keep_counts = keep_counts  # one per layer of this pool
         super().__init__(*args, **kwargs)
 
+    def _create_buffers(self) -> None:
+        self._widths = map(row_bytes, self.keep_counts)
+        super()._create_buffers()
+
     def create_buffer(self, *, num_pages: int) -> torch.Tensor:
-        self.kv_cache_total_dim = row_bytes(self.keep_count)
-        self.bytes_per_page_padded = self.page_size * self.kv_cache_total_dim
         return torch.zeros(
             num_pages,
-            self.bytes_per_page_padded,
+            self.page_size * next(self._widths),
             dtype=torch.uint8,
             device=self.device,
         )
@@ -60,7 +70,7 @@ class RemnantKVPool(DeepSeekV4SingleKVPool):
             self.kv_buffer[layer_id],
             loc,
             page_size=self.page_size,
-            keep_count=self.keep_count,
+            keep_count=self.keep_counts[layer_id],
         )
 
     def expand_rows(
@@ -71,7 +81,7 @@ class RemnantKVPool(DeepSeekV4SingleKVPool):
             slots,
             out,
             page_size=self.page_size,
-            keep_count=self.keep_count,
+            keep_count=self.keep_counts[layer_id],
             rope=self.rope,
         )
 
@@ -82,7 +92,7 @@ class RemnantKVPool(DeepSeekV4SingleKVPool):
             self.kv_buffer[layer_id],
             slots,
             page_size=self.page_size,
-            keep_count=self.keep_count,
+            keep_count=self.keep_counts[layer_id],
             rope=self.rope,
         )
 
@@ -107,27 +117,34 @@ class RemnantC4KVPool(RemnantKVPool):
         norm: RMSNorm,
         freqs_cis: torch.Tensor,
         out_loc: torch.Tensor,
+        rotation: Optional[RowWriter] = None,
     ) -> None:
         # A layer compresses before it attends, so its reads see its own table.
         self.rope = torch.view_as_real(freqs_cis).flatten(-2), self.positions
-        norm_store_remnant_rows(
+        if rotation is None:
+            store = partial(norm_store_remnant_rows, norm_weight=norm.weight)
+        else:  # the encoder includes the norm weight
+            store = partial(store_rotated_rows, **rotation._asdict())
+        store(
             latents,
             plan,
             self.kv_buffer[layer_id],
             self.positions,
-            norm_weight=norm.weight,
             norm_eps=norm.variance_epsilon,
             out_loc=out_loc,
             page_size=self.page_size,
-            keep_count=self.keep_count,
+            keep_count=self.keep_counts[layer_id],
         )
 
 
-def pool_classes(keep_count: int) -> dict[int, Callable]:
+def pool_classes(
+    sources_by_ratio: dict[int, list[int]], keep_count: int
+) -> dict[int, Callable]:
     """The pruned pool of each compress ratio; the others stay native."""
-    finished = partial(RemnantKVPool, keep_count=keep_count)
+    classes = {1: RemnantKVPool, 2: RemnantKVPool, 4: RemnantC4KVPool}
     return {
-        1: finished,
-        2: finished,
-        4: partial(RemnantC4KVPool, keep_count=keep_count),
+        ratio: partial(
+            cls, keep_counts=keep_counts(sources_by_ratio.get(ratio, ()), keep_count)
+        )
+        for ratio, cls in classes.items()
     }

@@ -32,7 +32,7 @@ This fork adds `--kv-cache-format remnant` to SGLang v0.5.22. It keeps the large
 | DeepSeek-V4.1-Flash | 584 bytes | 328 bytes |
 | GLM-5.3-Flash (FP8 cache) | 512 bytes | 320 bytes |
 
-The fork also has kernels for a second method on DeepSeek-V4-Flash, called "rotated" below. It multiplies each row by a trained rotation and keeps 128 values (200 bytes a row). Window rows are rotated too, but keep all their values. Only its kernels are here: the server cannot use it yet, and the tests use a random rotation instead of a trained one.
+The fork also has kernels for a second method on DeepSeek-V4-Flash, called "rotated" below. It multiplies each row by a trained rotation and keeps 128 values (200 bytes a row). Window rows are rotated too, but keep all their values. To serve it, add `--kv-cache-mask-profile` (the file of trained rotations, which also sets how many values each layer keeps) and `--kv-cache-mask-profile-sha256`. One H200 has served the first six layers this way with random model weights (`test/registered/e2e/dsv4/test_remnant_server.py`); the full model has not been run on this code. The kernel tests below also use a random rotation.
 
 The results below are from one H200 on December 26, 2026, at commit `081d0e6`. These are kernel tests: no model weights were loaded.
 

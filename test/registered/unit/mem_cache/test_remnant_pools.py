@@ -3,7 +3,10 @@
 Author: Winston Cai.
 """
 
+import hashlib
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -18,8 +21,11 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
 )
 from sglang.srt.mem_cache.kv_cache_configurator import calculate_mla_kv_cache_dim
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
+from sglang.srt.model_executor.model_runner_components.weight_updater import (
+    _unsupported_derived_weight_cache_error,
+)
 from sglang.srt.model_executor.pool_configurator import DSV4PoolConfigurator
-from sglang.srt.remnant import config, dsv4
+from sglang.srt.remnant import config, dsv4, rotation
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -27,13 +33,40 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 GLM = SimpleNamespace(text_config=SimpleNamespace(model_type="glm5_next_text"))
-DSV4 = SimpleNamespace(model_type="deepseek_v4")
+DSV4 = SimpleNamespace(model_type="deepseek_v4", compress_ratios=[0, 4, 128, 4])
 DSV41 = SimpleNamespace(model_type="deepseek_v41")
 FORMATS = [("baseline", 584, 512), ("remnant", 328, 320)]
 
 
+def orthogonal(n=448):
+    return torch.linalg.qr(torch.randn(n, n, dtype=torch.float64))[0]
+
+
+def write_profile(directory, keep_counts):
+    """A mask profile file as run-barry's exporter writes it, and its launch arguments."""
+    layers = {}
+    for layer, keep_count in keep_counts.items():
+        decoder = orthogonal().float().contiguous()
+        layers[layer] = dict(
+            keep_count=keep_count,
+            encoder=decoder.T.contiguous(),
+            decoder=decoder,
+            bias=torch.randn(512),
+        )
+    path = Path(directory) / "profile.pt"
+    torch.save({"format": "remnant-rotation-mask-v1", "layers": layers}, path)
+    return dict(
+        kv_cache_mask_profile=str(path),
+        kv_cache_mask_profile_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+    )
+
+
 def launch_args(**changes):
     values = dict(
+        kv_cache_format="remnant",
+        kv_cache_mask_profile=None,
+        kv_cache_mask_profile_sha256=None,
+        enable_unified_cache_external_linker=False,
         kv_cache_keep_count=256,
         speculative_algorithm=None,
         disaggregation_mode="null",
@@ -76,6 +109,7 @@ class TestRemnantLaunchChecks(CustomTestCase):
             (GLM, dict(dsa_decode_backend="flashmla_kv")),
             (GLM, dict(enable_hisparse=True)),
             (DSV4, dict(enable_hisparse=True)),
+            (DSV4, dict(enable_unified_cache_external_linker=True)),
             (DSV4, dict(dsv4_prefill_backend="flashmla_sparse_q8")),
             (DSV41, dict(speculative_algorithm="DSPARK")),
             (DSV41, dict(dsv4_attn_backend="trtllm")),
@@ -86,12 +120,92 @@ class TestRemnantLaunchChecks(CustomTestCase):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 self.validate(hf_config, **changes)
 
+    def test_mask_profile_must_match_the_launch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            profile = write_profile(directory, {1: 64, 3: 192})
+            self.validate(DSV4, **profile)
+            sha256 = "kv_cache_mask_profile_sha256"
+            for hf_config, changes in (
+                (DSV4, dict(kv_cache_format="baseline")),
+                (DSV4, {sha256: None}),
+                (DSV4, {sha256: "0" * 64}),
+                (DSV4, dict(kv_cache_mask_profile=directory + "/missing.pt")),
+                (DSV41, {}),
+            ):
+                with self.subTest(changes=changes), self.assertRaises(ValueError):
+                    self.validate(hf_config, **(profile | changes))
+            for keep_counts in ({1: 64}, {1: 64, 3: 128, 5: 128}, {1: 64, 3: 100}):
+                with self.subTest(keep_counts=keep_counts):
+                    profile = write_profile(directory, keep_counts)
+                    with self.assertRaises(ValueError):
+                        self.validate(DSV4, **profile)
+
+
+class TestRotationFold(CustomTestCase):
+    def test_folded_attention_reads_rotated_rows_as_the_model_reads_its_own(self):
+        """A whole layer: folded weights on rotated rows give native's `wo_a` output."""
+        torch.manual_seed(0)
+        heads, groups, rank = 4, 2, 128
+
+        def linear(rows, columns):
+            codes, scales = rotation.quantize_blocks(torch.randn(rows, columns))
+            layer = torch.nn.Module()
+            layer.weight = torch.nn.Parameter(codes, requires_grad=False)
+            layer.weight_scale_inv = torch.nn.Parameter(scales, requires_grad=False)
+            layer.quant_method = object()
+            return layer
+
+        def served(layer):
+            return rotation.dequantize_blocks(layer.weight, layer.weight_scale_inv)
+
+        attn = torch.nn.Module()
+        attn.layer_id, attn.wo_a_fp8 = 1, True
+        attn.wq_b = linear(heads * 512, 256)
+        attn.wo_a = linear(groups * rank, heads // groups * 512)
+        attn.compressor = torch.nn.Module()
+        attn.compressor.norm = RMSNorm(512)
+        attn.compressor.norm.weight.data = torch.linspace(0.5, 1.5, 512)
+        decoder = orthogonal()
+        mask = rotation.LayerMask(
+            128, decoder.T.float(), decoder.float(), torch.randn(512)
+        )
+
+        def forward(keys):
+            x = torch.ones(256, dtype=torch.float64)
+            q = (served(attn.wq_b) @ x).view(heads, 512)
+            out = (q @ keys.T / 512**0.5).softmax(-1) @ keys
+            wo_a = attn.wo_a.weight.double()
+            if attn.wo_a_fp8:
+                wo_a = served(attn.wo_a)
+            wo_a = wo_a.view(groups, rank, -1)
+            return torch.einsum("gd,grd->gr", out.view(groups, -1), wo_a)
+
+        latents = torch.randn(7, 512, dtype=torch.float64)
+        keys = latents * attn.compressor.norm.weight
+        expected = forward(keys)
+        rotation.fold_attention(attn, mask)
+        # With E = D.T the encoder moves a row exactly into the basis D reads.
+        stored = latents @ attn.compressor.rotation.encoder.double()
+        actual = forward(stored)
+        # Only the weights' rounding is left, a few percent for E4M3.
+        self.assertLess((actual - expected).norm(), 0.1 * expected.norm())
+        self.assertGreater((forward(keys) - expected).norm(), 0.5 * expected.norm())
+        torch.testing.assert_close(attn.compressor.rotation.selection, mask.bias.exp())
+        # Native's BF16 path takes over `wo_a`, and its FP8 loader steps skip it.
+        self.assertFalse(attn.wo_a_fp8)
+        self.assertIs(attn.wo_a.weight.dtype, torch.bfloat16)
+        self.assertIsNone(attn.wo_a.quant_method)
+        self.assertIsNotNone(_unsupported_derived_weight_cache_error(attn))
+        with self.assertRaises(RuntimeError):  # folding twice would corrupt the weights
+            rotation.fold_attention(attn, mask)
+
 
 class TestRemnantPools(CustomTestCase):
-    def publish(self, kv_cache_format):
+    def publish(self, kv_cache_format, **changes):
         override = get_context().override_server_args(
             page_size=256,
             kv_cache_format=kv_cache_format,
+            **changes,
             dsa_prefill_backend="tilelang",
             dsa_decode_backend="tilelang",
         )
@@ -157,6 +271,7 @@ class TestRemnantPools(CustomTestCase):
 
                 planner = object.__new__(DSV4PoolConfigurator)
                 planner.kv_bytes, planner.low_ratio_index_bytes = 584, 68
+                planner.stage_owner_layers = pool.sources_by_ratio
                 for ratio in (1, 2):
                     self.assertEqual(
                         planner._compressed_bytes_per_full_token(ratio),
@@ -191,6 +306,7 @@ class TestRemnantPools(CustomTestCase):
                 planner = object.__new__(DSV4PoolConfigurator)
                 planner.c4_shrink_factor, planner.indexer_bytes_per_token = 1, 68
                 planner._unified, planner.kv_bytes = False, 584
+                planner.stage_owner_layers = pool.sources_by_ratio
                 planner.page_size = 256
                 page_bytes = pool.get_extra_key_buffer(3).shape[1]
                 if is_pruned:
@@ -200,8 +316,70 @@ class TestRemnantPools(CustomTestCase):
                     (page_bytes / 64 + 68) / 4,
                 )
 
+    def publish_masks(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        profile = write_profile(directory.name, {1: 64, 3: 192})
+        self.publish("remnant", **profile)
+        return rotation.layer_masks()
+
+    def test_each_masked_layer_has_its_own_row_width(self):
+        self.publish_masks()
+        pool = self.make_v4_pool()
+        total = 0
+        for layer_id, keep_count in ((1, 64), (3, 192)):
+            row_bytes = pool.get_extra_key_bytes_per_token(layer_id)
+            self.assertEqual(row_bytes, keep_count + 72)
+            page_bytes = pool.get_extra_key_buffer(layer_id).shape[1]
+            self.assertEqual(page_bytes, 64 * row_bytes)
+            _, source, c4 = pool.layer_mapping[layer_id]
+            with patch.object(dsv4, "expand_remnant_rows") as expand:
+                c4.expand_rows(source, torch.tensor([70]), torch.empty(1, 1, 512))
+            self.assertEqual(expand.call_args.kwargs["keep_count"], keep_count)
+            total += (row_bytes + 68) / 4
+        planner = object.__new__(DSV4PoolConfigurator)
+        planner.c4_shrink_factor, planner.indexer_bytes_per_token = 1, 68
+        planner.stage_owner_layers = pool.sources_by_ratio
+        self.assertEqual(2 * planner._compressed_bytes_per_full_token(4), total)
+
+    def test_only_masked_layers_rotate_their_window_rows(self):
+        masks = self.publish_masks()
+        pool = self.make_v4_pool()
+        args = dict(
+            swa_loc=torch.tensor([5]),
+            kv=torch.zeros(1, 512, dtype=torch.bfloat16),
+            kv_weight=torch.ones(512, dtype=torch.bfloat16),
+            eps=1e-6,
+            freqs_cis=torch.ones(8, 32, dtype=torch.complex64),
+            positions=torch.tensor([3]),
+        )
+        module = "sglang.srt.mem_cache.deepseek_v4_memory_pool."
+        for layer_id in range(4):
+            with (
+                patch(module + "store_rotated_window") as rotated,
+                patch(module + "fused_k_norm_rope_flashmla") as native,
+            ):
+                pool.set_swa_key_buffer_radix_fused_norm_rope(layer_id, **args)
+            is_masked = layer_id in masks
+            self.assertEqual(rotated.call_count, is_masked)
+            self.assertEqual(native.call_count, not is_masked)
+            if is_masked:
+                decoder = rotated.call_args.kwargs["decoder"]
+                self.assertTrue(torch.equal(decoder, masks[layer_id].decoder))
+
     def test_v4_compressor_stores_latents_before_norm_and_rope(self):
         self.publish("remnant")
+        self.check_compressor_store(None, "norm_store_remnant_rows")
+
+    def test_v4_compressor_stores_masked_latents_in_the_trained_basis(self):
+        self.publish_masks()
+        writer = rotation.RowWriter(torch.eye(512), torch.ones(512))
+        kwargs = self.check_compressor_store(writer, "store_rotated_rows")
+        self.assertIs(kwargs["encoder"], writer.encoder)
+        self.assertIs(kwargs["selection"], writer.selection)
+        self.assertEqual(kwargs["keep_count"], 192)
+
+    def check_compressor_store(self, rotation_writer, store_name):
         pool = self.make_v4_pool()
         latents, plan, out_loc = torch.zeros(1, 512), object(), torch.tensor([70])
         freqs = torch.polar(torch.ones(16, 32), torch.rand(16, 32))
@@ -214,6 +392,7 @@ class TestRemnantPools(CustomTestCase):
             ape=torch.zeros(4, 1024),
             freqs_cis=freqs,
             norm=norm,
+            rotation=rotation_writer,
             compute_kv_score=lambda x, batch: x,
             get_state_pool=lambda backend: SimpleNamespace(
                 kv_score_buffer=SimpleNamespace(kv_score=torch.zeros(2, 4, 2048))
@@ -230,7 +409,7 @@ class TestRemnantPools(CustomTestCase):
         with (
             patch.object(compressor_v2, "compress_forward", return_value=latents),
             patch.object(compressor_v2, "compress_norm_rope_store") as native_store,
-            patch.object(dsv4, "norm_store_remnant_rows") as store,
+            patch.object(dsv4, store_name) as store,
         ):
             backend.forward_unified(latents, batch, 3, compressor)
         native_store.assert_not_called()
@@ -241,10 +420,12 @@ class TestRemnantPools(CustomTestCase):
         self.assertIs(args[2], c4.kv_buffer[1])
         self.assertIs(args[3], c4.positions)
         self.assertEqual(c4.positions.shape[0], c4.kv_buffer[1].shape[0] * 64)
-        self.assertIs(kwargs["norm_weight"], norm.weight)
+        if rotation_writer is None:
+            self.assertIs(kwargs["norm_weight"], norm.weight)
         self.assertIs(kwargs["out_loc"], out_loc)
         self.assertTrue(torch.equal(c4.rope[0], torch.view_as_real(freqs).flatten(-2)))
         self.assertIs(c4.rope[1], c4.positions)
+        return kwargs
 
     def test_glm_row_width(self):
         model_config = SimpleNamespace(
