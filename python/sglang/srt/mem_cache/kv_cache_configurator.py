@@ -1,4 +1,3 @@
-# Remnant GLM changes. Author: Winston Cai.
 from __future__ import annotations
 
 import gc
@@ -2345,22 +2344,10 @@ class KVCacheConfigurator:
             mla_pool_class=mla_pool_class,
             dsa_pool_class=dsa_pool_class,
         )
-        # Author: Winston Cai. Only hybrid full-attention layers change layout.
-        from sglang.srt.remnant.glm_config import enabled as glm_packed_enabled
+        if get_model().kv_cache_format == "remnant":
+            from sglang.srt.remnant.glm import RemnantDSATokenToKVPool
 
-        if glm_packed_enabled():
-            from sglang.srt.remnant.glm_pool import GLMPackedTokenToKVPool
-
-            from functools import partial
-
-            profile = get_model().remnant_profile
-            full_pool_class = partial(
-                GLMPackedTokenToKVPool,
-                keep_counts=tuple(
-                    profile.count_for(layer) for layer in full_attention_layer_ids
-                ),
-            )
-
+            full_pool_class = RemnantDSATokenToKVPool
         from sglang.srt.layers.attention.qsa.config import (
             parse_qsa_profile,
         )
@@ -3144,6 +3131,8 @@ def calculate_mla_kv_cache_dim(
         get_exec().kernel.dsa_prefill_backend == "tilelang"
         and get_exec().kernel.dsa_decode_backend == "tilelang"
     ):
+        if get_model().kv_cache_format == "remnant":
+            return get_model().kv_cache_keep_count + 64  # E4M3 bytes and the bitmap
         return kv_cache_dim
 
     quant_block_size = DSATokenToKVPool.quant_block_size

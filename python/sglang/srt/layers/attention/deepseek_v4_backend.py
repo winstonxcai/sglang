@@ -1,8 +1,3 @@
-"""DeepSeek V4 attention backend with Remnant decode dispatch.
-
-Author: Winston Cai.
-"""
-
 from __future__ import annotations
 
 import enum
@@ -53,7 +48,6 @@ from sglang.kernels.ops.speculative.dspark.dspark_attn_metadata import (
     BuildDsparkSwaPageIndices,
     ComputeDsparkWindowGather,
 )
-from sglang.srt import remnant as _sg_lr
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
@@ -112,9 +106,9 @@ from sglang.srt.layers.dp_attention import (
 from sglang.srt.mem_cache.deepseek_v4_compress_state import KVAndScore
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
+from sglang.srt.remnant.dsv4 import RemnantKVPool
 from sglang.srt.runtime_context import (
     get_exec,
-    get_model,
     get_parallel,
     get_platform,
     get_spec,
@@ -549,11 +543,9 @@ class DSV4AttnMetadata:
             )
         self.trtllm_swa_lens = _tile_padded(
             SWA_WINDOW,
-            (
-                self.swa_topk_lengths.clamp_min(SWA_WINDOW)
-                if swa_width > SWA_WINDOW
-                else None
-            ),
+            self.swa_topk_lengths.clamp_min(SWA_WINDOW)
+            if swa_width > SWA_WINDOW
+            else None,
         )
         for ratio in self.low_ratios:
             lengths = self.sparse_topk_lengths(ratio)
@@ -863,7 +855,7 @@ class DSV4AttnMetadata:
                 device=self.c4_topk_lengths_clamp1.device,
             )
             self.c4_sparse_page_indices = _pad_last_dim(self.c4_sparse_page_indices)
-            if is_prefill or _sg_lr.packed_enabled():
+            if is_prefill:
                 self.c4_sparse_raw_indices = torch.empty_like(
                     self.c4_sparse_page_indices
                 )
@@ -1208,14 +1200,7 @@ class DeepseekV4AttnBackend(
         self._bcg_tail_metadata: Dict[int, DSV4Metadata] = {}
         self.dsa_topk_backend: DSATopKBackend = DSATopKBackend.resolve(model_runner)
         self.dsv4_prefill_backend = getattr(kernel, "dsv4_prefill_backend", "auto")
-        # Author: Winston Cai. Freeze debug/CLI precedence before any cache reader
-        # is selected; later attention calls never reinterpret the environment.
-        self._q8kv8_sparse_prefill = use_dsv4_q8kv8_sparse_prefill(
-            self.dsv4_prefill_backend
-        )
-        if self._q8kv8_sparse_prefill and get_model().cache_model_family == "dsv41" and get_model().kv_cache_format == "remnant":
-            raise ValueError("Explicit V4.1 FP4 requires BF16 sparse prefill")
-        if self._q8kv8_sparse_prefill:
+        if use_dsv4_q8kv8_sparse_prefill(self.dsv4_prefill_backend):
             if not get_platform().is_sm90:
                 raise ValueError(
                     "DeepSeek-V4 flashmla_sparse_q8 prefill requires SM90 CUDA GPUs."
@@ -1253,40 +1238,6 @@ class DeepseekV4AttnBackend(
         ] = None
         self.online_c128_mtp = OnlineC128MTPController(self)
         self.sparse_prefill_workspace = SparsePrefillWorkspace(self.device)
-        if _sg_lr.packed_enabled():
-            args = model_runner.server_args
-            if self.device.type != "cuda":
-                raise RuntimeError("packed requires CUDA")
-            if self.index_topk != 512:
-                raise RuntimeError("packed requires index_topk=512")
-            if (
-                not get_platform().is_sm90
-                or self.token_to_kv_pool.kv_layout is not KVLayout.V4
-            ):
-                raise RuntimeError(
-                    "Packed v0.5.22 currently requires SM90 and the V4 layout"
-                )
-            if self.token_to_kv_pool.request_window is not None:
-                raise RuntimeError("Packed does not support encoder SWA bounded replay")
-            if self._q8kv8_sparse_prefill:
-                raise RuntimeError("Packed currently requires BF16 sparse prefill")
-            if self.token_to_kv_pool._unified_kv:
-                raise RuntimeError("packed is incompatible with unified KV")
-            if self.hisparse_coordinator is not None or args.enable_hisparse:
-                raise RuntimeError("packed is incompatible with HiSparse")
-            if args.speculative_algorithm is not None or self.mtp_enabled:
-                raise RuntimeError("packed is incompatible with speculative decode")
-            if args.disaggregation_mode != "null":
-                raise RuntimeError("packed is incompatible with disaggregation")
-            if (
-                args.cpu_offload_gb > 0
-                or args.disaggregation_decode_enable_offload_kvcache
-            ):
-                raise RuntimeError(
-                    "packed is incompatible with CPU or decode KV offload"
-                )
-            if get_parallel().enable_prefill_cp or get_parallel().attn_cp_size != 1:
-                raise RuntimeError("packed is incompatible with context parallelism")
         spec_alg = model_runner.spec_algorithm
         self.needs_cpu_seq_lens = not spec_alg.is_dspark() and (
             not _is_cuda or self.online_c128_mtp.enabled()
@@ -3433,7 +3384,7 @@ class DeepseekV4AttnBackend(
                     loc=slots,
                     cache_k=layer.indexer.index_keys(latent, freqs),
                 )
-        if pool.get_extra_key_layout(layer.layer_id).is_fp4:
+        if pool.get_extra_key_layout(layer.layer_id) is KVLayout.V41_FP4:
             # The fp4 cache stores e2m1 codes: the kernel rotates the tail and
             # rounds once, with no fake quantization in between.
             pool.set_extra_key_buffer_fused(
@@ -3595,8 +3546,7 @@ class DeepseekV4AttnBackend(
         # raw_indices; num_qo_tokens=0 drops the query-count clause, so this errs
         # to True. Paged attention under active CP needs the page indices.
         return (
-            get_model().kv_cache_format == "remnant"
-            or self.trtllm_attn
+            self.trtllm_attn
             or self.tail_forward_metadata is not None
             or self.forward_metadata.late_layer_tail is not None
             or self.token_to_kv_pool.request_window is not None
@@ -3697,11 +3647,7 @@ class DeepseekV4AttnBackend(
 
             extra_k_cache, extra_indices, extra_topk_lengths = None, None, None
             if compress_ratio != 0:
-                if compress_ratio == 4 and _sg_lr.packed_enabled():
-                    raw_indices = core_attn_metadata.c4_sparse_raw_indices
-                    assert raw_indices is not None
-                else:
-                    extra_k_cache = token_to_kv_pool.get_extra_key_buffer(layer_id)
+                extra_k_cache = token_to_kv_pool.get_extra_key_buffer(layer_id)
                 extra_indices = core_attn_metadata.sparse_page_indices(compress_ratio)
                 extra_topk_lengths = core_attn_metadata.sparse_topk_lengths(
                     compress_ratio
@@ -3743,8 +3689,6 @@ class DeepseekV4AttnBackend(
             swa_topk_lengths = match_num_queries(swa_topk_lengths, value=1)
             extra_indices = match_num_queries(extra_indices, value=-1)
             extra_topk_lengths = match_num_queries(extra_topk_lengths, value=1)
-            if compress_ratio == 4 and _sg_lr.packed_enabled():
-                raw_indices = match_num_queries(raw_indices, value=-1)
 
             if self.trtllm_attn:
                 # The uniform-FP8 pool is readable only by trtllm-gen.
@@ -3766,50 +3710,8 @@ class DeepseekV4AttnBackend(
                 swa_page_indices = swa_page_indices.unsqueeze(1)
             if extra_indices is not None and extra_indices.ndim == 2:
                 extra_indices = extra_indices.unsqueeze(1)
-            if (
-                compress_ratio == 4
-                and _sg_lr.packed_enabled()
-                and raw_indices is not None
-                and raw_indices.ndim == 2
-            ):
-                # FlashMLA's Remnant entry point uses the same
-                # [batch, query, top-k] shape as extra_indices.
-                raw_indices = raw_indices.unsqueeze(1)
 
             assert attn_sink is not None
-
-            profile = _sg_lr.deepseek_profile_for_layer(
-                get_model().remnant_profile, layer_id
-            )
-            if profile is not None:
-                from sgl_kernel.flash_mla import remnant_attention
-
-                bitmap = scales = raw_ids = freqs = None
-                if compress_ratio == 4:
-                    extra_k_cache, bitmap, scales = token_to_kv_pool.get_packed_buffers(
-                        layer_id
-                    )
-                    raw_ids = raw_indices
-                    freqs = torch.view_as_real(
-                        token_to_kv_pool.get_packed_freqs(layer_id)
-                    )
-                out, _ = remnant_attention(
-                    q,
-                    swa_k_cache,
-                    swa_page_indices,
-                    swa_topk_lengths,
-                    extra_indices,
-                    extra_topk_lengths,
-                    extra_k_cache,
-                    bitmap,
-                    scales,
-                    raw_ids,
-                    freqs,
-                    attn_sink,
-                    self.softmax_scale,
-                    profile.count_for(layer_id),
-                )
-                return out.squeeze(1)
 
             flashmla_metadata = core_attn_metadata.get_flashmla_metadata(compress_ratio)
 
@@ -3828,7 +3730,7 @@ class DeepseekV4AttnBackend(
                 and self.forward_metadata.late_layer_tail is None
                 and token_to_kv_pool.request_window is None
             ):
-                if self._q8kv8_sparse_prefill:
+                if use_dsv4_q8kv8_sparse_prefill(self.dsv4_prefill_backend):
                     return self._forward_prefill_sparse_q8kv8(
                         q=q,
                         layer_id=layer_id,
@@ -3913,6 +3815,11 @@ class DeepseekV4AttnBackend(
                 else:
                     from sgl_kernel.flash_mla import flash_mla_with_kvcache
 
+                _, source, pool = token_to_kv_pool.layer_mapping[layer_id]
+                if isinstance(pool, RemnantKVPool):
+                    extra_k_cache, extra_indices = pool.expand_pages(
+                        source, extra_indices
+                    )
                 if self.is_dsv41:
                     _maybe_precompute_flashmla_sched_meta(
                         flashmla_metadata,
@@ -3922,7 +3829,7 @@ class DeepseekV4AttnBackend(
                         extra_indices=extra_indices,
                         extra_topk_length=extra_topk_lengths,
                     )
-                attention_result = flash_mla_with_kvcache(
+                o = flash_mla_with_kvcache(
                     q=q,
                     k_cache=swa_k_cache,
                     head_dim_v=self.head_dim_v,
@@ -3937,31 +3844,9 @@ class DeepseekV4AttnBackend(
                     extra_k_cache=extra_k_cache,
                     extra_indices_in_kvcache=extra_indices,
                     extra_topk_length=extra_topk_lengths,
-                )
-                o = attention_result[0]
+                )[0]
 
             o = o.squeeze(1)
-            from sglang.srt.remnant import capture as _capture
-
-            if _capture.enabled() and compress_ratio == 4:
-                _capture.observer().observe_attention(
-                    layer_id,
-                    forward_batch,
-                    q,
-                    swa_k_cache,
-                    extra_k_cache,
-                    swa_page_indices,
-                    extra_indices,
-                    swa_topk_lengths,
-                    extra_topk_lengths,
-                    attn_sink,
-                    self.softmax_scale,
-                    o,
-                    SWA_WINDOW,
-                    token_to_kv_pool.page_size // 4,
-                    flashmla_metadata,
-                    attention_result[1] if not get_platform().is_sm120 else None,
-                )
             return o
 
         raise NotImplementedError("ragged attention")
@@ -3980,12 +3865,6 @@ class DeepseekV4AttnBackend(
         workspace that flash_mla_sparse_fwd reads through per-query rebased indices."""
         if _is_xpu:
             from sgl_kernel import flash_mla_sparse_fwd
-        elif get_platform().is_sm90 and get_model().cache_model_family == "dsv41" and get_model().kv_cache_format == "remnant":
-            # Author: Winston Cai. All explicit-FP4 layers, including C0/SWA,
-            # share the role-divergent prefill synchronization specialization.
-            from sgl_kernel.flash_mla import (
-                flash_mla_fp4_sparse_fwd as flash_mla_sparse_fwd,
-            )
         else:
             from sgl_kernel.flash_mla import flash_mla_sparse_fwd
 
@@ -4024,13 +3903,17 @@ class DeepseekV4AttnBackend(
             swa_slice = workspace[n_compressed:]
 
         if compressed_slice is not None:
-            dequantize_k_cache_paged(
-                extra_k_cache,
-                flat_token_ids,
-                page_size=extra_page_size,
-                out=compressed_slice,
-                layout=token_to_kv_pool.get_extra_key_layout(layer_id),
-            )
+            _, source, pool = token_to_kv_pool.layer_mapping[layer_id]
+            if isinstance(pool, RemnantKVPool):
+                pool.expand_rows(source, flat_token_ids, compressed_slice)
+            else:
+                dequantize_k_cache_paged(
+                    extra_k_cache,
+                    flat_token_ids,
+                    page_size=extra_page_size,
+                    out=compressed_slice,
+                    layout=token_to_kv_pool.get_extra_key_layout(layer_id),
+                )
         dequantize_k_cache_paged(
             token_to_kv_pool.get_swa_key_buffer_radix(layer_id),
             cache.swa_token_ids,

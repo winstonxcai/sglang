@@ -1,4 +1,3 @@
-# Remnant GLM changes. Author: Winston Cai.
 from __future__ import annotations
 
 import logging
@@ -61,7 +60,7 @@ from sglang.srt.models.deepseek_common.utils import (
     _is_hip,
     _is_musa,
 )
-from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.runtime_context import get_exec, get_model, get_parallel
 from sglang.srt.state_capturer.indexer_topk import (
     maybe_capture_indexer_topk,
 )
@@ -300,14 +299,20 @@ class DeepseekMLAForwardMixin:
             return None
         return backend
 
-    # Author: Winston Cai. Pass the original mask directly from selection to store.
-    def _glm_normalize_and_store(self, raw, forward_batch):
-        pool = get_token_to_kv_pool()
-        if getattr(pool, "glm_packed", False):
-            return pool.normalize_and_store_glm(
-                self.layer_id, raw, self.kv_a_layernorm, forward_batch.out_cache_loc
-            )
-        return self.kv_a_layernorm(raw)
+    def _normalize_latent(
+        self, k_nope: torch.Tensor, forward_batch: ForwardBatch
+    ) -> torch.Tensor:
+        if get_model().kv_cache_format == "baseline":
+            return self.kv_a_layernorm(k_nope)
+        from sglang.srt.remnant.glm import normalize_and_store
+
+        return normalize_and_store(
+            get_token_to_kv_pool(),
+            self.layer_id,
+            k_nope,
+            self.kv_a_layernorm,
+            forward_batch.out_cache_loc,
+        )
 
     def forward_absorb_prepare(
         self: DeepseekV2AttentionMLA,
@@ -368,11 +373,11 @@ class DeepseekMLAForwardMixin:
                 self.alt_stream.wait_stream(current_stream)
                 q = self.q_a_layernorm(q)
                 with torch.cuda.stream(self.alt_stream):
-                    k_nope = self._glm_normalize_and_store(k_nope, forward_batch)
+                    k_nope = self._normalize_latent(k_nope, forward_batch)
                 current_stream.wait_stream(self.alt_stream)
             else:
                 q = self.q_a_layernorm(q)
-                k_nope = self._glm_normalize_and_store(k_nope, forward_batch)
+                k_nope = self._normalize_latent(k_nope, forward_batch)
 
             # q_lora needed by indexer
             if self.use_dsa:
@@ -494,7 +499,7 @@ class DeepseekMLAForwardMixin:
                 )
             latent_cache = self.kv_a_proj_with_mqa(hidden_states)[0]
             k_nope = latent_cache[..., : self.kv_lora_rank]
-            k_nope = self._glm_normalize_and_store(k_nope, forward_batch).unsqueeze(1)
+            k_nope = self._normalize_latent(k_nope, forward_batch).unsqueeze(1)
 
         if q_nope is None:
             q_nope, q_pe, k_pe = self._split_q_nope_pe(q, latent_cache)

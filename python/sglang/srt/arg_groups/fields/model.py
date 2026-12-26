@@ -1,7 +1,4 @@
-"""Config fields of the ``model`` namespace.
-
-Author: Winston Cai. (Packed cache options.)
-"""
+"""Config fields of the ``model`` namespace."""
 
 from __future__ import annotations
 
@@ -52,37 +49,18 @@ class Model(msgspec.Struct):
             aliases=["--model"],
         ),
     ]
-    # Author: Winston Cai. Family is resolved from model metadata, then serialized.
-    cache_model_family = Derived(
-        fn="sglang.srt.remnant.config.model_family_of",
-        doc="Resolved model family for cache dispatch.",
-    )
-    remnant_profile = Derived(
-        fn="sglang.srt.remnant.config.profile_of",
-        doc="Resolved packed cache ownership and geometry for this worker.",
-    )
     kv_cache_format: A[
         str,
         Arg(
-            help="KV cache and attention path. Baseline uses upstream defaults. "
-            "Remnant stores selected coordinates and reads them inside attention.",
+            help="KV cache rows. Remnant keeps only the largest-magnitude coordinates "
+            "of each 512-dimensional latent (DeepSeek-V4 and V4.1 Flash, GLM-5.3-Flash).",
             choices=["baseline", "remnant"],
         ),
     ] = "baseline"
     kv_cache_keep_count: A[
-        Optional[int],
-        Arg(
-            help="Remnant survivors per row, 64 through 448 in steps of 64 (default 256)."
-        ),
-    ] = None
-    kv_cache_layer_keep_counts: A[
-        str | dict[int | str, int] | None,
-        Arg(
-            help="Remnant keep-count overrides as JSON keyed by absolute cache-owning layer ID.",
-            type_parser=str,
-        ),
-    ] = None
-
+        int,
+        Arg(help="Coordinates a Remnant row keeps, 64 through 384 in steps of 64."),
+    ] = 256
     load_format: A[
         str,
         Arg(

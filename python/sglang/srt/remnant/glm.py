@@ -1,74 +1,31 @@
-"""GLM-5.3 Flash Remnant producer and attention dispatch.
+"""GLM-5.3-Flash pruned MLA rows: the producer writes them, native TileLang attention reads them.
 
 Author: Winston Cai.
 """
 
-from __future__ import annotations
-
-from dataclasses import dataclass
-
 import torch
 
-from .glm_config import LATENT_DIM, SELECTION_COLUMNS
-
-
-@dataclass(frozen=True)
-class PackedCache:
-    """Pool-owned uint8 [slots, keep_count] and MSB-first uint64 [slots, 8]."""
-
-    values: torch.Tensor
-    bitmaps: torch.Tensor
+from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
 
 
 def normalize_and_store(
-    raw: torch.Tensor,
-    norm: torch.nn.Module,
-    loc: torch.Tensor,
-    values: torch.Tensor,
-    bitmaps: torch.Tensor,
-    *,
-    first_slot: int = 0,
+    pool, layer_id: int, raw: torch.Tensor, norm: torch.nn.Module, loc: torch.Tensor
 ) -> torch.Tensor:
-    from sglang.kernels.ops.attention.dsa.remnant import remnant_store
+    """RMSNorm of `raw` after pruning it, stored at `loc`. Pruning needs the raw magnitudes."""
+    from sglang.kernels.ops.attention.dsa.remnant import remnant_normalize_and_store
 
-    raw = raw.reshape(-1, LATENT_DIM)
-    if (
-        raw.dtype != torch.bfloat16
-        or raw.stride(-1) != 1
-        or norm.weight.dtype != torch.bfloat16
-        or norm.weight.shape != (LATENT_DIM,)
-        or loc.dtype != torch.int64
-        or loc.numel() != raw.shape[0]
-        or values.ndim != 2
-        or values.dtype != torch.uint8
-        or bitmaps.dtype != torch.uint64
-        or bitmaps.shape != (values.shape[0], 8)
-        or not values.is_contiguous()
-        or not bitmaps.is_contiguous()
-    ):
-        raise ValueError(
-            "Invalid GLM Remnant BF16 latents, RMSNorm weights, locations or cache planes"
-        )
-    if not raw.shape[0]:
-        return raw
-    return remnant_store(values.shape[1])(
-        raw,
-        norm.weight.contiguous(),
-        loc.reshape(-1).contiguous(),
-        values,
-        bitmaps,
-        norm.variance_epsilon,
-        first_slot,
+    return remnant_normalize_and_store(
+        raw, norm.weight, norm.variance_epsilon, loc, pool.get_key_buffer(layer_id)
     )
 
 
-def attention(
-    q: torch.Tensor, cache: PackedCache, indices: torch.Tensor, sm_scale: float
-) -> torch.Tensor:
-    from sglang.kernels.ops.attention.dsa.remnant import remnant_attention
+class RemnantDSATokenToKVPool(DSATokenToKVPool):
+    """Native pool with `kv_cache_dim` narrowed to the kept bytes and the bitmap."""
 
-    if indices.shape[-1] != SELECTION_COLUMNS:
-        raise ValueError(
-            f"GLM Remnant expects {SELECTION_COLUMNS} padded history/tail columns"
-        )
-    return remnant_attention(q, cache.values, cache.bitmaps, indices, sm_scale)
+    def _create_buffers(self) -> None:
+        # A narrowed row is still raw FP8: no per-block scales, no one-shot dequantizer.
+        self.dsa_kv_cache_store_fp8 = False
+        super()._create_buffers()
+
+    def set_mla_kv_buffer(self, *args, **kwargs) -> None:
+        """`normalize_and_store` already wrote these rows."""
