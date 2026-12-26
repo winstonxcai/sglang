@@ -11,10 +11,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Server argument construction, resolution, CLI registration, and network ports.
-
-Author: Winston Cai. (Packed configuration integration.)
-"""
+"""Server argument construction, resolution, CLI registration, and network ports."""
 
 from __future__ import annotations
 
@@ -242,58 +239,6 @@ class ServerArgs:
 
     def __post_init__(self):
         """Leave construction unresolved; launchers and publishers call ``resolve_once``."""
-
-    def _configure_cache_format(self) -> None:
-        from sglang.srt.remnant.config import (
-            resolve_cache_profile,
-            validate_remnant_dispatch,
-            validate_requested_backends,
-            validate_v41_cache_args,
-        )
-
-        cfg = resolving_view(self)
-        if cfg.kv_cache_format == "baseline":
-            return
-        hf_config = model_config_of(self).hf_config
-        self._remnant_cache_profile = resolve_cache_profile(cfg, hf_config)
-        self._kv_cache_model_family = self._remnant_cache_profile.family
-        validate_requested_backends(self, self._remnant_cache_profile)
-        validate_remnant_dispatch(
-            cfg, self._remnant_cache_profile, is_sm90=get_platform().is_sm90
-        )
-        validate_v41_cache_args(cfg)
-        if self._kv_cache_model_family == "dsv41":
-            hf_config = getattr(hf_config, "text_config", hf_config)
-            ratios = getattr(hf_config, "compress_ratios", ())
-            if not any(r in (1, 2) for r in ratios) or not getattr(
-                hf_config, "kv_source_layer_ids", None
-            ):
-                raise ValueError(
-                    "V4.1 Remnant requires low-ratio caches with kv_source_layers"
-                )
-            if any(r not in (0, 1, 2) for r in ratios):
-                raise ValueError("V4.1 Remnant requires only ratio-1/2 global caches")
-            if "DSpark" in str(getattr(hf_config, "architectures", ())):
-                raise ValueError("V4.1 Remnant does not support DSpark")
-        if self._kv_cache_model_family != "dsv4":
-            return
-
-        incompatible = []
-        if cfg.enable_hisparse:
-            incompatible.append("--enable-hisparse")
-        if cfg.speculative_algorithm is not None:
-            incompatible.append("speculative decoding")
-        if cfg.cpu_offload_gb > 0:
-            incompatible.append("--cpu-offload-gb")
-        if cfg.disaggregation_decode_enable_offload_kvcache:
-            incompatible.append("decode KV offload")
-        if cfg.enable_prefill_cp:
-            incompatible.append("--enable-prefill-cp")
-        if incompatible:
-            raise ValueError(
-                "--kv-cache-format remnant is incompatible with "
-                + ", ".join(incompatible)
-            )
 
     def resolve_once(self) -> None:
         """Resolve once, preserving declarations across pickling to child processes.

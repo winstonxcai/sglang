@@ -208,25 +208,17 @@ Please consult the documentation below and [server_args.py](https://github.com/s
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`auto`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: str</td>
     </tr>
-
-    {/* Author: Winston Cai. Remnant fork cache controls. */}
     <tr>
-      <td>`--kv-cache-format`</td>
-      <td>Shared cache format for DeepSeek V4, V4.1 and GLM-5.3-Flash. Baseline uses upstream dispatch. Remnant uses FlashMLA on DeepSeek and TileLang with FP8 E4M3 on GLM. HiCache requires baseline.</td>
-      <td>`baseline`</td>
-      <td>baseline, remnant</td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--kv-cache-format`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>KV cache rows. Remnant keeps only the largest-magnitude coordinates of each 512-dimensional latent (DeepSeek-V4.1-Flash and GLM-5.3-Flash on SM90 GPUs).</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`baseline`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`baseline`, `remnant`</td>
     </tr>
     <tr>
-      <td>`--kv-cache-keep-count`</td>
-      <td>Coordinates retained per 512-dimensional Remnant row.</td>
-      <td>256 in Remnant</td>
-      <td>64, 128, 192, 256, 320, 384, 448</td>
-    </tr>
-    <tr>
-      <td>`--kv-cache-layer-keep-counts`</td>
-      <td>Remnant overrides as a JSON object keyed by zero-based cache-owning layer ID. V4.1 readers use their owner's count.</td>
-      <td>None</td>
-      <td>JSON object</td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--kv-cache-keep-count`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Coordinates a Remnant row keeps, 64 through 384 in steps of 64.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`256`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: int</td>
     </tr>
 </tbody>
 </table>

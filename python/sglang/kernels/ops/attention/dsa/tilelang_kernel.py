@@ -1091,6 +1091,7 @@ def sparse_mla_fwd_decode_partial_fp8(
     block_I=64,
     inner_iter=1,
     threads=256,
+    keep_count: Optional[int] = None,
 ):
     assert d_v in (256, 512), f"only support d_v=256 or d_v=512, got {d_v}"
     assert topk % block_I == 0, (
@@ -1112,6 +1113,15 @@ def sparse_mla_fwd_decode_partial_fp8(
     num_main_tiles = d_v // group_size
     has_tail = d_tail > 0
     dim_quant_fp8 = d_v + d_tail
+    is_pruned = keep_count is not None
+    if is_pruned:
+        # Pruned rows: only the KV load below differs from the dense kernel.
+        from sglang.kernels.ops.attention.dsa.remnant import remnant_source
+
+        assert (d_v, d_tail, BI, threads) == (512, 0, 32, 128)
+        dim_quant_fp8 = keep_count + 64
+        expand_source = remnant_source()
+        expand_tile = f"glm_remnant_expand_tile<{keep_count}>"
     rope_offset_fp8 = d_v
     n_groups = topk // (BI * inner_iter)
 
@@ -1177,6 +1187,19 @@ def sparse_mla_fwd_decode_partial_fp8(
                 k_tail_shared = T.alloc_shared([BI, d_tail], fp8_dtype)
             s_fp8_shared = T.alloc_shared([h_per_block, BI], fp8_dtype)
             page_idx_shared = T.alloc_shared([BI], T.int32)
+            if is_pruned:
+                T.import_source(expand_source)
+                expand_scratch = T.alloc_shared([BI, keep_count + 16], T.uint8)
+                # The layout inferred for the dense load, which the helper writes.
+                kv_layout = T.Layout([BI, 128], lambda i, j: (i, j ^ ((i & 7) << 4)))
+                T.annotate_layout(
+                    {
+                        kv_tile0: kv_layout,
+                        kv_tile1: kv_layout,
+                        kv_tile2: kv_layout,
+                        kv_tile3: kv_layout,
+                    }
+                )
 
             mask = T.alloc_fragment([BI], T.bool)
             acc_s = T.alloc_fragment([h_per_block, BI], accum_dtype)
@@ -1226,13 +1249,38 @@ def sparse_mla_fwd_decode_partial_fp8(
                     page_idx_shared[bi_i] = T.if_then_else(valid, idx, 0)
                     mask[bi_i] = valid
 
-                for bi_i, j in T.Parallel(BI, group_size):
-                    page = page_idx_shared[bi_i]
-                    kv_tile0[bi_i, j] = kv_fp8[b_i, page, g_i, j]
-                    kv_tile1[bi_i, j] = kv_fp8[b_i, page, g_i, group_size + j]
-                    if num_main_tiles == 4:
-                        kv_tile2[bi_i, j] = kv_fp8[b_i, page, g_i, 2 * group_size + j]
-                        kv_tile3[bi_i, j] = kv_fp8[b_i, page, g_i, 3 * group_size + j]
+                if is_pruned:
+                    T.sync_threads()
+                    T.evaluate(
+                        T.call_extern(
+                            "int32",
+                            expand_tile,
+                            T.access_ptr(
+                                kv_fp8,
+                                "r",
+                                extent=T.Cast("int64", num_pages) * dim_quant_fp8,
+                            ),
+                            T.access_ptr(page_idx_shared, "r"),
+                            T.access_ptr(expand_scratch, "rw"),
+                            T.access_ptr(kv_tile0, "w"),
+                            T.access_ptr(kv_tile1, "w"),
+                            T.access_ptr(kv_tile2, "w"),
+                            T.access_ptr(kv_tile3, "w"),
+                        )
+                    )
+                    T.sync_threads()
+                else:
+                    for bi_i, j in T.Parallel(BI, group_size):
+                        page = page_idx_shared[bi_i]
+                        kv_tile0[bi_i, j] = kv_fp8[b_i, page, g_i, j]
+                        kv_tile1[bi_i, j] = kv_fp8[b_i, page, g_i, group_size + j]
+                        if num_main_tiles == 4:
+                            kv_tile2[bi_i, j] = kv_fp8[
+                                b_i, page, g_i, 2 * group_size + j
+                            ]
+                            kv_tile3[bi_i, j] = kv_fp8[
+                                b_i, page, g_i, 3 * group_size + j
+                            ]
 
                 if has_tail:
                     for bi_i, j in T.Parallel(BI, d_tail):
@@ -1394,6 +1442,7 @@ def tilelang_sparse_fwd(
                 block_I=block_I,
                 inner_iter=inner_iter,
                 threads=threads,
+                keep_count=None if kv.shape[-1] == dim else kv.shape[-1] - 64,
             )
         else:
             if _is_gfx95_supported:

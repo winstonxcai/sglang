@@ -1,7 +1,4 @@
-"""Independent packed-FP4 (V41_FP4 layout) cache oracle for the V4.1 store and reader tests.
-
-Author: Winston Cai.
-"""
+"""Independent packed-FP4 (V41_FP4 layout) cache oracle for the V4.1 store and reader tests."""
 
 from typing import Optional
 
@@ -25,7 +22,7 @@ def quantize_to_e2m1_codes(x: torch.Tensor) -> torch.Tensor:
     (-0.0 and small negatives give the code 0x8); NaN maps to code 0."""
     x = x.float()
     mags = torch.tensor(_E2M1_MAGNITUDES, dtype=torch.float32, device=x.device)
-    sign = (torch.signbit(x) & ~torch.isnan(x)).to(torch.uint8) << 3
+    sign = torch.signbit(x).to(torch.uint8) << 3
     a = torch.nan_to_num(x.abs(), nan=0.0, posinf=6.0).clamp_max(6.0)
     mids = (mags[:-1] + mags[1:]) / 2
     code = torch.bucketize(a, mids, right=True)

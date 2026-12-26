@@ -1,7 +1,5 @@
 """Memory pool configurators for profiling and sizing KV cache pools.
 
-Author: Winston Cai.
-
 Each model architecture has its own configurator that computes pool sizes
 from available GPU memory using a unified coeff+bias model:
 
@@ -17,7 +15,6 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from sglang.srt import remnant as _sg_lr
 from sglang.srt.arg_groups.overrides import resolving_view
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.configs.model_config import (
@@ -381,16 +378,6 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 * effective_num_layers
                 * kv_size
             )
-            # Author: Winston Cai. Indexer accounting below remains unchanged.
-            from sglang.srt.remnant.glm_config import enabled as glm_packed_enabled
-
-            if glm_packed_enabled():
-                profile = get_model().remnant_profile
-                cell_size = sum(
-                    profile.row_bytes(layer)
-                    for layer in mambaish_config(model_config).full_attention_layer_ids
-                    if kvc.layer_info.start_layer <= layer < kvc.layer_info.end_layer
-                )
             if is_float4_e2m1fn_x2(kv_cache_dtype):
                 # kv_scale_buffer
                 scale_block_size = 16
@@ -1102,11 +1089,6 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         # PP-local slice; matches DeepSeekV4TokenToKVPool's stage_ratios.
         stage = range(kvc.layer_info.start_layer, kvc.layer_info.end_layer)
         self.stage_compress_ratios = cfg.compress_ratios[stage.start : stage.stop]
-        self.packed_c4_layouts = (
-            _sg_lr.packed_layouts(cfg.compress_ratios, stage.start, stage.stop)
-            if _sg_lr.packed_enabled()
-            else ()
-        )
         if kvc.pp_size > 1:
             logger.info(
                 f"DSV4 pool PP slice: rank={kvc.pp_group.rank_in_group} "
@@ -1323,23 +1305,6 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         return ceil_align(cap + headroom, self.page_size)
 
     def _get_paged_kv_bytes_per_token(self, compress_ratio: int = 0) -> float:
-        if compress_ratio == 4 and _sg_lr.packed_enabled():
-            return (
-                sum(layout.record_bytes for layout in self.packed_c4_layouts)
-                / len(self.packed_c4_layouts)
-                if self.packed_c4_layouts
-                else 0
-            )
-        if compress_ratio in (1, 2) and get_model().kv_cache_format == "remnant":
-            owners = self.stage_owner_layers.get(compress_ratio, ())
-            page_size = self.page_size // compress_ratio
-            profile = get_model().remnant_profile
-            return (
-                sum(profile.page_bytes(owner, page_size) for owner in owners)
-                / (len(owners) * page_size)
-                if owners
-                else 0
-            )
         # Unified rings, the NPU pool and the trtllm uniform-FP8 pool do not go
         # through DeepSeekV4SingleKVPool.create_buffer, so they carry no page pad.
         if self._unified or _is_npu or get_exec().kernel.dsv4_attn_backend == "trtllm":
@@ -1382,7 +1347,9 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         if ratio in (1, 2):
             kv_bytes = self.kv_bytes
             if get_model().kv_cache_format == "remnant":
-                kv_bytes = self._get_paged_kv_bytes_per_token(ratio)
+                from sglang.srt.remnant.dsv41 import row_bytes
+
+                kv_bytes = row_bytes(get_model().kv_cache_keep_count)
             return (kv_bytes + self.low_ratio_index_bytes) / ratio
         if ratio == 4:
             c4_frac = 1 / (4 * self.c4_shrink_factor)

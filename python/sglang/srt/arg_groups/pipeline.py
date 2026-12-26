@@ -1,8 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Ordered configuration resolution, called by ``ServerArgs.resolve_once``.
-
-Author: Winston Cai. (Packed validation and dispatch publication.)
-"""
+"""Ordered configuration resolution, called by ``ServerArgs.resolve_once``."""
 
 from __future__ import annotations
 
@@ -102,9 +99,6 @@ def run_resolution_pipeline(server_args: Any) -> None:
 
     run_hook(validate_prefill_cp_platform, server_args)
     run_hook(handle_hardware_runtime_validation, server_args)
-    from sglang.srt.remnant.config import validate_serving_options
-
-    validate_serving_options(server_args)
     if cfg.model_path.lower() in ["none", "dummy"]:
         from sglang.srt.arg_groups.boundary_reduction import resolve_boundary_reduction
 
@@ -219,7 +213,6 @@ def run_resolution_pipeline(server_args: Any) -> None:
     )
 
     run_hook(handle_model_specific_adjustments, server_args)
-    server_args._configure_cache_format()
     run_hook(default_unset_prefill_decode_interval, server_args)
     # After the model overrides: Qwen4-Exp declares the PLE offload default there.
     run_hook(handle_offload_compatibility, server_args)
@@ -357,15 +350,10 @@ def run_resolution_pipeline(server_args: Any) -> None:
     run_hook(validate_deepep_v2_speculative_draft, server_args)
     run_hook(validate_deepep_v2_dispatch_token_budget, server_args)
 
-    # Author: Winston Cai. Validate final backend/configuration declarations.
-    from sglang.srt.arg_groups.model_override_base import model_config_of
-    from sglang.srt.remnant.glm_config import validate as validate_glm_packed
+    if cfg.kv_cache_format == "remnant":
+        from sglang.srt.arg_groups.model_override_base import model_config_of
+        from sglang.srt.remnant.config import validate
 
-    if getattr(server_args, "_kv_cache_model_family", None) == "glm53":
-        model_config = model_config_of(server_args)
-        validate_glm_packed(
-            resolving_view(server_args),
-            model_config.hf_config,
-            model_dtype=model_config.dtype,
-        )
+        validate(resolving_view(server_args), model_config_of(server_args))
+
     server_args._resolution_finished = True

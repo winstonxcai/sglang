@@ -1,12 +1,8 @@
-"""DeepSeek V4 memory pools, including the persistent Remnant pool.
-
-Author: Winston Cai.
-"""
-
 from __future__ import annotations
 
 import logging
 from contextlib import nullcontext
+from functools import partial
 from typing import List, Literal, NamedTuple, Optional, Sequence, Tuple, Union
 
 import torch
@@ -29,7 +25,6 @@ from sglang.kernels.ops.attention.dsv4.kv_norm_rope_store import (
     fused_k_norm_rope_uniform_fp8,
 )
 from sglang.kernels.ops.attention.dsv4.unified_kv_kernels import layout
-from sglang.srt import remnant as _sg_lr
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.hip_flash_mla import resolve_hip_flashmla_backend
@@ -148,15 +143,6 @@ def resolve_compressed_kv_layout(
     """Layout of one compress ratio's cache next to a ``kv_layout`` main cache.
     The ratio-1/2 latents are already e2m1 with per-16 e4m3 scales, so ``V41_FP4``
     is lossless for them; ratios 4 / 128 are not fp4-rounded and stay fp8."""
-    if option == "sm90_remnant":
-        if kv_layout is not KVLayout.V4:
-            raise ValueError("V4.1 Remnant requires V4 SWA")
-        # Empty C4/C128 placeholder pools are still constructed by V4.1.
-        if compress_ratio in (4, 128):
-            return KVLayout.V4
-        if compress_ratio not in (1, 2):
-            raise ValueError("V4.1 Remnant global caches require ratio 1 or 2")
-        return KVLayout.V41_FP8_REMNANT
     if option is not None:
         option = option.lower()
         assert option in (
@@ -181,16 +167,6 @@ def select_dsv4_kv_layout() -> Tuple[KVLayout, Optional[str]]:
     """The (main-cache layout, compressed-cache option) for a new DeepSeek-V4
     family pool; the V4.1 layouts exist only in SM100 / SM103 FlashMLA or gfx950
     AITER attention."""
-    if (
-        get_model().cache_model_family == "dsv41"
-        and get_model().kv_cache_format == "remnant"
-    ):
-        if not get_platform().is_sm90 or get_exec().kernel.dsv4_attn_backend not in (
-            "auto",
-            "flashmla",
-        ):
-            raise ValueError("V4.1 Remnant requires SM90 FlashMLA")
-        return KVLayout.V4, "sm90_remnant"
     mode = envs.SGLANG_DSV4_KV_LAYOUT.get().lower()
     option = envs.SGLANG_DSV4_COMPRESSED_KV_LAYOUT.get().lower()
     if get_exec().kernel.dsv4_attn_backend == "trtllm":
@@ -241,7 +217,6 @@ class DeepSeekV4SingleKVPool(KVCache):
         end_layer: Optional[int] = None,
         kv_layout: Union[str, KVLayout] = KVLayout.V4,
         global_page_size: Optional[int] = None,
-        remnant_owner_layers: Sequence[int] = (),
     ):
         super().__init__(
             size,
@@ -264,7 +239,6 @@ class DeepSeekV4SingleKVPool(KVCache):
         # V4 keeps its 64 RoPE dims in bf16; the V4.1 layouts quantize them too.
         self.rope_storage_dtype = torch.bfloat16
         self.k_with_scale_buffer_dtype = torch.int8
-        self.remnant_owner_layers = tuple(remnant_owner_layers)
         self._create_buffers()
 
     def _create_buffers(self):
@@ -274,24 +248,6 @@ class DeepSeekV4SingleKVPool(KVCache):
                 if self.custom_mem_pool
                 else nullcontext()
             ):
-                if self.kv_layout is KVLayout.V41_FP8_REMNANT:
-                    if len(self.remnant_owner_layers) != self.layer_num:
-                        raise ValueError(
-                            "V4.1 Remnant requires one profile per cache owner"
-                        )
-                    pages = _num_dsv4_physical_kv_pages(
-                        self.size, self.page_size, self.global_page_size
-                    )
-                    profile = get_model().remnant_profile
-                    self.kv_buffer = [
-                        torch.zeros(
-                            (pages, profile.page_bytes(owner, self.page_size)),
-                            dtype=torch.uint8,
-                            device=self.device,
-                        )
-                        for owner in self.remnant_owner_layers
-                    ]
-                    return
                 self.kv_buffer = [
                     self.create_buffer(
                         num_pages=_num_dsv4_physical_kv_pages(
@@ -363,19 +319,6 @@ class DeepSeekV4SingleKVPool(KVCache):
         """Quantize ``cache_k`` ``[n, 512]`` bf16 into this pool's layout at ``loc``.
         ``freqs_cis`` (V4.1 only) rotates the RoPE tail in-kernel, so the input is
         the un-rotated latent and the fp4 / fp8 rounding happens once."""
-        if self.kv_layout is KVLayout.V41_FP8_REMNANT:
-            from sgl_kernel.flash_mla import remnant_store_fp8
-
-            assert freqs_cis is None, "Remnant takes the finished (rotated) rows"
-            owner = self.remnant_owner_layers[layer_id]
-            remnant_store_fp8(
-                cache_k,
-                loc,
-                self.kv_buffer[layer_id],
-                self.page_size,
-                get_model().remnant_profile.count_for(owner),
-            )
-            return
         return fused_store_cache(
             input=cache_k,
             cache=self.kv_buffer[layer_id],
@@ -454,159 +397,6 @@ class DeepSeekV4UniformFP8KVPool(DeepSeekV4SingleKVPool):
         self.kv_buffer[layer_id].view(torch.uint8).view(-1, self.kv_cache_total_dim)[
             loc.long()
         ] = cache_k.to(torch.float8_e4m3fn).view(torch.uint8)
-
-
-class RemnantPackedKVPool(DeepSeekV4SingleKVPool):
-    """Persistent per-layer Packed planes, with no Native shadow pool."""
-
-    def __init__(
-        self,
-        *args,
-        layouts: tuple[_sg_lr.PackedLayerLayout, ...] | None = None,
-        **kwargs,
-    ):
-        self.layouts = None if layouts is None else tuple(layouts)
-        super().__init__(*args, **kwargs)
-
-    def get_packed_layout(self, layer_id: int) -> _sg_lr.PackedLayerLayout:
-        return self.layouts[self._local_layer_index(layer_id)]
-
-    def _local_layer_index(self, layer_id: int) -> int:
-        local = layer_id - self.start_layer
-        if not 0 <= local < self.layer_num:
-            raise IndexError(
-                f"Packed C4-pool layer {layer_id} is outside [{self.start_layer}, {self.start_layer + self.layer_num})"
-            )
-        return local
-
-    def _create_buffers(self):
-        if self.layouts is None or len(self.layouts) != self.layer_num:
-            raise ValueError("C4 pool requires one resolved layout per local owner")
-        counts = tuple(layout.keep_count for layout in self.layouts)
-        # Scalar compatibility metadata exists only when every layer has one layout.
-        self.record_bytes_by_layer = tuple(
-            layout.record_bytes for layout in self.layouts
-        )
-
-        if self.kv_layout is not KVLayout.V4:
-            raise ValueError("Packed supports only the V4 KV layout")
-        num_pages = _num_dsv4_physical_kv_pages(
-            self.size, self.page_size, self.global_page_size
-        )
-        with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
-            with (
-                torch.cuda.use_mem_pool(self.custom_mem_pool)
-                if self.custom_mem_pool
-                else nullcontext()
-            ):
-                self.packed_values = [
-                    torch.zeros(
-                        num_pages,
-                        self.page_size,
-                        count,
-                        dtype=torch.uint8,
-                        device=self.device,
-                    )
-                    for count in counts
-                ]
-                self.packed_bitmaps = [
-                    torch.zeros(
-                        num_pages,
-                        self.page_size,
-                        8,
-                        dtype=torch.uint64,
-                        device=self.device,
-                    )
-                    for _ in range(self.layer_num)
-                ]
-                self.packed_scales = [
-                    torch.zeros(
-                        num_pages,
-                        self.page_size,
-                        8,
-                        dtype=torch.uint8,
-                        device=self.device,
-                    )
-                    for _ in range(self.layer_num)
-                ]
-        # Compatibility only: generic lifecycle code expects this attribute.
-        # It must never be treated as a native hybrid allocation.
-        self.kv_buffer = self.packed_values
-        uniform = len(set(self.record_bytes_by_layer)) <= 1
-        self.kv_cache_total_dim = (
-            self.record_bytes_by_layer[0] if uniform and self.layouts else None
-        )
-        self.bytes_per_page_padded = (
-            self.page_size * self.kv_cache_total_dim
-            if self.kv_cache_total_dim is not None
-            else None
-        )
-        self._remnant_rope_freqs = [None] * self.layer_num
-        logger.info(
-            "Remnant packed pool: layers=%d pages/layer=%d "
-            "page_size=%d model_layer_counts=%s allocated_bytes=%d",
-            self.layer_num,
-            num_pages,
-            self.page_size,
-            tuple((layout.layer_id, layout.keep_count) for layout in self.layouts),
-            self.get_kv_size_bytes(),
-        )
-
-    def get_bytes_per_token(self, layer_id: int | None = None) -> int:
-        if layer_id is not None:
-            return self.get_packed_layout(layer_id).record_bytes
-        if len(set(self.record_bytes_by_layer)) != 1:
-            raise ValueError("heterogeneous Packed geometry requires a layer index")
-        return self.record_bytes_by_layer[0]
-
-    def get_packed_buffers(self, layer_id: int):
-        local = self._local_layer_index(layer_id)
-        return (
-            self.packed_values[local],
-            self.packed_bitmaps[local],
-            self.packed_scales[local],
-        )
-
-    def set_rope_freqs(self, layer_id: int, freqs_cis) -> None:
-        local = self._local_layer_index(layer_id)
-        if self._remnant_rope_freqs[local] is None:
-            if not freqs_cis.is_complex() or not freqs_cis.is_contiguous():
-                raise RuntimeError("packed requires a contiguous complex RoPE table")
-            # Retain the compressor's existing table. Creating contiguous real
-            # and imaginary copies costs 256 MiB per rank at 135168 context and
-            # can OOM after KV-pool sizing has consumed the remaining HBM.
-            self._remnant_rope_freqs[local] = freqs_cis
-
-    def get_rope_freqs(self, layer_id: int):
-        local = self._local_layer_index(layer_id)
-        value = self._remnant_rope_freqs[local]
-        if value is None:
-            raise RuntimeError("packed RoPE frequencies not initialized")
-        return value
-
-    def get_key_buffer(self, layer_id: int):
-        raise RuntimeError("packed has no native key buffer; unpack first")
-
-    def set_key_buffer(self, *args, **kwargs):
-        raise RuntimeError("packed must be written through pack_rows")
-
-    set_key_buffer_fused = set_key_buffer
-
-    def get_kv_size_bytes(self):
-        return sum(
-            t.nbytes
-            for group in (self.packed_values, self.packed_bitmaps, self.packed_scales)
-            for t in group
-        )
-
-    def get_buf_infos(self):
-        ptrs, lens, items = [], [], []
-        for layer in range(self.layer_num):
-            for buf in self.get_packed_buffers(self.start_layer + layer):
-                ptrs.append(buf.data_ptr())
-                lens.append(buf.nbytes)
-                items.append(buf[0].nbytes)
-        return ptrs, lens, items
 
 
 class HiSparseC4DevicePool(DeepSeekV4SingleKVPool):
@@ -1475,11 +1265,6 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                         append_unified_compress(
                             self.unified_kv_pool.kv_buffer_rope[local_layer_id], ratio
                         )
-            elif isinstance(kv_pool, RemnantPackedKVPool):
-                ptrs, lens, items = kv_pool.get_buf_infos()
-                data_ptrs.extend(ptrs)
-                data_lens.extend(lens)
-                item_lens.extend(items)
             elif kv_pool is not None:
                 for buf in kv_pool.kv_buffer:
                     append_page_buffer(buf)
@@ -1673,17 +1458,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         if not self._unified_kv:
             for ratio, config in configs.items():
                 pool_cls = kv_pool_cls
-                if ratio == 4 and _sg_lr.packed_enabled():
-                    if (
-                        enable_hisparse
-                        or self.uniform_fp8
-                        or self.kv_layout is not KVLayout.V4
-                    ):
-                        raise ValueError(
-                            "Packed requires V4 paged storage without HiSparse"
-                        )
-                    pool_cls = RemnantPackedKVPool
-                elif ratio == 4 and enable_hisparse:
+                if ratio == 4 and enable_hisparse:
                     assert not self.uniform_fp8, (
                         "enable_hisparse is not supported with --dsv4-attn-backend trtllm."
                     )
@@ -1699,6 +1474,13 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                     cls=pool_cls,
                     kv_layout=self.compressed_kv_layout(ratio),
                 )
+            low_ratio_pool_cls = kv_pool_cls
+            if low_ratio_sources and get_model().kv_cache_format == "remnant":
+                from sglang.srt.remnant.dsv41 import RemnantKVPool
+
+                low_ratio_pool_cls = partial(
+                    RemnantKVPool, keep_count=get_model().kv_cache_keep_count
+                )
             for ratio, sources in low_ratio_sources.items():
                 self.kv_pools[ratio] = self._make_kv_pool(
                     size=self.full_size // ratio,
@@ -1708,7 +1490,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                     device=device,
                     enable_memory_saver=enable_memory_saver,
                     global_page_size=page_size,
-                    cls=kv_pool_cls,
+                    cls=low_ratio_pool_cls,
                     kv_layout=self.compressed_kv_layout(ratio),
                 )
 
@@ -1763,15 +1545,6 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         physical rows for the allocator's dummy logical page.
         Overridden by :class:`DSV4NPUTokenToKVPool` to swap in the NPU bf16
         PA_ND variant, which needs ``global_page_size`` for its kernel view."""
-        extra = {}
-        if cls is RemnantPackedKVPool:
-            extra["layouts"] = _sg_lr.packed_layouts(
-                self.compression_ratios, self._stage_start, self._stage_end
-            )
-        if kv_layout is KVLayout.V41_FP8_REMNANT:
-            extra["remnant_owner_layers"] = self.sources_by_ratio[
-                global_page_size // page_size
-            ]
         return cls(
             size,
             page_size,
@@ -1783,7 +1556,6 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             enable_memory_saver,
             global_page_size=global_page_size,
             kv_layout=kv_layout,
-            **extra,
         )
 
     def compressed_kv_layout(self, compress_ratio: int) -> KVLayout:
@@ -2106,8 +1878,6 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         kernel detects the extra cache's format from."""
         _, _, compress_kv_pool = self.layer_mapping[layer_id]
         assert compress_kv_pool is not None
-        if compress_kv_pool.kv_layout is KVLayout.V41_FP8_REMNANT:
-            return get_model().remnant_profile.row_bytes(layer_id)
         return compress_kv_pool.kv_cache_total_dim
 
     def get_swa_key_layout(self) -> KVLayout:
@@ -2126,32 +1896,6 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             # The trtllm uniform-FP8 pool has no paged FlashMLA layout: 512 B/token.
             return self.swa_kv_pool.kv_cache_total_dim
         return self.kv_layout.bytes_per_token
-
-    def get_packed_pool(self, layer_id: int):
-        ratio, _, pool = self.layer_mapping[layer_id]
-        if ratio != 4 or not isinstance(pool, RemnantPackedKVPool):
-            raise RuntimeError("layer does not use packed")
-        self.wait_layer_transfer(layer_id)
-        return pool
-
-    def get_packed_buffers(self, layer_id: int):
-        ratio, local, pool = self.layer_mapping[layer_id]
-        if ratio != 4 or not isinstance(pool, RemnantPackedKVPool):
-            raise RuntimeError("layer does not use packed")
-        self.wait_layer_transfer(layer_id)
-        return pool.get_packed_buffers(local)
-
-    def get_packed_freqs(self, layer_id: int):
-        ratio, local, pool = self.layer_mapping[layer_id]
-        if ratio != 4 or not isinstance(pool, RemnantPackedKVPool):
-            raise RuntimeError("layer does not use packed")
-        return pool.get_rope_freqs(local)
-
-    def set_packed_rope_freqs(self, layer_id: int, freqs_cis) -> None:
-        ratio, local, pool = self.layer_mapping[layer_id]
-        if ratio != 4 or not isinstance(pool, RemnantPackedKVPool):
-            raise RuntimeError("layer does not use packed")
-        pool.set_rope_freqs(local, freqs_cis)
 
     def get_extra_key_buffer(self, layer_id: int) -> torch.Tensor | None:
         self.wait_layer_transfer(layer_id)
