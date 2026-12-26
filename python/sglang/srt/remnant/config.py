@@ -9,7 +9,7 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsv4.sparse_prefill_utils import (
     use_dsv4_q8kv8_sparse_prefill,
 )
-from sglang.srt.remnant.rotation import load_masks
+from sglang.srt.remnant.rotation import load_masks, mask_owners
 from sglang.srt.runtime_context import get_platform
 
 KEEP_COUNTS = range(64, 449, 64)
@@ -19,8 +19,8 @@ def mask_profile_problems(args: Any, config: Any) -> list[str]:
     """Why the trained rotations cannot serve this model; reads the profile."""
     if args.kv_cache_format != "attune":
         return ["--kv-cache-mask-profile needs --kv-cache-format attune"]
-    if config.model_type != "deepseek_v4":
-        return ["--kv-cache-mask-profile supports DeepSeek-V4 only"]
+    if config.model_type not in ("deepseek_v4", "deepseek_v41"):
+        return ["--kv-cache-mask-profile supports DeepSeek-V4 and V4.1 only"]
     if args.kv_cache_mask_profile_sha256 is None:
         return ["--kv-cache-mask-profile needs --kv-cache-mask-profile-sha256"]
     if envs.SGLANG_DSV4_USE_BF16_KV_QUANT_SOURCE.get():
@@ -34,7 +34,7 @@ def mask_profile_problems(args: Any, config: Any) -> list[str]:
     except (OSError, ValueError) as error:
         return [str(error)]
     problems = []
-    layers = [i for i, ratio in enumerate(config.compress_ratios) if ratio == 4]
+    layers = sorted(set(mask_owners(config).values()))
     if sorted(masks) != layers:
         problems.append(f"the mask profile covers layers {sorted(masks)}, not {layers}")
     if any(mask.keep_count not in KEEP_COUNTS for mask in masks.values()):

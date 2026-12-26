@@ -4979,7 +4979,7 @@ class DeepseekV4ForCausalLM(nn.Module):
         if not is_nextn and get_model().kv_cache_mask_profile is not None:
             from sglang.srt.remnant.rotation import fold_model
 
-            fold_model(self.model)  # reads wo_a's checkpoint scales, so it runs first
+            fold_model(self.model, self.config)  # reads wo_a's checkpoint scales, so it runs first
         if self.wo_a_fp8:
             self._setup_fp8_wo_a_scales(is_nextn)
 

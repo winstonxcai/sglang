@@ -19,10 +19,18 @@ from sglang.kernels.ops.attention.dsv4.remnant_rows import (
     norm_store_remnant_rows,
     store_remnant_rows,
 )
-from sglang.kernels.ops.attention.dsv4.rotated_rows import store_rotated_rows
+from sglang.kernels.ops.attention.dsv4.rotated_rows import (
+    store_rotated_finished_rows,
+    store_rotated_rows,
+)
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4SingleKVPool
-from sglang.srt.remnant.rotation import RowWriter, layer_masks
+from sglang.srt.remnant.rotation import (
+    LayerMask,
+    RowWriter,
+    finished_row_writer,
+    layer_masks,
+)
 
 
 def row_bytes(keep_count: int) -> int:
@@ -41,9 +49,20 @@ class RemnantKVPool(DeepSeekV4SingleKVPool):
 
     rope: Optional[Rope] = None
 
-    def __init__(self, *args, keep_counts: Sequence[int], **kwargs):
-        self.keep_counts = keep_counts  # one per layer of this pool
+    def __init__(
+        self,
+        *args,
+        keep_counts: Sequence[int],
+        masks: Sequence[Optional[LayerMask]] = (),
+        **kwargs,
+    ):
+        # One of each per layer of this pool.
+        self.keep_counts = keep_counts
         super().__init__(*args, **kwargs)
+        self.writers = [
+            None if mask is None else finished_row_writer(mask, self.device)
+            for mask in masks
+        ]
 
     def _create_buffers(self) -> None:
         self._widths = map(row_bytes, self.keep_counts)
@@ -65,7 +84,11 @@ class RemnantKVPool(DeepSeekV4SingleKVPool):
         freqs_cis: Optional[torch.Tensor] = None,
     ) -> None:
         assert freqs_cis is None, "magnitudes are compared after rotation"
-        store_remnant_rows(
+        writer = self.writers[layer_id]
+        store = store_remnant_rows
+        if writer is not None:
+            store = partial(store_rotated_finished_rows, **writer._asdict())
+        store(
             cache_k,
             self.kv_buffer[layer_id],
             loc,
@@ -141,7 +164,11 @@ def pool_classes(
     sources_by_ratio: dict[int, list[int]], keep_count: int
 ) -> dict[int, Callable]:
     """The pruned pool of each compress ratio; the others stay native."""
-    classes = {1: RemnantKVPool, 2: RemnantKVPool, 4: RemnantC4KVPool}
+    masks = layer_masks()
+    classes = {4: RemnantC4KVPool}
+    for ratio in (1, 2):
+        owners = sources_by_ratio.get(ratio, ())
+        classes[ratio] = partial(RemnantKVPool, masks=[masks.get(i) for i in owners])
     return {
         ratio: partial(
             cls, keep_counts=keep_counts(sources_by_ratio.get(ratio, ()), keep_count)
