@@ -19,20 +19,28 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     DeepSeekV4SingleKVPool,
     DeepSeekV4TokenToKVPool,
 )
-from sglang.srt.mem_cache.kv_cache_configurator import calculate_mla_kv_cache_dim
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
     _unsupported_derived_weight_cache_error,
 )
-from sglang.srt.model_executor.pool_configurator import DSV4PoolConfigurator
+from sglang.srt.model_executor.pool_configurator import (
+    DefaultPoolConfigurator,
+    DSV4PoolConfigurator,
+)
 from sglang.srt.remnant import config, dsv4, rotation
+from sglang.srt.remnant.glm import RemnantDSATokenToKVPool, row_widths
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
-GLM = SimpleNamespace(text_config=SimpleNamespace(model_type="glm5_next_text"))
+GLM_LAYER_TYPES = ["linear_attention", "deepseek_sparse_attention"] * 2
+GLM = SimpleNamespace(
+    text_config=SimpleNamespace(
+        model_type="glm5_next_text", layer_types=GLM_LAYER_TYPES
+    )
+)
 DSV4 = SimpleNamespace(
     model_type="deepseek_v4", compress_ratios=[0, 4, 128, 4], num_hidden_layers=4
 )
@@ -50,11 +58,11 @@ def orthogonal(n=448):
     return torch.linalg.qr(torch.randn(n, n, dtype=torch.float64))[0]
 
 
-def write_profile(directory, keep_counts):
+def write_profile(directory, keep_counts, dim=448):
     """A mask profile file as run-barry's exporter writes it, and its launch arguments."""
     layers = {}
     for layer, keep_count in keep_counts.items():
-        decoder = orthogonal().float().contiguous()
+        decoder = orthogonal(dim).float().contiguous()
         layers[layer] = dict(
             keep_count=keep_count,
             encoder=decoder.T.contiguous(),
@@ -76,6 +84,8 @@ def launch_args(**changes):
         kv_cache_mask_profile=None,
         kv_cache_mask_profile_sha256=None,
         enable_unified_cache_external_linker=False,
+        enable_lora=None,
+        lora_paths=None,
         kv_cache_survivors=256,
         speculative_algorithm=None,
         disaggregation_mode="null",
@@ -141,7 +151,8 @@ class TestRemnantLaunchChecks(CustomTestCase):
                 (DSV4, {sha256: "0" * 64}),
                 (DSV4, dict(kv_cache_mask_profile=directory + "/missing.pt")),
                 (DSV41, {}),  # the profile lacks owner 2
-                (GLM, {}),
+                (GLM, {}),  # its rotations must cover all 512 values
+                (DSV4, dict(enable_lora=True)),
             ):
                 with self.subTest(changes=changes), self.assertRaises(ValueError):
                     self.validate(hf_config, **(profile | changes))
@@ -150,13 +161,18 @@ class TestRemnantLaunchChecks(CustomTestCase):
                     profile = write_profile(directory, keep_counts)
                     with self.assertRaises(ValueError):
                         self.validate(DSV4, **profile)
+            profile = write_profile(directory, {1: 64, 3: 192}, dim=512)
+            with self.assertRaisesRegex(ValueError, "rotate 448 values"):
+                self.validate(DSV4, **profile)
             self.validate(DSV41, **write_profile(directory, {2: 64, 3: 192}))
+            self.validate(GLM, **write_profile(directory, {1: 64, 3: 192}, dim=512))
 
 
 class TestRotationFold(CustomTestCase):
     def test_v41_layers_use_the_rotation_of_the_rows_they_read(self):
         ratios = [0, 0, *[2] * 18, *[1] * 20, 0, 0, 0]
         config = SimpleNamespace(
+            model_type="deepseek_v41",
             compress_ratios=ratios,
             kv_source_layer_ids=[2, 8, 14, 20],
             num_hidden_layers=40,
@@ -171,7 +187,9 @@ class TestRotationFold(CustomTestCase):
         model = SimpleNamespace(
             start_layer=6,
             end_layer=10,
-            layers=[SimpleNamespace(self_attn=i) for i in range(40)],
+            layers=[
+                SimpleNamespace(self_attn=SimpleNamespace(id=i)) for i in range(40)
+            ],
         )
         with (
             patch.object(rotation, "layer_masks", return_value=masks),
@@ -179,9 +197,40 @@ class TestRotationFold(CustomTestCase):
         ):
             rotation.fold_model(model, config)
         self.assertEqual(
-            [call.args for call in fold.call_args_list],
+            [(call.args[0].id, call.args[1]) for call in fold.call_args_list],
             [(6, masks[2]), (7, masks[2]), (8, masks[8]), (9, masks[8])],
         )
+
+    def test_folded_glm_attention_reads_rotated_rows_as_the_model_reads_its_own(self):
+        torch.manual_seed(0)
+        heads, qk_dim, v_dim, rows = 3, 32, 48, 5
+        weight = torch.randn(heads * (qk_dim + v_dim), 512).bfloat16()
+        attn = torch.nn.Module()
+        attn.qk_nope_head_dim, attn.v_head_dim = qk_dim, v_dim
+        attn.kv_b_proj, attn.kv_a_layernorm = torch.nn.Module(), torch.nn.Module()
+        attn.kv_b_proj.weight = torch.nn.Parameter(weight, requires_grad=False)
+        decoder = orthogonal(512).float().contiguous()
+        mask = rotation.LayerMask(
+            128, decoder.T.contiguous(), decoder, torch.randn(512)
+        )
+        model = SimpleNamespace(
+            start_layer=1, end_layer=2, layers={1: SimpleNamespace(self_attn=attn)}
+        )
+        for _ in range(2):  # the loader may derive the weights more than once
+            with patch.object(rotation, "layer_masks", return_value={1: mask, 3: mask}):
+                rotation.fold_model(model, GLM.text_config)
+
+        latents, q = torch.randn(rows, 512).double(), torch.randn(heads, 7, qk_dim)
+        writer = attn.kv_a_layernorm.rotation
+        stored = latents @ writer.encoder.double()
+        torch.testing.assert_close(writer.selection, mask.bias.exp())
+        native = weight.double().unflatten(0, (heads, qk_dim + v_dim))
+        native_kc, native_vc = native[:, :qk_dim], native[:, qk_dim:].mT
+        # Linear in both weights, because a softmax of random scores hides an error in w_kc.
+        out = q.double() @ attn.w_kc.double() @ stored.T @ stored @ attn.w_vc.double()
+        expected = q.double() @ native_kc @ latents.T @ latents @ native_vc
+        self.assertLess((out - expected).norm(), 0.01 * expected.norm())
+        self.assertIsNotNone(_unsupported_derived_weight_cache_error(attn))
 
     def test_folded_attention_reads_rotated_rows_as_the_model_reads_its_own(self):
         """A whole layer: folded weights on rotated rows give native's `wo_a` output."""
@@ -255,7 +304,6 @@ class TestRotationFold(CustomTestCase):
         self.assertFalse(attn.wo_a_fp8)
         self.assertIs(attn.wo_a.weight.dtype, torch.bfloat16)
         self.assertIsNone(getattr(attn.wo_a, "quant_method", None))
-        self.assertIsNotNone(_unsupported_derived_weight_cache_error(attn))
         with self.assertRaises(RuntimeError):  # folding twice would corrupt the weights
             rotation.fold_attention(attn, mask)
 
@@ -397,10 +445,10 @@ class TestRemnantPools(CustomTestCase):
                     (page_bytes / 64 + 68) / 4,
                 )
 
-    def publish_masks(self, keep_counts={1: 64, 3: 192}):
+    def publish_masks(self, keep_counts={1: 64, 3: 192}, **changes):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        profile = write_profile(directory.name, keep_counts)
+        profile = write_profile(directory.name, keep_counts, **changes)
         self.publish(**profile)
         return rotation.layer_masks()
 
@@ -512,18 +560,46 @@ class TestRemnantPools(CustomTestCase):
         model_config = SimpleNamespace(
             hf_config=SimpleNamespace(), kv_lora_rank=512, qk_rope_head_dim=0
         )
+        kvc = SimpleNamespace(
+            model_config=model_config,
+            kv_cache_dtype=torch.float8_e4m3fn,
+            use_mla_backend=True,
+            is_draft_worker=False,
+            server_args=SimpleNamespace(enable_hisparse=True),
+            mambaish_config=SimpleNamespace(full_attention_layer_ids=[1, 3, 5]),
+            layer_info=SimpleNamespace(start_layer=0, end_layer=4),
+        )
+        planner = object.__new__(DefaultPoolConfigurator)
+        planner._compute_dsa_indexer_cell_size = lambda **kwargs: 33
+        modules = (
+            "mem_cache.kv_cache_configurator",
+            "model_executor.pool_configurator",
+        )
+        for module in modules:
+            patcher = patch(f"sglang.srt.{module}.is_deepseek_dsa", return_value=True)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         for kv_cache_format, _, row_bytes in FORMATS:
             self.publish(kv_cache_format)
-            with patch(
-                "sglang.srt.mem_cache.kv_cache_configurator.is_deepseek_dsa",
-                return_value=True,
-            ):
-                self.assertEqual(
-                    calculate_mla_kv_cache_dim(
-                        model_config=model_config, kv_cache_dtype=torch.float8_e4m3fn
-                    ),
-                    row_bytes,
-                )
+            self.assertEqual(planner._compute_cell_size(kvc, 2), 2 * row_bytes + 33)
+        self.publish_masks({1: 64, 3: 192}, dim=512)
+        self.assertEqual(planner._compute_cell_size(kvc, 2), 128 + 256 + 33)
+
+        pool = RemnantDSATokenToKVPool(
+            64,
+            page_size=64,
+            kv_lora_rank=512,
+            dtype=torch.float8_e4m3fn,
+            qk_rope_head_dim=0,
+            layer_num=2,
+            device="cpu",
+            index_head_dim=128,
+            enable_memory_saver=False,
+            kv_cache_dim=512,
+            row_widths=row_widths([1, 3], 256),
+        )
+        self.assertEqual([b.shape[-1] for b in pool.kv_buffer], [128, 256])
+        self.assertIs(pool.get_key_buffer(1).dtype, torch.float8_e4m3fn)
 
 
 if __name__ == "__main__":

@@ -210,7 +210,7 @@ Please consult the documentation below and [server_args.py](https://github.com/s
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--kv-cache-format`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>KV cache rows, on SM90 GPUs. [Mustafar](https://arxiv.org/abs/2505.22913) keeps only the largest magnitudes of each 512-dimensional latent (DeepSeek-V4-Flash, DeepSeek-V4.1-Flash and GLM-5.3-Flash). Attune chooses them in a trained basis and needs `--kv-cache-mask-profile` (DeepSeek-V4-Flash and DeepSeek-V4.1-Flash).</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>KV cache rows, on SM90 GPUs. [Mustafar](https://arxiv.org/abs/2505.22913) keeps only the largest magnitudes of each 512-dimensional latent (DeepSeek-V4-Flash, DeepSeek-V4.1-Flash and GLM-5.3-Flash). Attune chooses them in a trained basis and needs `--kv-cache-mask-profile`.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`baseline`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`baseline`, `mustafar`, `attune`</td>
     </tr>
@@ -222,7 +222,7 @@ Please consult the documentation below and [server_args.py](https://github.com/s
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--kv-cache-mask-profile`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>File of trained rotations for Attune rows on DeepSeek-V4-Flash and DeepSeek-V4.1-Flash. Each layer that owns compressed rows stores them in its rotated basis and keeps the profile's own count, so `--kv-cache-survivors` does not apply.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>File of trained rotations for Attune rows, trained for the model served. Each layer that owns pruned rows stores them in its rotated basis and keeps the profile's own count, so `--kv-cache-survivors` does not apply.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: str</td>
     </tr>

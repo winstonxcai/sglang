@@ -645,6 +645,55 @@ def glm_cache(keep, n=513):
     return cache, dense.cuda().view(torch.float8_e4m3fn)
 
 
+@pytest.mark.parametrize("n", [1, 64, 1000])
+@pytest.mark.parametrize("keep", ROTATED_KEEP_COUNTS)
+def test_glm_rotated_rows_match_reference(keep, n):
+    from sglang.srt.remnant import glm
+    from sglang.srt.remnant.rotation import LayerMask, finished_row_writer
+
+    generator = torch.Generator().manual_seed(11)
+    square = torch.randn((512, 512), generator=generator, dtype=torch.float64)
+    decoder = torch.linalg.qr(square)[0].float().contiguous()
+    encoder = decoder.T + 0.02 * torch.randn((512, 512), generator=generator)
+    mask = LayerMask(
+        keep, encoder, decoder, 0.5 * torch.randn(512, generator=generator)
+    )
+    x = make_rows(n, "random")
+    if n > 4:
+        x[0] = 0
+    norm = torch.nn.Identity()  # stands in for RMSNorm: only the store is under test
+    norm.rotation = finished_row_writer(mask, torch.device("cuda"))
+    cache = torch.zeros((n + 257, 1, keep + 64), dtype=torch.uint8, device="cuda")
+    cache = cache.view(torch.float8_e4m3fn)
+    pool = SimpleNamespace(get_key_buffer=lambda layer_id: cache)
+    slots = torch.arange(256, 256 + n)
+    slots[2:4] = torch.tensor([0, -1])[: max(n - 2, 0)]  # padding is not written
+    out = glm.normalize_and_store(pool, 0, x.cuda(), norm, slots.cuda()).cpu()
+
+    features = x.double() @ encoder.double().T
+    scores = (features * mask.bias.double().exp()).float()
+    kept = largest(scores, keep, lower_wins=True)
+    pruned = features.masked_fill(~kept, 0)
+    gain = (features.norm(dim=-1) + 1e-12) / (pruned.norm(dim=-1) + 1e-12)
+    expected = (pruned * gain[:, None]).bfloat16()
+    same = out.ne(0).eq(expected.ne(0)).all(-1)
+    # The GEMM rounds differently here, so two nearly equal scores may swap.
+    assert (~same).sum() <= 1 + n // 100
+    torch.testing.assert_close(out[same], expected[same], rtol=0.01, atol=1e-3)
+    # The stored bytes are the returned rows, whichever scores won.
+    chosen = out.ne(0)
+    if n > 4:
+        chosen[0] = kept[0]
+    full = chosen.sum(-1) == keep
+    assert full.sum() >= n - 1 - n // 100
+    codes = out.to(torch.float8_e4m3fn).view(torch.uint8)
+    written = (slots > 0) & full
+    stored = cache.view(torch.uint8)[:, 0].cpu()
+    packed = pack(codes[written], chosen[written], keep)
+    assert torch.equal(stored[slots[written]], packed)
+    assert not stored[:256].any()
+
+
 @pytest.mark.parametrize("batch", [1, 24, 128])
 @pytest.mark.parametrize("heads", [16, 64])
 @pytest.mark.parametrize("keep", KEEP_COUNTS)

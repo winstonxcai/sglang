@@ -378,6 +378,15 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 * effective_num_layers
                 * kv_size
             )
+            if get_model().kv_cache_format != "baseline":
+                from sglang.srt.remnant.glm import row_widths
+
+                layers = [
+                    i
+                    for i in kvc.mambaish_config.full_attention_layer_ids
+                    if kvc.layer_info.start_layer <= i < kvc.layer_info.end_layer
+                ]
+                cell_size = sum(row_widths(layers, get_model().kv_cache_survivors))
             if is_float4_e2m1fn_x2(kv_cache_dtype):
                 # kv_scale_buffer
                 scale_block_size = 16
@@ -1306,7 +1315,8 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
 
     def _get_paged_kv_bytes_per_token(self, compress_ratio: int = 0) -> float:
         if compress_ratio in (1, 2, 4) and get_model().kv_cache_format != "baseline":
-            from sglang.srt.remnant.dsv4 import keep_counts, row_bytes
+            from sglang.srt.remnant.dsv4 import row_bytes
+            from sglang.srt.remnant.rotation import keep_counts
 
             counts = keep_counts(
                 self.stage_owner_layers[compress_ratio], get_model().kv_cache_survivors

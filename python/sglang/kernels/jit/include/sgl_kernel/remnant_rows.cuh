@@ -29,6 +29,12 @@ __device__ __forceinline__ Key remnant_cutoff(Key* keys) {
   return cutoff;
 }
 
+/// \brief What the kept values are multiplied by so that the row keeps its energy.
+__device__ __forceinline__ float remnant_energy_gain(float total, float retained) {
+  constexpr float kEps = 1e-12f;
+  return sqrtf((total + kEps) / (retained + kEps));
+}
+
 /// \brief Kept coordinates before `c`. masks[g] holds coordinates 32 * g + b at bit b.
 __device__ __forceinline__ int remnant_rank(const uint32_t* masks, int c) {
   int rank = __popc(masks[c / 32] & ((uint32_t(1) << (c % 32)) - 1));

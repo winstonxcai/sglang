@@ -7,6 +7,18 @@
 #include <cuda_fp8.h>
 #include <stdint.h>
 
+/// \brief Store coordinate `tid + half * 256` of a row, whose bitmap is in `masks`.
+template <int Keep>
+__device__ __forceinline__ void glm_remnant_store_value(
+    uint8_t* packed, int half, __nv_bfloat16 value, bool selected, const uint32_t* masks) {
+  const int tid = threadIdx.x;
+  if (half == 0 && tid < 8) reinterpret_cast<uint64_t*>(packed + Keep)[tid] = remnant_bitmap_word(masks, tid);
+  if (selected) {
+    packed[remnant_rank(masks, tid + half * 256)] =
+        __nv_cvt_float_to_fp8(__bfloat162float(value), __NV_NOSAT, __NV_E4M3);
+  }
+}
+
 /// \brief One block per row: prune the raw latent, RMSNorm what is left, store it as E4M3.
 /// `cache` holds rows of Keep + 64 bytes. `normalized` receives the pruned BF16 row.
 template <int Keep>
@@ -65,15 +77,72 @@ __device__ __forceinline__ int glm_remnant_store(
   // Slot 0 pads several rows of a batch at once, so no row may write it.
   const int64_t loc = locations[row];
   uint8_t* packed = cache + loc * (Keep + 64);
-  if (loc > 0 && tid < 8) reinterpret_cast<uint64_t*>(packed + Keep)[tid] = remnant_bitmap_word(masks, tid);
 #pragma unroll
   for (int half = 0; half < 2; ++half) {
     const int c = tid + half * 256;
     const auto y = __float2bfloat16_rn((x[half] * sums[0]) * (0.0f + __bfloat162float(weight[c])));
     output[c] = y;
-    if (loc > 0 && selected[half]) {
-      packed[remnant_rank(masks, c)] = __nv_cvt_float_to_fp8(__bfloat162float(y), __NV_NOSAT, __NV_E4M3);
-    }
+    if (loc > 0) glm_remnant_store_value<Keep>(packed, half, y, selected[half], masks);
+  }
+  return 0;
+}
+
+/// \brief One block per row of features, the normalized latent in a trained basis: keep the largest
+/// `|feature| * selection`, scale them up to the full row's energy and store them as E4M3.
+/// `stored` receives the BF16 row.
+template <int Keep>
+__device__ __forceinline__ int glm_rotated_store(
+    const float* features, const float* selection, const int64_t* locations, uint8_t* cache, void* stored,
+    uint64_t* keys, float* sums, uint32_t* masks, int64_t row) {
+  const float* x = features + row * 512;
+  auto* output = static_cast<__nv_bfloat16*>(stored) + row * 512;
+  const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
+  uint64_t key[2];
+#pragma unroll
+  for (int half = 0; half < 2; ++half) {
+    const int c = tid + half * 256;
+    // The lower coordinate wins a tie.
+    key[half] = (uint64_t(__float_as_uint(fabsf(x[c]) * selection[c])) << 9) | (511 - c);
+    keys[c] = key[half];
+  }
+  const uint64_t cutoff = remnant_cutoff<Keep>(keys);
+  bool selected[2];
+  float total = 0.0f, retained = 0.0f;
+#pragma unroll
+  for (int half = 0; half < 2; ++half) {
+    selected[half] = key[half] >= cutoff;
+    const float v = x[tid + half * 256];
+    total += v * v;
+    if (selected[half]) retained += v * v;
+    const uint32_t bits = __ballot_sync(0xffffffffu, selected[half]);
+    if (lane == 0) masks[warp + 8 * half] = bits;
+  }
+#pragma unroll
+  for (int step = 16; step > 0; step /= 2) {
+    total += __shfl_xor_sync(0xffffffffu, total, step);
+    retained += __shfl_xor_sync(0xffffffffu, retained, step);
+  }
+  if (lane == 0) {
+    sums[warp] = total;
+    sums[warp + 8] = retained;
+  }
+  __syncthreads();
+  total = retained = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    total += sums[i];
+    retained += sums[i + 8];
+  }
+  const float gain = remnant_energy_gain(total, retained);
+
+  // Slot 0 pads several rows of a batch at once, so no row may write it.
+  const int64_t loc = locations[row];
+#pragma unroll
+  for (int half = 0; half < 2; ++half) {
+    const int c = tid + half * 256;
+    const auto y = __float2bfloat16_rn(selected[half] ? x[c] * gain : 0.0f);
+    output[c] = y;
+    if (loc > 0) glm_remnant_store_value<Keep>(cache + loc * (Keep + 64), half, y, selected[half], masks);
   }
   return 0;
 }

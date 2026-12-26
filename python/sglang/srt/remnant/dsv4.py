@@ -29,6 +29,7 @@ from sglang.srt.remnant.rotation import (
     LayerMask,
     RowWriter,
     finished_row_writer,
+    keep_counts,
     layer_masks,
 )
 
@@ -36,12 +37,6 @@ from sglang.srt.remnant.rotation import (
 def row_bytes(keep_count: int) -> int:
     """E4M3 codes, the 64-byte bitmap and one scale per 64 coordinates."""
     return keep_count + 64 + 8
-
-
-def keep_counts(layers: Sequence[int], keep_count: int) -> list[int]:
-    """What each of `layers` keeps: its trained mask's count, or `keep_count` without one."""
-    masks = layer_masks()
-    return [masks[i].keep_count if i in masks else keep_count for i in layers]
 
 
 class RemnantKVPool(DeepSeekV4SingleKVPool):

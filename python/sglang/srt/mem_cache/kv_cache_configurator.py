@@ -4,6 +4,7 @@ import gc
 import logging
 import math
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING, Any, Optional
 
 import msgspec
@@ -2345,9 +2346,14 @@ class KVCacheConfigurator:
             dsa_pool_class=dsa_pool_class,
         )
         if get_model().kv_cache_format != "baseline":
-            from sglang.srt.remnant.glm import RemnantDSATokenToKVPool
+            from sglang.srt.remnant.glm import RemnantDSATokenToKVPool, row_widths
 
-            full_pool_class = RemnantDSATokenToKVPool
+            full_pool_class = partial(
+                RemnantDSATokenToKVPool,
+                row_widths=row_widths(
+                    full_attention_layer_ids, get_model().kv_cache_survivors
+                ),
+            )
         from sglang.srt.layers.attention.qsa.config import (
             parse_qsa_profile,
         )
@@ -3131,8 +3137,6 @@ def calculate_mla_kv_cache_dim(
         get_exec().kernel.dsa_prefill_backend == "tilelang"
         and get_exec().kernel.dsa_decode_backend == "tilelang"
     ):
-        if get_model().kv_cache_format != "baseline":
-            return get_model().kv_cache_survivors + 64  # E4M3 bytes and the bitmap
         return kv_cache_dim
 
     quant_block_size = DSATokenToKVPool.quant_block_size

@@ -117,6 +117,7 @@ from sglang.srt.multimodal.mm_utils import (
 from sglang.srt.runtime_context import (
     get_lora,
     get_mm,
+    get_model,
     get_parallel,
     get_spec,
 )
@@ -1927,16 +1928,21 @@ class Glm5NextForConditionalGeneration(nn.Module):
         else:
             run_post = True
         if run_post:
-            DeepseekV2WeightLoaderMixin.post_load_weights(
-                self, is_nextn=is_nextn, weight_names=weight_names
-            )
+            self._derive_attention_weights(is_nextn, weight_names)
 
     def post_load_weights(self, is_nextn: bool = False, weight_names=None):
         if self.encoder_only:
             return
+        self._derive_attention_weights(is_nextn, weight_names)
+
+    def _derive_attention_weights(self, is_nextn: bool, weight_names) -> None:
         DeepseekV2WeightLoaderMixin.post_load_weights(
             self, is_nextn=is_nextn, weight_names=weight_names
         )
+        if not is_nextn and get_model().kv_cache_mask_profile is not None:
+            from sglang.srt.remnant.rotation import fold_model
+
+            fold_model(self.model, self.config)
 
     def load_kv_cache_scales(self, quantization_param_path: str) -> None:
         if self.model is None:
