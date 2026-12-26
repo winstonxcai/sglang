@@ -87,7 +87,7 @@ def write_profile(path, *, matching):
 
 def profile_args(path):
     return dict(
-        kv_cache_format="remnant",
+        kv_cache_format="attune",
         kv_cache_mask_profile=str(path),
         kv_cache_mask_profile_sha256=hashlib.sha256(
             Path(path).read_bytes()

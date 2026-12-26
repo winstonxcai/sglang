@@ -1,4 +1,4 @@
-"""Launch checks, row sizes and pool dispatch of ``--kv-cache-format mustafar`` and ``remnant``.
+"""Launch checks, row sizes and pool dispatch of ``--kv-cache-format mustafar`` and ``attune``.
 
 Author: Winston Cai.
 """
@@ -64,7 +64,7 @@ def write_profile(directory, keep_counts):
     path = Path(directory) / "profile.pt"
     torch.save({"format": "remnant-rotation-mask-v1", "layers": layers}, path)
     return dict(
-        kv_cache_format="remnant",
+        kv_cache_format="attune",
         kv_cache_mask_profile=str(path),
         kv_cache_mask_profile_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
     )
@@ -112,7 +112,7 @@ class TestRemnantLaunchChecks(CustomTestCase):
     def test_rejects_paths_that_cannot_read_pruned_rows(self):
         for hf_config, changes in (
             (GLM, dict(kv_cache_survivors=512)),
-            (DSV4, dict(kv_cache_format="remnant")),  # needs a mask profile
+            (DSV4, dict(kv_cache_format="attune")),  # needs a mask profile
             (GLM, dict(kv_cache_survivors=100)),
             (GLM, dict(is_sm90=False)),
             (GLM, dict(kv_cache_dtype="bfloat16")),
