@@ -84,9 +84,9 @@ __global__ void remnant_store_kernel(
   }
 }
 
-/// \brief Expand rows into bf16 rows, or into pages of the 584-byte V4 layout, 32 rows per block.
+/// \brief Expand rows into pages of the 584-byte V4 layout, 32 rows per block.
 /// Thread 4 * row + part writes coordinate octets part, part + 4, ... of one row.
-template <int kKeep, uint32_t kPageBits, bool kToBf16, typename IndicesT>
+template <int kKeep, uint32_t kPageBits, typename IndicesT>
 __global__ void remnant_expand_kernel(
     const uint8_t* __restrict__ cache, const IndicesT* __restrict__ indices, uint8_t* __restrict__ out, int64_t rows) {
   using Page = RemnantPage<kKeep, kPageBits>;
@@ -105,7 +105,7 @@ __global__ void remnant_expand_kernel(
   __syncwarp();
   if (i >= rows) return;
 
-  uint8_t* data = kToBf16 ? out + i * 1024 : out + Dense::data_offset(i);
+  uint8_t* data = out + Dense::data_offset(i);
   int before = 0;
 #pragma unroll
   for (int j = 0; j < 16; ++j) {
@@ -115,9 +115,8 @@ __global__ void remnant_expand_kernel(
     const uint2 codes = remnant_expand8<kKeep>(row, rank, uint32_t(word >> (56 - 8 * octet)) & 0xff);
     if (j % 2 == 1) before += __popcll(word);
     const int c = 32 * j + 8 * part;
-    if (kToBf16 || c >= 448) {
-      const uint32_t exponent = ((j < 8 ? scales.x : scales.y) >> (8 * (j / 2 % 4))) & 0xff;
-      const float scale = __uint_as_float(exponent << 23);
+    if (c >= 448) {
+      const float scale = __uint_as_float((scales.y >> 24) << 23);
       const uint32_t code[2] = {codes.x, codes.y};
       uint32_t pairs[4] = {};
 #pragma unroll
@@ -126,12 +125,12 @@ __global__ void remnant_expand_kernel(
         value.__x = code[k / 4] >> (8 * (k % 4));
         pairs[k / 2] |= uint32_t{__bfloat16_as_ushort(__float2bfloat16_rn(float(value) * scale))} << (16 * (k % 2));
       }
-      *reinterpret_cast<uint4*>(data + (kToBf16 ? 2 * c : 2 * c - 448)) = uint4{pairs[0], pairs[1], pairs[2], pairs[3]};
+      *reinterpret_cast<uint4*>(data + 2 * c - 448) = uint4{pairs[0], pairs[1], pairs[2], pairs[3]};
     } else {
       *reinterpret_cast<uint2*>(data + c) = codes;
     }
   }
-  if (!kToBf16 && part == 0) *reinterpret_cast<uint2*>(out + Dense::scale_offset(i)) = scales;
+  if (part == 0) *reinterpret_cast<uint2*>(out + Dense::scale_offset(i)) = scales;
 }
 
 template <int kKeep, uint32_t kPageSize, typename IndicesT>
@@ -158,16 +157,6 @@ struct RemnantRowsKernel {
         static_cast<const IndicesT*>(indices.data_ptr()));
   }
 
-  /// Expand the rows at `indices` into contiguous bf16 rows.
-  static void to_bf16(tvm::ffi::TensorView cache, tvm::ffi::TensorView indices, tvm::ffi::TensorView out) {
-    using namespace host;
-    auto N = SymbolicSize{"num_tokens"};
-    auto device = SymbolicDevice{};
-    device.set_options<kDLCUDA>();
-    TensorMatcher({N, 512}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(out);
-    expand<true>(cache, indices, out, N, device);
-  }
-
   /// Expand the rows at `indices` into consecutive slots of V4 pages.
   static void to_pages(tvm::ffi::TensorView cache, tvm::ffi::TensorView indices, tvm::ffi::TensorView out) {
     using namespace host;
@@ -179,7 +168,16 @@ struct RemnantRowsKernel {
         .with_dtype<uint8_t>()
         .with_device(device)
         .verify(out);
-    expand<false>(cache, indices, out, N, device);
+    TensorMatcher({N}).with_dtype<IndicesT>().with_device(device).verify(indices);
+    match_cache(cache, device);
+    const int64_t rows = N.unwrap();
+    if (rows == 0) return;
+    LaunchKernel(static_cast<uint32_t>(div_ceil(rows, int64_t{32})), 128, device.unwrap())(
+        remnant_expand_kernel<kKeep, kPageBits, IndicesT>,
+        static_cast<const uint8_t*>(cache.data_ptr()),
+        static_cast<const IndicesT*>(indices.data_ptr()),
+        static_cast<uint8_t*>(out.data_ptr()),
+        rows);
   }
 
  private:
@@ -190,26 +188,6 @@ struct RemnantRowsKernel {
         .with_device(device)
         .ensure_alignment(16)
         .verify(cache);
-  }
-
-  template <bool kToBf16>
-  static void expand(
-      tvm::ffi::TensorView cache,
-      tvm::ffi::TensorView indices,
-      tvm::ffi::TensorView out,
-      host::SymbolicSize& N,
-      host::SymbolicDevice& device) {
-    using namespace host;
-    TensorMatcher({N}).with_dtype<IndicesT>().with_device(device).verify(indices);
-    match_cache(cache, device);
-    const int64_t rows = N.unwrap();
-    if (rows == 0) return;
-    LaunchKernel(static_cast<uint32_t>(div_ceil(rows, int64_t{32})), 128, device.unwrap())(
-        remnant_expand_kernel<kKeep, kPageBits, kToBf16, IndicesT>,
-        static_cast<const uint8_t*>(cache.data_ptr()),
-        static_cast<const IndicesT*>(indices.data_ptr()),
-        static_cast<uint8_t*>(out.data_ptr()),
-        rows);
   }
 };
 

@@ -106,9 +106,9 @@ def test_v41_store_and_expand(keep, page_size, pattern):
     assert torch.equal(cache.cpu(), expected)
 
     wanted = torch.cat((slots[2:], slots[5:40], torch.tensor([-1, 0])))
-    out = torch.empty((len(wanted), 1, 512), dtype=torch.bfloat16, device="cuda")
-    expand_remnant_rows(cache, wanted.cuda(), out, **layout)
-    assert torch.equal(out[:-2, 0].cpu(), dense[wanted[:-2]])
+    out = torch.empty((len(wanted) - 2, 1, 512), dtype=torch.bfloat16, device="cuda")
+    expand_remnant_rows(cache, wanted[:-2].cuda(), out, **layout)
+    assert torch.equal(out[:, 0].cpu(), dense[wanted[:-2]])
 
     view, indices = expand_remnant_pages(cache, wanted.cuda().int()[None], **layout)
     assert view.shape[1:] == (page_size, 1, 584)
