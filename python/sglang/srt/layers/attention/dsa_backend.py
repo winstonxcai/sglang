@@ -19,6 +19,7 @@ from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH
 from sglang.srt.runtime_context import (
     get_buffer,
     get_exec,
+    get_model,
     get_parallel,
     get_platform,
     get_schedule,
@@ -3398,6 +3399,7 @@ class DeepseekSparseAttnBackend(
             indices=page_table_1.unsqueeze(1),
             sm_scale=sm_scale,
             d_v=v_head_dim,
+            pruned=get_model().kv_cache_format != "baseline",
         )
 
     def _forward_triton_decode(

@@ -658,7 +658,7 @@ def test_glm_attention_matches_native_on_dense_rows(keep, heads, batch):
         indices[0, :, :1000] = -1
         q = torch.randn((batch, heads, 512), device="cuda", dtype=torch.bfloat16)
         torch.testing.assert_close(
-            tilelang_sparse_fwd(q, cache, indices, SCALE),
+            tilelang_sparse_fwd(q, cache, indices, SCALE, pruned=True),
             tilelang_sparse_fwd(q, dense, indices, SCALE),
             rtol=0,
             atol=0,

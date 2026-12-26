@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -524,6 +524,22 @@ class TestRemnantPools(CustomTestCase):
                     ),
                     row_bytes,
                 )
+
+    def test_glm_reader_is_told_the_rows_are_pruned(self):
+        """At 448 survivors a pruned row is as wide as a native one, so its width says nothing."""
+        from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
+
+        kv, indices = torch.zeros(4, 1, 512), torch.zeros(1, 64, dtype=torch.int32)
+        module = "sglang.kernels.ops.attention.dsa.tilelang_kernel"
+        for kv_cache_format, pruned in (("baseline", False), ("mustafar", True)):
+            self.publish(kv_cache_format, kv_cache_survivors=448)
+            kernel = SimpleNamespace(tilelang_sparse_fwd=Mock())
+            with patch.dict("sys.modules", {module: kernel}):
+                DeepseekSparseAttnBackend._forward_tilelang(
+                    None, torch.zeros(1, 64, 512), kv, 512, indices, 1.0
+                )
+            call = kernel.tilelang_sparse_fwd.call_args
+            self.assertIs(call.kwargs["pruned"], pruned)
 
 
 if __name__ == "__main__":

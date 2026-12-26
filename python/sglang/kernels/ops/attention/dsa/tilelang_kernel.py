@@ -1411,7 +1411,9 @@ def tilelang_sparse_fwd(
     indices: torch.Tensor,
     sm_scale: float,
     d_v: int = 512,
+    pruned: bool = False,
 ) -> torch.Tensor:
+    """`pruned` rows are E4M3 codes and a 64-byte bitmap. At 448 codes they are as wide as native ones."""
     assert q.dim() == 3 and kv.dim() == 3 and indices.dim() == 3
     num_heads = q.shape[1]
     dim = q.shape[2]
@@ -1442,7 +1444,7 @@ def tilelang_sparse_fwd(
                 block_I=block_I,
                 inner_iter=inner_iter,
                 threads=threads,
-                keep_count=None if kv.shape[-1] == dim else kv.shape[-1] - 64,
+                keep_count=kv.shape[-1] - 64 if pruned else None,
             )
         else:
             if _is_gfx95_supported:
