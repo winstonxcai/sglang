@@ -22,6 +22,66 @@ SGLang is an open-source inference framework for large language, vision-language
 
 👋 Get started below, or meet the community at [SGLang Events](https://www.sglang.io/events), including meetups, developer meetings, workshops, and office hours.
 
+## Pruned KV Cache: Kernel Test Results
+
+This fork adds `--kv-cache-format remnant` to SGLang v0.5.22. It keeps the largest-magnitude values of each 512-value KV-cache row (256 by default) and runs native's attention kernels on the result. For DeepSeek-V4-Flash, only the ratio-4 layers are pruned.
+
+| Model | Native row | Pruned row |
+| --- | --- | --- |
+| DeepSeek-V4-Flash | 584 bytes | 328 bytes |
+| DeepSeek-V4.1-Flash | 584 bytes | 328 bytes |
+| GLM-5.3-Flash (FP8 cache) | 512 bytes | 320 bytes |
+
+The results below are from one H200 on December 26, 2026, at commit `f94bf25`. These are kernel tests: no model weights were loaded.
+
+### Correctness
+
+All 104 tests pass. Every group runs with 64, 192, 256 and 384 values kept.
+
+| Model | What is checked | Tests passed |
+| --- | --- | --- |
+| DeepSeek-V4-Flash | Stored and unpacked rows match native's own store within rounding | 32 of 32 |
+| DeepSeek-V4-Flash | Native attention over unpacked rows, prefill and decode | 4 of 4 |
+| DeepSeek-V4.1-Flash | Stored and unpacked rows match a reference exactly | 40 of 40 |
+| DeepSeek-V4.1-Flash | Native attention over unpacked rows, prefill and decode | 4 of 4 |
+| GLM-5.3-Flash | Stored rows, and attention equal to native's on the same pruned values | 24 of 24 |
+
+### Speed
+
+Median time per call in microseconds, with 256 values kept.
+
+**Store.** Pruned rows take longer because the kernel finds each row's largest values.
+
+| Rows | V4 native | V4 pruned | V4.1 native | V4.1 pruned | GLM native | GLM pruned |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 | 1.3 | 5.9 | 0.9 | 4.1 | 3.5 | 4.3 |
+| 1,024 | 2.7 | 23.0 | 2.0 | 13.5 | 5.2 | 13.9 |
+| 8,192 | 15.1 | 161.7 | 10.9 | 90.9 | 19.5 | 92.5 |
+
+**Prefill unpack.** Pruned rows are faster to unpack because they are smaller.
+
+| Rows | V4 native | V4 pruned | V4.1 native | V4.1 pruned |
+| ---: | ---: | ---: | ---: | ---: |
+| 4,096 | 9.6 | 6.9 | 9.6 | 6.3 |
+| 16,384 | 31.0 | 20.8 | 31.0 | 18.2 |
+| 65,536 | 107.7 | 71.9 | 107.7 | 61.8 |
+
+**Decode.** V4 and V4.1 unpack the selected rows before native attention runs. Native reads its cache in place, so that step is extra on every pruned layer. GLM attention reads pruned rows directly.
+
+| Batch | V4 unpack (extra) | V4.1 unpack (extra) | GLM attention, native | GLM attention, pruned |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 7.5 | 7.2 | 19.3 | 19.6 |
+| 16 | 10.0 | 9.2 | 36.2 | 36.4 |
+| 32 | 12.3 | 11.2 | 61.7 | 62.0 |
+| 64 | 16.1 | 14.7 | 116.5 | 119.8 |
+
+To repeat them on an SM90 GPU, run the [tests](test/registered/attention/unittests/test_remnant_rows.py) and the [benchmark](test/registered/kernels/benchmark/attention/bench_remnant_rows.py):
+
+```bash
+python -m pytest test/registered/attention/unittests/test_remnant_rows.py
+python test/registered/kernels/benchmark/attention/bench_remnant_rows.py
+```
+
 ## Get Started
 
 Pull the Docker image, which includes SGLang and its dependencies:
