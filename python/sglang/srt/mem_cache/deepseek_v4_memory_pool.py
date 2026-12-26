@@ -2,8 +2,7 @@ from __future__ import annotations
 
 import logging
 from contextlib import nullcontext
-from functools import partial
-from typing import List, Literal, NamedTuple, Optional, Sequence, Tuple, Union
+from typing import List, Literal, Mapping, NamedTuple, Optional, Sequence, Tuple, Union
 
 import torch
 
@@ -1181,6 +1180,11 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             self.kv_source_layers,
             range(self._stage_start, self._stage_end),
         )
+        ratio_pool_cls = {}
+        if get_model().kv_cache_format == "remnant":
+            from sglang.srt.remnant.dsv4 import pool_classes
+
+            ratio_pool_cls = pool_classes(get_model().kv_cache_keep_count)
         self._init_compressed_pools(
             stage_ratios=stage_ratios,
             page_size=page_size,
@@ -1189,6 +1193,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             enable_memory_saver=enable_memory_saver,
             enable_hisparse=enable_hisparse,
             kv_pool_cls=kv_pool_cls,
+            ratio_pool_cls=ratio_pool_cls,
         )
 
         # The distinct compress ratios this stage has, sorted. Registry pools kept
@@ -1434,6 +1439,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         enable_memory_saver: bool,
         enable_hisparse: bool,
         kv_pool_cls: type,
+        ratio_pool_cls: Mapping[int, type] = {},
     ) -> None:
         """One KV pool (plus packed indexer-K pool) per compress ratio in this stage:
         slot = full-pool loc // ratio, page = page_size // ratio, so pages line up."""
@@ -1457,7 +1463,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
 
         if not self._unified_kv:
             for ratio, config in configs.items():
-                pool_cls = kv_pool_cls
+                pool_cls = ratio_pool_cls.get(ratio, kv_pool_cls)
                 if ratio == 4 and enable_hisparse:
                     assert not self.uniform_fp8, (
                         "enable_hisparse is not supported with --dsv4-attn-backend trtllm."
@@ -1474,13 +1480,6 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                     cls=pool_cls,
                     kv_layout=self.compressed_kv_layout(ratio),
                 )
-            low_ratio_pool_cls = kv_pool_cls
-            if low_ratio_sources and get_model().kv_cache_format == "remnant":
-                from sglang.srt.remnant.dsv41 import RemnantKVPool
-
-                low_ratio_pool_cls = partial(
-                    RemnantKVPool, keep_count=get_model().kv_cache_keep_count
-                )
             for ratio, sources in low_ratio_sources.items():
                 self.kv_pools[ratio] = self._make_kv_pool(
                     size=self.full_size // ratio,
@@ -1490,7 +1489,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                     device=device,
                     enable_memory_saver=enable_memory_saver,
                     global_page_size=page_size,
-                    cls=low_ratio_pool_cls,
+                    cls=ratio_pool_cls.get(ratio, kv_pool_cls),
                     kv_layout=self.compressed_kv_layout(ratio),
                 )
 

@@ -106,9 +106,9 @@ from sglang.srt.layers.dp_attention import (
 from sglang.srt.mem_cache.deepseek_v4_compress_state import KVAndScore
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
+from sglang.srt.remnant.dsv4 import RemnantKVPool
 from sglang.srt.runtime_context import (
     get_exec,
-    get_model,
     get_parallel,
     get_platform,
     get_spec,
@@ -3815,11 +3815,8 @@ class DeepseekV4AttnBackend(
                 else:
                     from sgl_kernel.flash_mla import flash_mla_with_kvcache
 
-                if (
-                    get_model().kv_cache_format == "remnant"
-                    and extra_indices is not None
-                ):
-                    _, source, pool = token_to_kv_pool.layer_mapping[layer_id]
+                _, source, pool = token_to_kv_pool.layer_mapping[layer_id]
+                if isinstance(pool, RemnantKVPool):
                     extra_k_cache, extra_indices = pool.expand_pages(
                         source, extra_indices
                     )
@@ -3906,8 +3903,8 @@ class DeepseekV4AttnBackend(
             swa_slice = workspace[n_compressed:]
 
         if compressed_slice is not None:
-            if get_model().kv_cache_format == "remnant":
-                _, source, pool = token_to_kv_pool.layer_mapping[layer_id]
+            _, source, pool = token_to_kv_pool.layer_mapping[layer_id]
+            if isinstance(pool, RemnantKVPool):
                 pool.expand_rows(source, flat_token_ids, compressed_slice)
             else:
                 dequantize_k_cache_paged(

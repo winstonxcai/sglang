@@ -53,7 +53,7 @@ class Model(msgspec.Struct):
         str,
         Arg(
             help="KV cache rows. Remnant keeps only the largest-magnitude coordinates "
-            "of each 512-dimensional latent (DeepSeek-V4.1-Flash and GLM-5.3-Flash).",
+            "of each 512-dimensional latent (DeepSeek-V4 and V4.1 Flash, GLM-5.3-Flash).",
             choices=["baseline", "remnant"],
         ),
     ] = "baseline"

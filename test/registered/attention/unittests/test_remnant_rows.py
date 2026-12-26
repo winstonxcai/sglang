@@ -26,6 +26,8 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a G
 
 KEEP_COUNTS = [64, 192, 256, 384]
 PATTERNS = ["finished", "random", "ties", "zeros", "wide"]
+V4_PATTERNS = ["random", "ties", "zeros", "wide"]
+C4_PAGE = 64
 SCALE = 512**-0.5
 
 
@@ -113,13 +115,119 @@ def test_v41_store_and_expand(keep, page_size, pattern):
     view, indices = expand_remnant_pages(cache, wanted.cuda().int()[None], **layout)
     assert view.shape[1:] == (page_size, 1, 584)
     assert indices.tolist() == [[*range(len(wanted) - 2), -1, len(wanted) - 1]]
+    assert torch.equal(page_values(view, len(wanted) - 2), dense[wanted[:-2]])
+
+
+def page_values(view, n):
+    """The first `n` rows of V4 pages as BF16 values."""
+    page_size = view.shape[1]
     pages = view.flatten(1).cpu()
-    data = pages[:, : page_size * 576].reshape(-1, 576)[: len(wanted) - 2]
-    scale = pages[:, page_size * 576 :].reshape(-1, 8)[: len(wanted) - 2, :7]
+    data = pages[:, : page_size * 576].reshape(-1, 576)[:n]
+    scale = pages[:, page_size * 576 :].reshape(-1, 8)[:n, :7]
     head = data[:, :448].contiguous().view(torch.float8_e4m3fn).float()
     head *= torch.exp2(scale.float() - 127).repeat_interleave(64, dim=1)
     tail = data[:, 448:].contiguous().view(torch.bfloat16)
-    assert torch.equal(torch.cat((head.bfloat16(), tail), 1), dense[wanted[:-2]])
+    return torch.cat((head.bfloat16(), tail), dim=1)
+
+
+def v4_store(x, slots, plan_kind, keep, skipped=()):
+    """Arguments of native's norm, rope and store step, and the pruned cache it fills."""
+    from sglang.kernels.ops.attention.dsv4.compress import (
+        CompressorDecodePlan,
+        CompressorPrefillPlan,
+    )
+    from sglang.kernels.ops.attention.dsv4.remnant_rows import norm_store_remnant_rows
+
+    # A row holds four tokens. Decode skips a step that ends none, prefill a -1.
+    words = torch.zeros((len(x), 4), dtype=torch.int32)
+    words[:, 0] = 4 * torch.randperm(len(x)) + 4
+    skipped = list(skipped)
+    if plan_kind == "decode":
+        words[skipped, 0] += 1
+        plan = CompressorDecodePlan(4, words.view(torch.uint8).cuda())
+        out_loc = slots
+    else:
+        words[skipped, 0] = -1
+        ragged_ids = torch.randperm(len(x))
+        words[:, 1] = ragged_ids.int() | 3 << 16  # the high half is buffer_len
+        plan = CompressorPrefillPlan(4, words.view(torch.uint8).cuda(), None)
+        out_loc = torch.empty_like(slots)
+        out_loc[ragged_ids] = slots
+    angles = 4 * torch.arange(len(x))[:, None] / 10000 ** (torch.arange(32) / 32)
+    freqs_cis = torch.polar(torch.ones_like(angles), angles)
+    freqs_cis = freqs_cis.repeat_interleave(4, dim=0).cuda()
+    native = dict(
+        plan=plan,
+        norm_weight=torch.linspace(0.5, 1.5, 512).cuda(),
+        norm_eps=1e-6,
+        freq_cis=freqs_cis,
+        out_loc=out_loc.cuda(),
+        page_size=C4_PAGE,
+    )
+    cache = torch.zeros((8, C4_PAGE * (keep + 72)), dtype=torch.uint8, device="cuda")
+    positions = torch.zeros(8 * C4_PAGE, dtype=torch.int32, device="cuda")
+    kwargs = {name: value for name, value in native.items() if name != "freq_cis"}
+    norm_store_remnant_rows(
+        x.cuda(), cache=cache, positions=positions, keep_count=keep, **kwargs
+    )
+    return native, cache, (torch.view_as_real(freqs_cis).flatten(-2), positions)
+
+
+@pytest.mark.parametrize("pattern", V4_PATTERNS)
+@pytest.mark.parametrize("plan_kind", ["prefill", "decode"])
+@pytest.mark.parametrize("keep", KEEP_COUNTS)
+def test_v4_rows_match_native_on_pruned_latents(keep, plan_kind, pattern):
+    from sglang.kernels.ops.attention.dsv4.compress import compress_norm_rope_store
+    from sglang.kernels.ops.attention.dsv4.dequant_k_cache import (
+        dequantize_k_cache_paged,
+    )
+    from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
+    from sglang.kernels.ops.attention.dsv4.remnant_rows import (
+        expand_remnant_pages,
+        expand_remnant_rows,
+    )
+
+    x = make_rows(200, pattern).float()
+    if pattern in ("random", "wide"):
+        x *= 1 + torch.rand_like(x) * 2**-9  # neighbors that BF16 cannot tell apart
+    slots = torch.randperm(8 * C4_PAGE - 1)[: len(x)] + 1
+    slots[0] = 0  # a padding row is not written
+    skipped = range(5, len(x), 7)
+    native, cache, rope = v4_store(x, slots, plan_kind, keep, skipped)
+    mask = largest(x, keep, lower_wins=False)
+
+    stored = torch.ones(len(x), dtype=torch.bool)
+    stored[[0, *skipped]] = False
+    bitmaps = torch.zeros((8 * C4_PAGE, 64), dtype=torch.uint8)
+    codes = torch.zeros(x.shape, dtype=torch.uint8)
+    bitmaps[slots[stored]] = pack(codes, mask, keep)[stored, keep:]
+    rows = cache[:, : C4_PAGE * (keep + 64)].reshape(-1, keep + 64).cpu()
+    assert torch.equal(rows[:, keep:], bitmaps)
+
+    # Native stores the same latents with the pruned coordinates set to zero.
+    pages = torch.zeros((8, KVLayout.V4.page_bytes(C4_PAGE)), dtype=torch.uint8)
+    pages = pages.cuda()
+    compress_norm_rope_store(x.masked_fill(~mask, 0).cuda(), kvcache=pages, **native)
+    wanted = torch.arange(1, 8 * C4_PAGE, device="cuda")
+    out = torch.empty((len(wanted), 1, 512), dtype=torch.bfloat16, device="cuda")
+    expected = torch.empty_like(out)
+    dequantize_k_cache_paged(pages, wanted, C4_PAGE, out=expected, layout=KVLayout.V4)
+    layout = dict(page_size=C4_PAGE, keep_count=keep, rope=rope)
+    expand_remnant_rows(cache, wanted, out, **layout)
+    out, expected = out[:, 0].cpu(), expected[:, 0].cpu()
+    # The RMS sums may differ in their last bit, which moves few values by one FP8 step.
+    head, native_head = out[:, :448], expected[:, :448]
+    torch.testing.assert_close(head, native_head, rtol=1 / 8, atol=2**-12)
+    assert head.eq(native_head).float().mean() > 0.999
+    # Native keeps the rotated pairs in BF16; a pruned row rounds them to FP8 first.
+    error = (out[:, 448:].float() - expected[:, 448:].float()).unflatten(-1, (32, 2))
+    length = expected[:, 448:].float().unflatten(-1, (32, 2)).norm(dim=-1)
+    assert (error.norm(dim=-1) <= 0.08 * length + 2**-12).all()
+
+    view, _ = expand_remnant_pages(cache, wanted.int()[None], **layout)
+    values = page_values(view, len(wanted))
+    assert torch.equal(values[:, :448], out[:, :448])
+    torch.testing.assert_close(values[:, 448:], out[:, 448:], rtol=2**-7, atol=1e-5)
 
 
 def softmax_attention(q, values, indices, valid):
@@ -129,26 +237,43 @@ def softmax_attention(q, values, indices, valid):
     return torch.einsum("bhk,bkd->bhd", scores.softmax(-1), kv).bfloat16()
 
 
+def filled_cache(model, keep):
+    """A cache with slots 128 to 511 written, how to read it, and its dense values."""
+    from sglang.kernels.ops.attention.dsv4.remnant_rows import (
+        expand_remnant_rows,
+        store_remnant_rows,
+    )
+
+    slots = torch.arange(128, 512)
+    if model == "v4":
+        x = make_rows(384, "random").float()
+        _, cache, rope = v4_store(x, slots, "prefill", keep)
+        layout = dict(page_size=C4_PAGE, keep_count=keep, rope=rope)
+        values = torch.empty((512, 1, 512), dtype=torch.bfloat16, device="cuda")
+        expand_remnant_rows(cache, torch.arange(512).cuda(), values, **layout)
+        return cache, layout, values[:, 0]
+    layout = dict(page_size=128, keep_count=keep)
+    x = make_rows(384, "finished")
+    cache = torch.zeros((4, 128 * (keep + 72)), dtype=torch.uint8, device="cuda")
+    store_remnant_rows(x.cuda(), cache, slots.cuda(), **layout)
+    values = torch.cat((torch.zeros(128, 512), v41_reference(x, keep)[2])).cuda()
+    return cache, layout, values
+
+
+@pytest.mark.parametrize("model", ["v4", "v41"])
 @pytest.mark.parametrize("keep", KEEP_COUNTS)
-def test_v41_native_attention_reads_expanded_rows(keep):
+def test_native_attention_reads_expanded_rows(keep, model):
     from sgl_kernel.flash_mla import (
         FlashMLASchedMeta,
         flash_mla_sparse_fwd,
         flash_mla_with_kvcache,
     )
-
     from sglang.kernels.ops.attention.dsv4.remnant_rows import (
         expand_remnant_pages,
         expand_remnant_rows,
-        store_remnant_rows,
     )
 
-    layout = dict(page_size=128, keep_count=keep)
-    x = make_rows(384, "finished")
-    cache = torch.zeros((4, 128 * (keep + 72)), dtype=torch.uint8, device="cuda")
-    store_remnant_rows(x.cuda(), cache, torch.arange(128, 512).cuda(), **layout)
-    values = torch.cat((torch.zeros(128, 512), v41_reference(x, keep)[2])).cuda()
-
+    cache, layout, values = filled_cache(model, keep)
     # The main cache holds expanded rows as well, so every value read is known.
     main = torch.randint(128, 512, (6, 64), device="cuda", dtype=torch.int32)
     extra = torch.randint(128, 512, (6, 512), device="cuda", dtype=torch.int32)

@@ -1,6 +1,16 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, List, Literal, Optional, TypeAlias, Union, cast
+from functools import partial
+from typing import (
+    TYPE_CHECKING,
+    Callable,
+    List,
+    Literal,
+    Optional,
+    TypeAlias,
+    Union,
+    cast,
+)
 
 import torch
 
@@ -13,6 +23,7 @@ from sglang.kernels.ops.attention.dsv4 import (
 )
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
 from sglang.srt.environ import envs
+from sglang.srt.remnant.dsv4 import RemnantC4KVPool
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.deepseek_v4_backend import DSV4Metadata
@@ -85,6 +96,7 @@ class CompressorBackendMixin:
         kv_layout: KVLayout = KVLayout.V4,
         fp8_2buff: bool = False,
         kv_cache_rope: Optional[torch.Tensor] = None,
+        set_latents: Optional[Callable] = None,
     ) -> None:
         assert compress_ratio == 4 or compress_ratio == 128
         assert rotate == is_indexer == (head_dim == 128)
@@ -119,6 +131,9 @@ class CompressorBackendMixin:
             out=compress_out,
             is_online=is_online,
         )
+        if set_latents is not None:
+            set_latents(kv_compressed, plan, norm, freqs_cis_cache, out_loc)
+            return
 
         # The AITER FP4 writer takes BF16; the compressor mirrors its FP32 norm
         # weight so the conversion stays out of the per-layer forward.
@@ -198,6 +213,7 @@ class CompressorBackendMixin:
         kv_scale_cache = None
         fp8_2buff = False
         kv_cache_rope = None
+        set_latents = None
         if compressor.is_in_indexer:
             page_size = token_to_kv_pool.get_index_k_page_size(compressor.ratio)
             if use_hip_fp4:
@@ -218,8 +234,10 @@ class CompressorBackendMixin:
             else:
                 bf16_store = True
         else:
-            _, _, compress_kv_pool = token_to_kv_pool.layer_mapping[layer_id]
+            _, source, compress_kv_pool = token_to_kv_pool.layer_mapping[layer_id]
             assert compress_kv_pool is not None
+            if isinstance(compress_kv_pool, RemnantC4KVPool):
+                set_latents = partial(compress_kv_pool.set_latents, source)
             kv_cache = token_to_kv_pool.get_extra_key_buffer(layer_id)
             page_size = token_to_kv_pool.get_extra_key_page_size(layer_id)
             # The pool's page format (V4, or the V4.1 fp8 / fp4 layouts).
@@ -250,6 +268,7 @@ class CompressorBackendMixin:
             kv_cache_rope=(
                 None if kv_cache_rope is None else kv_cache_rope.view(dtype=torch.uint8)
             ),
+            set_latents=set_latents,
         )
         online_c128_mtp = getattr(self, "online_c128_mtp", None)
         if online_c128_mtp is not None:

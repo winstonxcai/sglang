@@ -6,9 +6,9 @@
 #include <stdint.h>
 
 /// \brief Sort 512 distinct keys with 256 threads; keys >= the result are the largest `Keep`.
-/// Distinct because a key is a BF16 magnitude above a coordinate tie-break. Destroys `keys`.
-template <int Keep>
-__device__ __forceinline__ uint32_t remnant_cutoff(uint32_t* keys) {
+/// Distinct because a key is a magnitude above a coordinate tie-break. Destroys `keys`.
+template <int Keep, typename Key>
+__device__ __forceinline__ Key remnant_cutoff(Key* keys) {
   static_assert(Keep >= 64 && Keep <= 448 && Keep % 64 == 0);
   const int tid = threadIdx.x;
   __syncthreads();
@@ -17,14 +17,14 @@ __device__ __forceinline__ uint32_t remnant_cutoff(uint32_t* keys) {
     for (int gap = width / 2; gap > 0; gap /= 2) {
       const int left = 2 * tid - (tid & (gap - 1));
       const int right = left + gap;
-      const uint32_t a = keys[left], b = keys[right];
+      const Key a = keys[left], b = keys[right];
       const bool ascending = (left & width) == 0;
       keys[left] = ascending ? min(a, b) : max(a, b);
       keys[right] = ascending ? max(a, b) : min(a, b);
       __syncthreads();
     }
   }
-  const uint32_t cutoff = keys[512 - Keep];
+  const Key cutoff = keys[512 - Keep];
   __syncthreads();  // Every thread has read the cutoff before `keys` is reused.
   return cutoff;
 }

@@ -34,7 +34,7 @@ def validate(args: Any, model_config: Any) -> None:
         "enable_prefill_cp",
         "enable_unified_memory",
     ]
-    if config.model_type == "deepseek_v41":
+    if config.model_type in ("deepseek_v4", "deepseek_v41"):
         flags += [
             "enable_encoder_swa_bounded_replay",
             "enable_decoder_swa_bounded_replay",
