@@ -24,7 +24,8 @@ register_cuda_ci(
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
-KEEP_COUNTS = [64, 192, 256, 384]
+KEEP_COUNTS = [64, 128, 192, 256, 384]
+ROTATED_KEEP_COUNTS = [64, 128, 192]
 PATTERNS = ["finished", "random", "ties", "zeros", "wide"]
 V4_PATTERNS = ["random", "ties", "zeros", "wide"]
 C4_PAGE = 64
@@ -237,6 +238,55 @@ def softmax_attention(q, values, indices, valid):
     return torch.einsum("bhk,bkd->bhd", scores.softmax(-1), kv).bfloat16()
 
 
+def random_reads():
+    """64 main and up to 512 extra slots for each of 6 queries, all from 128 to 511."""
+    main = torch.randint(128, 512, (6, 64), device="cuda", dtype=torch.int32)
+    extra = torch.randint(128, 512, (6, 512), device="cuda", dtype=torch.int32)
+    lengths = torch.tensor([0, 1, 64, 65, 511, 512], device="cuda", dtype=torch.int32)
+    valid = torch.arange(512, device="cuda") < lengths[:, None]
+    extra.masked_fill_(~valid, -1)
+    valid = torch.cat((torch.ones_like(main, dtype=torch.bool), valid), dim=1)
+    return main, extra, lengths, valid
+
+
+def decode_attention(q, pages, indices, extra_pages, extra_indices, extra_lengths):
+    from sgl_kernel.flash_mla import FlashMLASchedMeta, flash_mla_with_kvcache
+
+    out, _ = flash_mla_with_kvcache(
+        q=q[:, None],
+        k_cache=pages,
+        block_table=None,
+        cache_seqlens=None,
+        head_dim_v=512,
+        tile_scheduler_metadata=FlashMLASchedMeta(),
+        softmax_scale=SCALE,
+        is_fp8_kvcache=True,
+        indices=indices,
+        topk_length=torch.full_like(extra_lengths, indices.shape[-1]),
+        extra_k_cache=extra_pages,
+        extra_indices_in_kvcache=extra_indices,
+        extra_topk_length=extra_lengths,
+    )
+    return out[:, 0]
+
+
+def prefill_attention(q, workspace, main, extra, extra_lengths, valid):
+    from sgl_kernel.flash_mla import flash_mla_sparse_fwd
+
+    indices = torch.cat((main, extra), dim=1).masked_fill(~valid, -1)
+    # The kernel wants a multiple of 128 indices.
+    indices = torch.nn.functional.pad(indices, (0, -indices.shape[1] % 128), value=-1)
+    out, _, _ = flash_mla_sparse_fwd(
+        q=q,
+        kv=workspace,
+        indices=indices[:, None],
+        sm_scale=SCALE,
+        d_v=512,
+        topk_length=extra_lengths + main.shape[1],
+    )
+    return out
+
+
 def filled_cache(model, keep):
     """A cache with slots 128 to 511 written, how to read it, and its dense values."""
     from sglang.kernels.ops.attention.dsv4.remnant_rows import (
@@ -263,11 +313,6 @@ def filled_cache(model, keep):
 @pytest.mark.parametrize("model", ["v4", "v41"])
 @pytest.mark.parametrize("keep", KEEP_COUNTS)
 def test_native_attention_reads_expanded_rows(keep, model):
-    from sgl_kernel.flash_mla import (
-        FlashMLASchedMeta,
-        flash_mla_sparse_fwd,
-        flash_mla_with_kvcache,
-    )
     from sglang.kernels.ops.attention.dsv4.remnant_rows import (
         expand_remnant_pages,
         expand_remnant_rows,
@@ -275,54 +320,251 @@ def test_native_attention_reads_expanded_rows(keep, model):
 
     cache, layout, values = filled_cache(model, keep)
     # The main cache holds expanded rows as well, so every value read is known.
-    main = torch.randint(128, 512, (6, 64), device="cuda", dtype=torch.int32)
-    extra = torch.randint(128, 512, (6, 512), device="cuda", dtype=torch.int32)
-    lengths = torch.tensor([0, 1, 64, 65, 511, 512], device="cuda", dtype=torch.int32)
-    column = torch.arange(512, device="cuda")
-    valid = column < lengths[:, None]
-    extra.masked_fill_(~valid, -1)
+    main, extra, lengths, valid = random_reads()
     q = torch.randn((6, 64, 512), device="cuda", dtype=torch.bfloat16)
-    main_pages, main_indices = expand_remnant_pages(cache, main[:, None], **layout)
-    extra_pages, extra_indices = expand_remnant_pages(cache, extra[:, None], **layout)
-    out, _ = flash_mla_with_kvcache(
-        q=q[:, None],
-        k_cache=main_pages,
-        block_table=None,
-        cache_seqlens=None,
-        head_dim_v=512,
-        tile_scheduler_metadata=FlashMLASchedMeta(),
-        softmax_scale=SCALE,
-        is_fp8_kvcache=True,
-        indices=main_indices,
-        topk_length=torch.full_like(lengths, 64),
-        extra_k_cache=extra_pages,
-        extra_indices_in_kvcache=extra_indices,
-        extra_topk_length=lengths,
-    )
-    expected = softmax_attention(
+    out = decode_attention(
         q,
-        values,
-        torch.cat((main, extra), dim=1),
-        torch.cat((torch.ones_like(main, dtype=torch.bool), valid), dim=1),
+        *expand_remnant_pages(cache, main[:, None], **layout),
+        *expand_remnant_pages(cache, extra[:, None], **layout),
+        lengths,
     )
-    torch.testing.assert_close(out[:, 0], expected, atol=0.02, rtol=0.02)
+    expected = softmax_attention(q, values, torch.cat((main, extra), dim=1), valid)
+    torch.testing.assert_close(out, expected, atol=0.02, rtol=0.02)
 
     slots = torch.arange(128, 512, device="cuda")
     workspace = torch.empty((384, 1, 512), device="cuda", dtype=torch.bfloat16)
     expand_remnant_rows(cache, slots, workspace, **layout)
-    # Prefill indexes the workspace, whose rows start at slot 128, and wants a
-    # multiple of 128 indices.
-    combined = torch.cat((main - 128, (extra - 128).masked_fill(~valid, -1)), dim=1)
-    combined = torch.nn.functional.pad(combined, (0, 64), value=-1)
-    out, _, _ = flash_mla_sparse_fwd(
-        q=q,
-        kv=workspace,
-        indices=combined[:, None],
-        sm_scale=SCALE,
-        d_v=512,
-        topk_length=lengths + 64,
-    )
+    # Prefill indexes the workspace, whose rows start at slot 128.
+    out = prefill_attention(q, workspace, main - 128, extra - 128, lengths, valid)
     torch.testing.assert_close(out, expected, atol=0.02, rtol=0.02)
+
+
+def rotation():
+    """A stand-in for one trained layer: E, D and the score bias."""
+    generator = torch.Generator().manual_seed(11)
+    square = torch.randn((448, 448), generator=generator, dtype=torch.float64)
+    decoder = torch.linalg.qr(square)[0].float().contiguous()
+    encoder = decoder.T + 0.02 * torch.randn((448, 448), generator=generator)
+    return encoder, decoder, 0.5 * torch.randn(512, generator=generator)
+
+
+def rotate(x, matrix):
+    """The 448 non-RoPE values times `matrix`."""
+    return torch.cat((x[..., :448] @ matrix, x[..., 448:]), dim=-1)
+
+
+def quantize(x):
+    """The V4 store's E4M3 rounding, with one scale per 64 coordinates."""
+    tiles = x.unflatten(-1, (-1, 64))
+    scale = ceil_pow2(tiles.abs().amax(-1, keepdim=True).clamp_min(1e-4) / 448)
+    return ((tiles / scale).to(torch.float8_e4m3fn).float() * scale).flatten(-2)
+
+
+def rotated_store(x, slots, plan_kind, keep, trained, skipped=()):
+    """The plan and cache of `x` stored under `trained`: E, the norm weight and the bias."""
+    from sglang.kernels.ops.attention.dsv4.rotated_rows import (
+        store_rotated_rows,
+        write_encoder,
+    )
+
+    encoder, weight, bias = trained
+    native, cache, rope = v4_store(x, slots, plan_kind, keep, skipped)
+    cache.zero_()
+    rope[1].zero_()
+    store_rotated_rows(
+        x.cuda(),
+        native["plan"],
+        cache,
+        rope[1],
+        encoder=write_encoder(encoder.cuda(), weight.cuda()),
+        selection=bias.exp().cuda(),
+        norm_eps=native["norm_eps"],
+        out_loc=native["out_loc"],
+        page_size=C4_PAGE,
+        keep_count=keep,
+    )
+    return native["plan"], cache, rope
+
+
+@pytest.mark.parametrize("pattern", ["random", "wide", "ties"])
+# The row counts reach every number of rows that one cluster writes in decode.
+@pytest.mark.parametrize(
+    "plan_kind,n",
+    [("prefill", 200), *(("decode", n) for n in (3, 12, 24, 50, 200))],
+)
+@pytest.mark.parametrize("keep", ROTATED_KEEP_COUNTS)
+def test_rotated_rows_match_reference(keep, plan_kind, n, pattern):
+    x = make_rows(n, pattern).float()
+    encoder, _, bias = rotation()
+    weight = torch.linspace(0.5, 1.5, 512)
+    if pattern == "ties":  # only an identity layer leaves equal magnitudes equal
+        encoder, weight, bias = torch.eye(448), torch.ones(512), torch.zeros(512)
+    slots = torch.randperm(8 * C4_PAGE - 1)[:n] + 1
+    slots[0] = 0  # a padding row is not written
+    skipped = list(range(2, n, 7))
+    plan, cache, (_, positions) = rotated_store(
+        x, slots, plan_kind, keep, (encoder, weight, bias), skipped
+    )
+
+    x = x.double()
+    normed = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-6)
+    features = rotate(normed * weight, encoder.double().T)
+    mask = largest((features * bias.double().exp()).float(), keep, lower_wins=True)
+    kept = features.masked_fill(~mask, 0)
+    gain = features.norm(dim=-1, keepdim=True) / kept.norm(dim=-1, keepdim=True)
+    stored = torch.ones(n, dtype=torch.bool)
+    stored[[0, *skipped]] = False
+    expected = torch.zeros((8 * C4_PAGE, 512))
+    # This store rounds to BF16 before FP8; the window store does not.
+    expected[slots[stored]] = quantize((kept * gain).bfloat16().float())[stored]
+    bitmaps = torch.zeros((8 * C4_PAGE, 64), dtype=torch.uint8)
+    codes = torch.zeros(x.shape, dtype=torch.uint8)
+    bitmaps[slots[stored]] = pack(codes, mask, keep)[stored, keep:]
+    seq_len = plan[1].view(torch.int32)[:, 0].cpu()
+    wanted = torch.zeros(8 * C4_PAGE, dtype=torch.int32)
+    wanted[slots[stored]] = seq_len[stored] - 4
+    assert torch.equal(positions.cpu(), wanted)
+
+    values, stored_bitmaps = unrotated_values(cache, keep)
+    same = stored_bitmaps.eq(bitmaps).all(-1)
+    # Sums in another order may swap two scores that agree to about six digits.
+    assert (~same).sum() <= 1 + n // 100
+    assert same[expected.eq(0).all(-1)].all()  # slots that no row was stored in
+    # A value on a rounding boundary may land one E4M3 step away.
+    torch.testing.assert_close(values[same], expected[same], rtol=0.13, atol=2**-8)
+    assert values[same].eq(expected[same]).float().mean() > 0.999
+
+
+def unrotated_values(cache, keep):
+    """The dense values of a cache's rows before RoPE, and their bitmap bytes."""
+    from sglang.kernels.ops.attention.dsv4.remnant_rows import expand_remnant_rows
+
+    slots = torch.arange(8 * C4_PAGE, device="cuda")
+    out = torch.empty((len(slots), 1, 512), dtype=torch.bfloat16, device="cuda")
+    expand_remnant_rows(cache, slots, out, page_size=C4_PAGE, keep_count=keep)
+    rows = cache[:, : C4_PAGE * (keep + 64)].reshape(-1, keep + 64)
+    return out[:, 0].float().cpu(), rows[:, keep:].cpu()
+
+
+def window_inputs(n):
+    """Arguments of native's window store. `kv` is a slice, as the model passes it."""
+    generator = torch.Generator().manual_seed(13)
+    angles = torch.arange(3 * n + 12)[:, None] / 10000 ** (torch.arange(32) / 32)
+    return dict(
+        kv=torch.randn((n, 640), generator=generator).bfloat16().cuda()[:, 128:],
+        kv_weight=torch.linspace(0.5, 1.5, 512).bfloat16().cuda(),
+        eps=1e-6,
+        freqs_cis=torch.polar(torch.ones_like(angles), angles).cuda(),
+        positions=3 * torch.arange(n, device="cuda", dtype=torch.int32) + 11,
+        page_size=C4_PAGE,
+    )
+
+
+def page_view(pages):
+    """V4 pages as the attention kernel takes them."""
+    return pages[:, : C4_PAGE * 584].view(-1, C4_PAGE, 1, 584)
+
+
+def window_pages(n):
+    from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
+
+    shape = (-(-n // C4_PAGE), KVLayout.V4.page_bytes(C4_PAGE))
+    return torch.zeros(shape, dtype=torch.uint8, device="cuda")
+
+
+# One, several and sixteen rows a cluster, then the GEMM path.
+@pytest.mark.parametrize("n", [1, 5, 40, 128, 129, 1000])
+def test_rotated_window_rows_match_reference(n):
+    from sglang.kernels.ops.attention.dsv4.rotated_rows import store_rotated_window
+
+    decoder = rotation()[1]
+    inputs = window_inputs(n)
+    source = inputs["kv"].clone()
+    slots = torch.randperm(n + 60)[:n].int()
+    slots[3::7] = -1  # a token outside the window is not written
+    pages = window_pages(n + 60 + 2 * C4_PAGE)  # with a guard page on each side
+    store_rotated_window(
+        **inputs, out_loc=slots.cuda(), kvcache=pages[1:-1], decoder=decoder.cuda()
+    )
+    assert torch.equal(inputs["kv"], source)
+    assert not pages[0].any() and not pages[-1].any()
+
+    x = source.double().cpu()
+    normed = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-6)
+    normed = (normed * inputs["kv_weight"].cpu().double()).bfloat16().double()
+    tail = torch.view_as_complex(normed[:, 448:].unflatten(-1, (32, 2)).contiguous())
+    tail = tail * inputs["freqs_cis"].cpu()[inputs["positions"].cpu().long()]
+    head = quantize((normed[:, :448] @ decoder.double()).float())
+    values = page_values(page_view(pages[1:-1]), (len(pages) - 2) * C4_PAGE).float()
+    written = slots >= 0
+    actual = values[slots[written].long()]
+    # E4M3 rounding is coarse: a value on a boundary may land one step away.
+    torch.testing.assert_close(actual[:, :448], head[written], rtol=0.13, atol=2**-8)
+    # The GEMM path multiplies BF16 rows in FP32; one launch sums in another order.
+    assert actual[:, :448].eq(head[written]).float().mean() > 0.99
+    expected = torch.view_as_real(tail).flatten(-2).float()[written]
+    torch.testing.assert_close(actual[:, 448:], expected, rtol=2**-6, atol=2**-5)
+    values[slots[written].long()] = 0
+    assert not values.any()
+
+
+@pytest.mark.parametrize("keep", ROTATED_KEEP_COUNTS)
+def test_native_attention_reads_rotated_rows(keep):
+    """Folded queries over both rotated caches give what native's own window rows give."""
+    from sglang.kernels.ops.attention.dsv4 import fused_k_norm_rope_flashmla
+    from sglang.kernels.ops.attention.dsv4.remnant_rows import (
+        expand_remnant_pages,
+        expand_remnant_rows,
+    )
+    from sglang.kernels.ops.attention.dsv4.rotated_rows import store_rotated_window
+
+    encoder, decoder, bias = rotation()
+    decoder = decoder.cuda()
+    x = make_rows(384, "random").float()
+    slots = torch.arange(128, 512)
+    trained = encoder, torch.linspace(0.5, 1.5, 512), bias
+    _, cache, rope = rotated_store(x, slots, "prefill", keep, trained)
+    layout = dict(page_size=C4_PAGE, keep_count=keep, rope=rope)
+    rows = torch.empty((384, 1, 512), dtype=torch.bfloat16, device="cuda")
+    expand_remnant_rows(cache, slots.cuda(), rows, **layout)
+
+    inputs = window_inputs(512)
+    locations = torch.arange(512, device="cuda", dtype=torch.int32)
+    native, rotated = window_pages(512), window_pages(512)
+    fused_k_norm_rope_flashmla(**inputs, out_loc=locations, kvcache=native)
+    store_rotated_window(**inputs, out_loc=locations, kvcache=rotated, decoder=decoder)
+    window = page_values(page_view(rotated), 512).cuda()
+
+    # In the model's basis, values 0 to 511 are window rows and the rest pruned rows.
+    window_rows = rotate(window.float(), decoder.T)
+    pruned_rows = rotate(rows[:, 0].float(), decoder.T)
+    main, extra, lengths, valid = random_reads()
+    indices = torch.cat((main, extra + 384), dim=1)
+    q = torch.randn((6, 64, 512), device="cuda", dtype=torch.bfloat16)
+    folded = rotate(q.float(), decoder).bfloat16()
+    expected = softmax_attention(
+        q, torch.cat((window_rows, pruned_rows)), indices, valid
+    ).float()
+    native_rows = page_values(page_view(native), 512).cuda().float()
+    reference = softmax_attention(
+        q, torch.cat((native_rows, pruned_rows)), indices, valid
+    ).float()
+
+    def check(out):
+        out = rotate(out.float(), decoder.T)
+        torch.testing.assert_close(out, expected, atol=0.02, rtol=0.02)
+        # Native rounds window rows to FP8 in another basis, so only the size of the
+        # whole error is bounded: a few percent, the rounding error of E4M3.
+        assert (out - reference).norm() <= 0.05 * reference.norm()
+
+    extra_view = expand_remnant_pages(cache, extra[:, None], **layout)
+    check(
+        decode_attention(
+            folded, page_view(rotated), main[:, None], *extra_view, lengths
+        )
+    )
+    workspace = torch.cat((window[:, None], rows))
+    check(prefill_attention(folded, workspace, main, extra + 384, lengths, valid))
 
 
 def glm_cache(keep, n=513):

@@ -32,48 +32,63 @@ This fork adds `--kv-cache-format remnant` to SGLang v0.5.22. It keeps the large
 | DeepSeek-V4.1-Flash | 584 bytes | 328 bytes |
 | GLM-5.3-Flash (FP8 cache) | 512 bytes | 320 bytes |
 
-The results below are from one H200 on December 26, 2026, at commit `f94bf25`. These are kernel tests: no model weights were loaded.
+The fork also has kernels for a second method on DeepSeek-V4-Flash, called "rotated" below. It multiplies each row by a trained rotation and keeps 128 values (200 bytes a row). Window rows are rotated too, but keep all their values. Only its kernels are here: the server cannot use it yet, and the tests use a random rotation instead of a trained one.
+
+The results below are from one H200 on December 26, 2026, at commit `081d0e6`. These are kernel tests: no model weights were loaded.
 
 ### Correctness
 
-All 104 tests pass. Every group runs with 64, 192, 256 and 384 values kept.
+All 193 tests pass. Pruned groups run with 64, 128, 192, 256 and 384 values kept, and rotated rows with 64, 128 and 192.
 
 | Model | What is checked | Tests passed |
 | --- | --- | --- |
-| DeepSeek-V4-Flash | Stored and unpacked rows match native's own store within rounding | 32 of 32 |
-| DeepSeek-V4-Flash | Native attention over unpacked rows, prefill and decode | 4 of 4 |
-| DeepSeek-V4.1-Flash | Stored and unpacked rows match a reference exactly | 40 of 40 |
-| DeepSeek-V4.1-Flash | Native attention over unpacked rows, prefill and decode | 4 of 4 |
-| GLM-5.3-Flash | Stored rows, and attention equal to native's on the same pruned values | 24 of 24 |
+| DeepSeek-V4-Flash | Stored and unpacked rows match native's own store within rounding | 40 of 40 |
+| DeepSeek-V4-Flash | Native attention over unpacked rows, prefill and decode | 5 of 5 |
+| DeepSeek-V4-Flash, rotated | Stored rows match a reference within rounding | 54 of 54 |
+| DeepSeek-V4-Flash, rotated | Stored window rows match a reference within rounding | 6 of 6 |
+| DeepSeek-V4-Flash, rotated | Native attention over unpacked and window rows, prefill and decode | 3 of 3 |
+| DeepSeek-V4.1-Flash | Stored and unpacked rows match a reference exactly | 50 of 50 |
+| DeepSeek-V4.1-Flash | Native attention over unpacked rows, prefill and decode | 5 of 5 |
+| GLM-5.3-Flash | Stored rows, and attention equal to native's on the same pruned values | 30 of 30 |
 
 ### Speed
 
-Median time per call in microseconds, with 256 values kept.
+Median time per call in microseconds. Pruned rows keep 256 values unless a column says 128. Rotated rows keep 128.
 
-**Store.** Pruned rows take longer because the kernel finds each row's largest values.
+**Store.** Pruned rows take longer because the kernel finds each row's largest values. Rotated rows also need a 448 x 448 matrix multiply.
 
-| Rows | V4 native | V4 pruned | V4.1 native | V4.1 pruned | GLM native | GLM pruned |
+| Rows | V4 native | V4 pruned | V4 rotated | V4.1 native | V4.1 pruned | GLM native | GLM pruned |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 | 1.3 | 5.8 | 5.5 | | | | |
+| 64 | 1.3 | 5.9 | 6.4 | 0.9 | 4.1 | 3.5 | 4.3 |
+| 1,024 | 2.7 | 23.1 | 52.5 | 2.0 | 13.5 | 5.2 | 13.9 |
+| 8,192 | 15.1 | 161.7 | 281.3 | 10.9 | 91.2 | 19.5 | 92.5 |
+
+**V4 window store.** Only the rotated method changes this step.
+
+| Rows | Native | Rotated |
+| ---: | ---: | ---: |
+| 32 | 1.1 | 4.4 |
+| 64 | 1.1 | 5.3 |
+| 1,024 | 2.4 | 32.6 |
+| 8,192 | 13.0 | 126.7 |
+
+**Prefill unpack.** Pruned rows are faster to unpack than native's. The 128 columns also apply to rotated rows, which the same kernel reads.
+
+| Rows | V4 native | V4 pruned | V4 pruned, 128 | V4.1 native | V4.1 pruned | V4.1 pruned, 128 |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 64 | 1.3 | 5.9 | 0.9 | 4.1 | 3.5 | 4.3 |
-| 1,024 | 2.7 | 23.0 | 2.0 | 13.5 | 5.2 | 13.9 |
-| 8,192 | 15.1 | 161.7 | 10.9 | 90.9 | 19.5 | 92.5 |
-
-**Prefill unpack.** Pruned rows are faster to unpack because they are smaller.
-
-| Rows | V4 native | V4 pruned | V4.1 native | V4.1 pruned |
-| ---: | ---: | ---: | ---: | ---: |
-| 4,096 | 9.6 | 6.9 | 9.6 | 6.3 |
-| 16,384 | 31.0 | 20.8 | 31.0 | 18.2 |
-| 65,536 | 107.7 | 71.9 | 107.7 | 61.8 |
+| 4,096 | 9.6 | 6.9 | 8.0 | 9.6 | 6.3 | 6.2 |
+| 16,384 | 31.0 | 20.8 | 23.9 | 30.9 | 18.2 | 18.0 |
+| 65,536 | 107.6 | 71.8 | 80.4 | 107.6 | 61.8 | 60.7 |
 
 **Decode.** V4 and V4.1 unpack the selected rows before native attention runs. Native reads its cache in place, so that step is extra on every pruned layer. GLM attention reads pruned rows directly.
 
-| Batch | V4 unpack (extra) | V4.1 unpack (extra) | GLM attention, native | GLM attention, pruned |
-| ---: | ---: | ---: | ---: | ---: |
-| 1 | 7.5 | 7.2 | 19.3 | 19.6 |
-| 16 | 10.0 | 9.2 | 36.2 | 36.4 |
-| 32 | 12.3 | 11.2 | 61.7 | 62.0 |
-| 64 | 16.1 | 14.7 | 116.5 | 119.8 |
+| Batch | V4 unpack (extra) | V4 unpack, 128 (extra) | V4.1 unpack (extra) | V4.1 unpack, 128 (extra) | GLM attention, native | GLM attention, pruned |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 7.5 | 7.5 | 7.2 | 7.2 | 19.3 | 19.6 |
+| 16 | 9.9 | 9.7 | 9.3 | 8.7 | 36.1 | 36.4 |
+| 32 | 12.2 | 11.8 | 11.2 | 10.4 | 61.9 | 62.1 |
+| 64 | 15.9 | 15.3 | 14.6 | 13.7 | 116.3 | 120.0 |
 
 To repeat them on an SM90 GPU, run the [tests](test/registered/attention/unittests/test_remnant_rows.py) and the [benchmark](test/registered/kernels/benchmark/attention/bench_remnant_rows.py):
 
