@@ -2344,7 +2344,7 @@ class KVCacheConfigurator:
             mla_pool_class=mla_pool_class,
             dsa_pool_class=dsa_pool_class,
         )
-        if get_model().kv_cache_format == "remnant":
+        if get_model().kv_cache_format != "baseline":
             from sglang.srt.remnant.glm import RemnantDSATokenToKVPool
 
             full_pool_class = RemnantDSATokenToKVPool
@@ -3131,8 +3131,8 @@ def calculate_mla_kv_cache_dim(
         get_exec().kernel.dsa_prefill_backend == "tilelang"
         and get_exec().kernel.dsa_decode_backend == "tilelang"
     ):
-        if get_model().kv_cache_format == "remnant":
-            return get_model().kv_cache_keep_count + 64  # E4M3 bytes and the bitmap
+        if get_model().kv_cache_format != "baseline":
+            return get_model().kv_cache_survivors + 64  # E4M3 bytes and the bitmap
         return kv_cache_dim
 
     quant_block_size = DSATokenToKVPool.quant_block_size

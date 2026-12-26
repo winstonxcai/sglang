@@ -350,7 +350,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
     run_hook(validate_deepep_v2_speculative_draft, server_args)
     run_hook(validate_deepep_v2_dispatch_token_budget, server_args)
 
-    if cfg.kv_cache_format == "remnant" or cfg.kv_cache_mask_profile is not None:
+    if cfg.kv_cache_format != "baseline" or cfg.kv_cache_mask_profile is not None:
         from sglang.srt.arg_groups.model_override_base import model_config_of
         from sglang.srt.remnant.config import validate
 

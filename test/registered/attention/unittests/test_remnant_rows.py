@@ -24,7 +24,7 @@ register_cuda_ci(
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
-KEEP_COUNTS = [64, 128, 192, 256, 384]
+KEEP_COUNTS = [64, 128, 192, 256, 384, 448]
 ROTATED_KEEP_COUNTS = [64, 128, 192]
 PATTERNS = ["finished", "random", "ties", "zeros", "wide"]
 V4_PATTERNS = ["random", "ties", "zeros", "wide"]

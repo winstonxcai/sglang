@@ -1,4 +1,4 @@
-"""Startup checks for ``--kv-cache-format remnant``.
+"""Startup checks for ``--kv-cache-format mustafar`` and ``remnant``.
 
 Author: Winston Cai. Only paths that would misread or bypass a pruned row are rejected.
 """
@@ -12,7 +12,7 @@ from sglang.srt.layers.attention.dsv4.sparse_prefill_utils import (
 from sglang.srt.remnant.rotation import load_masks
 from sglang.srt.runtime_context import get_platform
 
-KEEP_COUNTS = range(64, 385, 64)
+KEEP_COUNTS = range(64, 449, 64)
 
 
 def mask_profile_problems(args: Any, config: Any) -> list[str]:
@@ -47,8 +47,8 @@ def validate(args: Any, model_config: Any) -> None:
     config = model_config.hf_config
     config = getattr(config, "text_config", None) or config
     problems = []
-    if args.kv_cache_keep_count not in KEEP_COUNTS:
-        problems.append(f"--kv-cache-keep-count must be one of {list(KEEP_COUNTS)}")
+    if args.kv_cache_survivors not in KEEP_COUNTS:
+        problems.append(f"--kv-cache-survivors must be one of {list(KEEP_COUNTS)}")
     if not get_platform().is_sm90:
         problems.append("it needs an SM90 GPU")
     if args.speculative_algorithm is not None:
@@ -81,6 +81,8 @@ def validate(args: Any, model_config: Any) -> None:
             problems.append("both DSA backends must be tilelang")
     else:
         problems.append(f"model type {config.model_type} is not supported")
+    if args.kv_cache_format == "remnant" and args.kv_cache_mask_profile is None:
+        problems.append("it needs --kv-cache-mask-profile")
     if args.kv_cache_mask_profile is not None:
         problems += mask_profile_problems(args, config)
     problems += [
@@ -89,4 +91,6 @@ def validate(args: Any, model_config: Any) -> None:
         if getattr(args, name)
     ]
     if problems:
-        raise ValueError("--kv-cache-format remnant: " + "; ".join(problems))
+        raise ValueError(
+            f"--kv-cache-format {args.kv_cache_format}: " + "; ".join(problems)
+        )

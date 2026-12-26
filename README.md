@@ -24,7 +24,7 @@ SGLang is an open-source inference framework for large language, vision-language
 
 ## Pruned KV Cache: Kernel Test Results
 
-This fork adds `--kv-cache-format remnant` to SGLang v0.5.22. It keeps the largest-magnitude values of each 512-value KV-cache row (256 by default) and runs native's attention kernels on the result. For DeepSeek-V4-Flash, only the ratio-4 layers are pruned.
+This fork adds `--kv-cache-format mustafar` to SGLang v0.5.22. As in [Mustafar](https://arxiv.org/abs/2505.22913), it keeps the largest-magnitude values of each KV-cache row. `--kv-cache-survivors` sets how many of the 512 values stay: 256 by default, or any multiple of 64 from 64 to 448. Native's attention kernels run on the result. The tables below call these rows "pruned". For DeepSeek-V4-Flash, only the ratio-4 layers are pruned.
 
 | Model | Native row | Pruned row |
 | --- | --- | --- |
@@ -32,13 +32,15 @@ This fork adds `--kv-cache-format remnant` to SGLang v0.5.22. It keeps the large
 | DeepSeek-V4.1-Flash | 584 bytes | 328 bytes |
 | GLM-5.3-Flash (FP8 cache) | 512 bytes | 320 bytes |
 
-The fork also has kernels for a second method on DeepSeek-V4-Flash, called "rotated" below. It multiplies each row by a trained rotation and keeps 128 values (200 bytes a row). Window rows are rotated too, but keep all their values. To serve it, add `--kv-cache-mask-profile` (the file of trained rotations, which also sets how many values each layer keeps) and `--kv-cache-mask-profile-sha256`. One H200 has served the first six layers this way with random model weights (`test/registered/e2e/dsv4/test_remnant_server.py`); the full model has not been run on this code. The kernel tests below also use a random rotation.
+The pruned sizes are for 256 survivors. Each step of 64 changes a row by 64 bytes, so at 448 a GLM row is as large as native's.
+
+The fork also has kernels for a second method on DeepSeek-V4-Flash, called "rotated" below. It multiplies each row by a trained rotation and keeps 128 values (200 bytes a row). Window rows are rotated too, but keep all their values. To serve it, use `--kv-cache-format remnant` with `--kv-cache-mask-profile` (the file of trained rotations, which also sets how many values each layer keeps) and `--kv-cache-mask-profile-sha256`. One H200 has served the first six layers this way with random model weights (`test/registered/e2e/dsv4/test_remnant_server.py`); the full model has not been run on this code. The kernel tests below also use a random rotation.
 
 The results below are from one H200 on December 26, 2026, at commit `081d0e6`. These are kernel tests: no model weights were loaded.
 
 ### Correctness
 
-All 193 tests pass. Pruned groups run with 64, 128, 192, 256 and 384 values kept, and rotated rows with 64, 128 and 192.
+All 193 tests pass. Pruned groups run with 64, 128, 192, 256 and 384 values kept, and rotated rows with 64, 128 and 192. The tests now also cover 448, which has not been run on a GPU yet.
 
 | Model | What is checked | Tests passed |
 | --- | --- | --- |

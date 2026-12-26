@@ -1184,12 +1184,12 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             range(self._stage_start, self._stage_end),
         )
         ratio_pool_cls = {}
-        if get_model().kv_cache_format == "remnant":
+        if get_model().kv_cache_format != "baseline":
             from sglang.srt.remnant.dsv4 import pool_classes
             from sglang.srt.remnant.rotation import layer_masks
 
             ratio_pool_cls = pool_classes(
-                self.sources_by_ratio, get_model().kv_cache_keep_count
+                self.sources_by_ratio, get_model().kv_cache_survivors
             )
             self.window_decoders = {
                 layer: mask.decoder.to(device) for layer, mask in layer_masks().items()
@@ -1886,7 +1886,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         kernel detects the extra cache's format from."""
         _, source, compress_kv_pool = self.layer_mapping[layer_id]
         assert compress_kv_pool is not None
-        if get_model().kv_cache_format == "remnant":
+        if get_model().kv_cache_format != "baseline":
             from sglang.srt.remnant.dsv4 import RemnantKVPool, row_bytes
 
             if isinstance(compress_kv_pool, RemnantKVPool):
