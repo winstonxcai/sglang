@@ -192,6 +192,7 @@ from sglang.srt.runtime_context import (
     get_device,
     get_exec,
     get_forward,
+    get_model,
     get_parallel,
     get_platform,
 )
@@ -4931,6 +4932,8 @@ class DeepseekV4ForCausalLM(nn.Module):
             ]
         for layer in layers:
             attn = layer.self_attn
+            if not attn.wo_a_fp8:
+                continue  # a trained rotation left this layer's wo_a in BF16
             G = attn.n_local_groups
             R = attn.o_lora_rank
             D = attn.wo_a.weight.shape[1]
@@ -4973,6 +4976,10 @@ class DeepseekV4ForCausalLM(nn.Module):
                 attn.wo_a.weight_scale_inv.format_ue8m0 = False
 
     def post_load_weights(self, is_nextn=False, weight_names=None):
+        if not is_nextn and get_model().kv_cache_mask_profile is not None:
+            from sglang.srt.remnant.rotation import fold_model
+
+            fold_model(self.model)  # reads wo_a's checkpoint scales, so it runs first
         if self.wo_a_fp8:
             self._setup_fp8_wo_a_scales(is_nextn)
 

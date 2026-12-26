@@ -1306,9 +1306,12 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
 
     def _get_paged_kv_bytes_per_token(self, compress_ratio: int = 0) -> float:
         if compress_ratio in (1, 2, 4) and get_model().kv_cache_format == "remnant":
-            from sglang.srt.remnant.dsv4 import row_bytes
+            from sglang.srt.remnant.dsv4 import keep_counts, row_bytes
 
-            return row_bytes(get_model().kv_cache_keep_count)
+            counts = keep_counts(
+                self.stage_owner_layers[compress_ratio], get_model().kv_cache_keep_count
+            )
+            return sum(map(row_bytes, counts)) / len(counts)
         # Unified rings, the NPU pool and the trtllm uniform-FP8 pool do not go
         # through DeepSeekV4SingleKVPool.create_buffer, so they carry no page pad.
         if self._unified or _is_npu or get_exec().kernel.dsv4_attn_backend == "trtllm":

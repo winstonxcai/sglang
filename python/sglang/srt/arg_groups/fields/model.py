@@ -61,6 +61,18 @@ class Model(msgspec.Struct):
         int,
         Arg(help="Coordinates a Remnant row keeps, 64 through 384 in steps of 64."),
     ] = 256
+    kv_cache_mask_profile: A[
+        Optional[str],
+        Arg(
+            help="File of trained rotations for Remnant rows on DeepSeek-V4-Flash. Each "
+            "compressed layer stores its rows in its rotated basis and keeps the "
+            "profile's own count, in place of --kv-cache-keep-count."
+        ),
+    ] = None
+    kv_cache_mask_profile_sha256: A[
+        Optional[str],
+        Arg(help="SHA-256 of the --kv-cache-mask-profile file. Required with it."),
+    ] = None
     load_format: A[
         str,
         Arg(
