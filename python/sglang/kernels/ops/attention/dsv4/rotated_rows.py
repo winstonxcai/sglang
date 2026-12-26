@@ -1,4 +1,4 @@
-"""V4 cache rows of a layer whose non-RoPE coordinates are stored in a trained basis.
+"""V4 and V4.1 cache rows of a layer whose non-RoPE coordinates are stored in a trained basis.
 
 With ``D`` orthogonal, keys are stored as ``k = [D s, s_rope]``, so attention reads ``s`` as it
 is once ``D`` is folded into the query and output projections. Both caches of the layer move
@@ -31,7 +31,7 @@ def _jit_rotated_rows_module(keep_count: int, page_size: int):
         cuda_files=["deepseek_v4/rotated_rows.cuh"],
         cuda_wrappers=[
             (name, f"RotatedRowsKernel<{args}>::{name}")
-            for name in ("store", "encode_store")
+            for name in ("store", "store_finished", "encode_store")
         ],
     )
 
@@ -81,6 +81,25 @@ def store_rotated_rows(
     module.store(features, selection, *where)
 
 
+def store_rotated_finished_rows(
+    rows: torch.Tensor,
+    cache: torch.Tensor,
+    slots: torch.Tensor,
+    *,
+    encoder: torch.Tensor,
+    selection: torch.Tensor,
+    page_size: int,
+    keep_count: int,
+) -> None:
+    """`store_remnant_rows` in a trained basis, for V4.1's finished bf16 rows.
+
+    `encoder` is `write_encoder`'s matrix with a norm weight of ones.
+    """
+    _jit_rotated_rows_module(keep_count, page_size).store_finished(
+        rows.float() @ encoder, selection, slots.long(), cache
+    )
+
+
 def store_rotated_window(
     kv: torch.Tensor,
     kv_weight: torch.Tensor,
@@ -93,7 +112,7 @@ def store_rotated_window(
     *,
     decoder: torch.Tensor,
 ) -> None:
-    """`fused_k_norm_rope_flashmla` for V4 pages, with the non-RoPE values times `decoder`.
+    """`fused_k_norm_rope_flashmla` for V4-layout pages, with the non-RoPE values times `decoder`.
 
     A negative `out_loc` skips its row.
     """

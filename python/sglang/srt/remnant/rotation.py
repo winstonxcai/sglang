@@ -1,4 +1,7 @@
-"""Trained rotations of DeepSeek-V4's ratio-4 layers, for ``--kv-cache-mask-profile``.
+"""Trained rotations of DeepSeek-V4 and V4.1 caches, for ``--kv-cache-mask-profile``.
+
+A profile has one rotation per layer that owns compressed rows: V4's ratio-4 layers, and V4.1's
+kv_source layers, whose rows the layers after them read too. Every reader works in the owner's basis.
 
 A layer stores its rows in a trained basis: ``key = [D stored, stored_rope]``. Scores and
 attention outputs are unchanged when each head's 448 non-RoPE rows of ``wq_b`` are multiplied
@@ -12,7 +15,7 @@ import hashlib
 import io
 import logging
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import torch
 
@@ -23,19 +26,20 @@ logger = logging.getLogger(__name__)
 
 FORMAT = "remnant-rotation-mask-v1"  # written by training/methods/rotation/export.py
 HEAD_DIM = 512
-BLOCK = 128  # side of a checkpoint block-FP8 tile
 E4M3_MAX = 448.0
 
 
 class LayerMask(NamedTuple):
     keep_count: int
-    encoder: torch.Tensor  # E [448, 448], applied to ratio-4 rows when they are written
+    encoder: (
+        torch.Tensor
+    )  # E [448, 448], applied to compressed rows when they are written
     decoder: torch.Tensor  # D [448, 448], orthogonal
     bias: torch.Tensor  # [512], added to log|feature| before the largest are kept
 
 
 class RowWriter(NamedTuple):
-    """What `store_rotated_rows` needs of one layer."""
+    """What the rotated stores need of one layer."""
 
     encoder: torch.Tensor
     selection: torch.Tensor
@@ -79,15 +83,42 @@ def layer_masks() -> dict[int, LayerMask]:
     return load_masks(args.kv_cache_mask_profile, args.kv_cache_mask_profile_sha256)
 
 
+def mask_owners(config: Any) -> dict[int, int]:
+    """Each layer that reads maskable rows, and the layer that owns them."""
+    ratios = config.compress_ratios
+    sources = getattr(config, "kv_source_layer_ids", ())
+    owners = {}
+    for layer in range(config.num_hidden_layers):
+        if ratios[layer] == 4:
+            owners[layer] = layer
+        elif ratios[layer] in (1, 2):  # the pool's `source_layer_of`
+            owners[layer] = max(
+                i for i in sources if i <= layer and ratios[i] == ratios[layer]
+            )
+    return owners
+
+
+def finished_row_writer(mask: LayerMask, device: torch.device) -> RowWriter:
+    """The writer of rows that are normalized already."""
+    ones = torch.ones(HEAD_DIM, device=device)
+    return RowWriter(
+        encoder=write_encoder(mask.encoder.to(device), ones),
+        selection=mask.bias.to(device).exp(),
+    )
+
+
 def dequantize_blocks(codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
-    """FP64 weight of E4M3 codes with one scale per 128 x 128 block."""
-    scales = scales.double().repeat_interleave(BLOCK, 0).repeat_interleave(BLOCK, 1)
+    """FP64 weight of E4M3 codes with one scale per square block."""
+    block = codes.shape[0] // scales.shape[0]
+    scales = scales.double().repeat_interleave(block, 0).repeat_interleave(block, 1)
     return codes.double() * scales
 
 
-def quantize_blocks(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """E4M3 codes and power-of-two FP32 scales, one per 128 x 128 block."""
-    blocks = weight.unflatten(1, (-1, BLOCK)).unflatten(0, (-1, BLOCK))
+def quantize_blocks(
+    weight: torch.Tensor, block: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """E4M3 codes and power-of-two FP32 scales, one per `block` x `block` tile."""
+    blocks = weight.unflatten(1, (-1, block)).unflatten(0, (-1, block))
     peak = blocks.abs().amax(dim=(1, 3), keepdim=True).clamp_min(1e-30)
     scales = torch.exp2(torch.ceil(torch.log2(peak / E4M3_MAX)))
     codes = (blocks / scales).float().to(torch.float8_e4m3fn)
@@ -115,13 +146,18 @@ def fold_attention(attn: torch.nn.Module, mask: LayerMask) -> None:
     rounding it to FP8 again costs about 5% of attention-output error on the trained masks.
     """
     wq_b, wo_a = attn.wq_b, attn.wo_a
-    if hasattr(attn.compressor, "rotation"):
+    if getattr(attn, "is_rotated", False):
         raise RuntimeError(f"layer {attn.layer_id} is already rotated")
-    if wq_b.weight.dtype != torch.float8_e4m3fn:
+    attn.is_rotated = True
+    if (
+        wq_b.weight.dtype != torch.float8_e4m3fn
+        or wq_b.weight_scale_inv.dtype != torch.float32
+    ):
         raise ValueError("--kv-cache-mask-profile needs a block-FP8 checkpoint")
     decoder = mask.decoder.to(wq_b.weight.device)
     weight = dequantize_blocks(wq_b.weight.data, wq_b.weight_scale_inv.data)
-    codes, scales = quantize_blocks(fold_query_weight(weight, decoder))
+    block = wq_b.weight.shape[0] // wq_b.weight_scale_inv.shape[0]
+    codes, scales = quantize_blocks(fold_query_weight(weight, decoder), block)
     wq_b.weight.data.copy_(codes)
     wq_b.weight_scale_inv.data.copy_(scales)
 
@@ -134,22 +170,23 @@ def fold_attention(attn: torch.nn.Module, mask: LayerMask) -> None:
     folded = fold_output_weight(weight, decoder).to(torch.bfloat16)
     wo_a.weight = torch.nn.Parameter(folded, requires_grad=False)
 
-    norm_weight = attn.compressor.norm.weight.data
-    attn.compressor.rotation = RowWriter(
-        encoder=write_encoder(mask.encoder.to(norm_weight.device), norm_weight),
-        selection=mask.bias.to(norm_weight.device).exp(),
-    )
+    if attn.compress_ratio == 4:  # V4.1's pool holds its own writers
+        norm_weight = attn.compressor.norm.weight.data
+        attn.compressor.rotation = RowWriter(
+            encoder=write_encoder(mask.encoder.to(norm_weight.device), norm_weight),
+            selection=mask.bias.to(norm_weight.device).exp(),
+        )
     attn._derived_weight_cache_error = (
         "Online weight updates are not supported with --kv-cache-mask-profile: its "
         "rotations are folded into the attention weights when they load."
     )
 
 
-def fold_model(model: torch.nn.Module) -> None:
-    """Fold every masked layer of this pipeline stage."""
-    masks = layer_masks()
-    layers = [i for i in masks if model.start_layer <= i < model.end_layer]
+def fold_model(model: torch.nn.Module, config: Any) -> None:
+    """Fold every layer of this pipeline stage that reads masked rows."""
+    masks, owners = layer_masks(), mask_owners(config)
+    layers = [i for i in owners if model.start_layer <= i < model.end_layer]
     for layer_id in layers:
-        fold_attention(model.layers[layer_id].self_attn, masks[layer_id])
+        fold_attention(model.layers[layer_id].self_attn, masks[owners[layer_id]])
     if layers:
         logger.info("Folded the trained rotations of layers %s", layers)

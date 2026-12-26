@@ -435,6 +435,51 @@ def test_rotated_rows_match_reference(keep, plan_kind, n, pattern):
     assert values[same].eq(expected[same]).float().mean() > 0.999
 
 
+@pytest.mark.parametrize("pattern", ["finished", "zeros"])
+@pytest.mark.parametrize("n", [1, 64, 1000])
+@pytest.mark.parametrize("keep", ROTATED_KEEP_COUNTS)
+def test_v41_rotated_rows_match_reference(keep, n, pattern):
+    """Rows that already carry their norm and RoPE, at the slots given."""
+    from sglang.kernels.ops.attention.dsv4.remnant_rows import expand_remnant_rows
+    from sglang.kernels.ops.attention.dsv4.rotated_rows import (
+        store_rotated_finished_rows,
+        write_encoder,
+    )
+
+    page_size = 128
+    x = make_rows(n, pattern)
+    encoder, _, bias = rotation()
+    slots = torch.randperm(8 * page_size - 1)[:n] + 1
+    slots[2:4] = torch.tensor([0, -1])[: max(n - 2, 0)]  # padding is not written
+    cache = torch.zeros((8, page_size * (keep + 72)), dtype=torch.uint8, device="cuda")
+    layout = dict(page_size=page_size, keep_count=keep)
+    store_rotated_finished_rows(
+        x.cuda(),
+        cache,
+        slots.int().cuda(),
+        encoder=write_encoder(encoder, torch.ones(512)).cuda(),
+        selection=bias.exp().cuda(),
+        **layout,
+    )
+
+    features = rotate(x.double(), encoder.double().T)
+    mask = largest((features * bias.double().exp()).float(), keep, lower_wins=True)
+    kept = features.masked_fill(~mask, 0)
+    gain = features.norm(dim=-1, keepdim=True) / kept.norm(dim=-1, keepdim=True)
+    written = slots > 0
+    expected = torch.zeros((8 * page_size, 512))
+    expected[slots[written]] = quantize((kept * gain).bfloat16().float())[written]
+    out = torch.empty((8 * page_size, 1, 512), dtype=torch.bfloat16, device="cuda")
+    expand_remnant_rows(cache, torch.arange(len(out)).cuda(), out, **layout)
+    values = out[:, 0].float().cpu()
+    same = values.ne(0).eq(expected.ne(0)).all(-1)
+    # As above: two scores may swap, and a value may land one E4M3 step away.
+    assert (~same).sum() <= 1 + n // 100
+    assert same[expected.eq(0).all(-1)].all()
+    torch.testing.assert_close(values[same], expected[same], rtol=0.13, atol=2**-8)
+    assert values[same].eq(expected[same]).float().mean() > 0.999
+
+
 def unrotated_values(cache, keep):
     """The dense values of a cache's rows before RoPE, and their bitmap bytes."""
     from sglang.kernels.ops.attention.dsv4.remnant_rows import expand_remnant_rows

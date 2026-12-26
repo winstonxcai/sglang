@@ -33,8 +33,16 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 GLM = SimpleNamespace(text_config=SimpleNamespace(model_type="glm5_next_text"))
-DSV4 = SimpleNamespace(model_type="deepseek_v4", compress_ratios=[0, 4, 128, 4])
-DSV41 = SimpleNamespace(model_type="deepseek_v41")
+DSV4 = SimpleNamespace(
+    model_type="deepseek_v4", compress_ratios=[0, 4, 128, 4], num_hidden_layers=4
+)
+# Layer 5 is a draft layer: it has a ratio, but `num_hidden_layers` does not count it.
+DSV41 = SimpleNamespace(
+    model_type="deepseek_v41",
+    compress_ratios=[0, 0, 2, 1, 1, 0],
+    kv_source_layer_ids=[2, 3],
+    num_hidden_layers=5,
+)
 FORMATS = [("baseline", 584, 512), ("mustafar", 328, 320)]
 
 
@@ -132,7 +140,8 @@ class TestRemnantLaunchChecks(CustomTestCase):
                 (DSV4, {sha256: None}),
                 (DSV4, {sha256: "0" * 64}),
                 (DSV4, dict(kv_cache_mask_profile=directory + "/missing.pt")),
-                (DSV41, {}),
+                (DSV41, {}),  # the profile lacks owner 2
+                (GLM, {}),
             ):
                 with self.subTest(changes=changes), self.assertRaises(ValueError):
                     self.validate(hf_config, **(profile | changes))
@@ -141,16 +150,52 @@ class TestRemnantLaunchChecks(CustomTestCase):
                     profile = write_profile(directory, keep_counts)
                     with self.assertRaises(ValueError):
                         self.validate(DSV4, **profile)
+            self.validate(DSV41, **write_profile(directory, {2: 64, 3: 192}))
 
 
 class TestRotationFold(CustomTestCase):
+    def test_v41_layers_use_the_rotation_of_the_rows_they_read(self):
+        ratios = [0, 0, *[2] * 18, *[1] * 20, 0, 0, 0]
+        config = SimpleNamespace(
+            compress_ratios=ratios,
+            kv_source_layer_ids=[2, 8, 14, 20],
+            num_hidden_layers=40,
+        )
+        owners = rotation.mask_owners(config)
+        self.assertEqual(sorted(owners), list(range(2, 40)))
+        for layer, owner in {2: 2, 7: 2, 8: 8, 19: 14, 20: 20, 39: 20}.items():
+            self.assertEqual(owners[layer], owner)
+        self.assertEqual(rotation.mask_owners(DSV4), {1: 1, 3: 3})
+
+        masks = {i: object() for i in (2, 8, 14, 20)}
+        model = SimpleNamespace(
+            start_layer=6,
+            end_layer=10,
+            layers=[SimpleNamespace(self_attn=i) for i in range(40)],
+        )
+        with (
+            patch.object(rotation, "layer_masks", return_value=masks),
+            patch.object(rotation, "fold_attention") as fold,
+        ):
+            rotation.fold_model(model, config)
+        self.assertEqual(
+            [call.args for call in fold.call_args_list],
+            [(6, masks[2]), (7, masks[2]), (8, masks[8]), (9, masks[8])],
+        )
+
     def test_folded_attention_reads_rotated_rows_as_the_model_reads_its_own(self):
         """A whole layer: folded weights on rotated rows give native's `wo_a` output."""
+        for is_v41 in (False, True):
+            with self.subTest(is_v41=is_v41):
+                self.check_fold(is_v41)
+
+    def check_fold(self, is_v41):
+        block = 32 if is_v41 else 128
         torch.manual_seed(0)
         heads, groups, rank = 4, 2, 128
 
         def linear(rows, columns):
-            codes, scales = rotation.quantize_blocks(torch.randn(rows, columns))
+            codes, scales = rotation.quantize_blocks(torch.randn(rows, columns), block)
             layer = torch.nn.Module()
             layer.weight = torch.nn.Parameter(codes, requires_grad=False)
             layer.weight_scale_inv = torch.nn.Parameter(scales, requires_grad=False)
@@ -164,9 +209,17 @@ class TestRotationFold(CustomTestCase):
         attn.layer_id, attn.wo_a_fp8 = 1, True
         attn.wq_b = linear(heads * 512, 256)
         attn.wo_a = linear(groups * rank, heads // groups * 512)
-        attn.compressor = torch.nn.Module()
-        attn.compressor.norm = RMSNorm(512)
-        attn.compressor.norm.weight.data = torch.linspace(0.5, 1.5, 512)
+        norm_weight = torch.linspace(0.5, 1.5, 512)
+        if is_v41:  # a reader: another layer owns the rows, and `wo_a` loads as BF16
+            attn.compress_ratio, attn.compressor, attn.wo_a_fp8 = 1, None, False
+            weight = served(attn.wo_a).bfloat16()
+            attn.wo_a = torch.nn.Module()
+            attn.wo_a.weight = torch.nn.Parameter(weight, requires_grad=False)
+        else:
+            attn.compress_ratio = 4
+            attn.compressor = torch.nn.Module()
+            attn.compressor.norm = RMSNorm(512)
+            attn.compressor.norm.weight.data = norm_weight
         decoder = orthogonal()
         mask = rotation.LayerMask(
             128, decoder.T.float(), decoder.float(), torch.randn(512)
@@ -183,20 +236,25 @@ class TestRotationFold(CustomTestCase):
             return torch.einsum("gd,grd->gr", out.view(groups, -1), wo_a)
 
         latents = torch.randn(7, 512, dtype=torch.float64)
-        keys = latents * attn.compressor.norm.weight
+        keys = latents * norm_weight
         expected = forward(keys)
         rotation.fold_attention(attn, mask)
         # With E = D.T the encoder moves a row exactly into the basis D reads.
-        stored = latents @ attn.compressor.rotation.encoder.double()
+        if is_v41:
+            writer = rotation.finished_row_writer(mask, torch.device("cpu"))
+            stored = keys @ writer.encoder.double()
+        else:
+            writer = attn.compressor.rotation
+            stored = latents @ writer.encoder.double()
         actual = forward(stored)
         # Only the weights' rounding is left, a few percent for E4M3.
         self.assertLess((actual - expected).norm(), 0.1 * expected.norm())
         self.assertGreater((forward(keys) - expected).norm(), 0.5 * expected.norm())
-        torch.testing.assert_close(attn.compressor.rotation.selection, mask.bias.exp())
+        torch.testing.assert_close(writer.selection, mask.bias.exp())
         # Native's BF16 path takes over `wo_a`, and its FP8 loader steps skip it.
         self.assertFalse(attn.wo_a_fp8)
         self.assertIs(attn.wo_a.weight.dtype, torch.bfloat16)
-        self.assertIsNone(attn.wo_a.quant_method)
+        self.assertIsNone(getattr(attn.wo_a, "quant_method", None))
         self.assertIsNotNone(_unsupported_derived_weight_cache_error(attn))
         with self.assertRaises(RuntimeError):  # folding twice would corrupt the weights
             rotation.fold_attention(attn, mask)
@@ -291,6 +349,27 @@ class TestRemnantPools(CustomTestCase):
         self.assertIs(store.call_args.args[1], pool.kv_pools[1].kv_buffer[0])
         self.assertEqual(store.call_args.kwargs, dict(page_size=256, keep_count=256))
 
+    def test_v41_rows_and_windows_use_the_owner_rotation(self):
+        masks = self.publish_masks({2: 64, 3: 192})
+        pool = self.make_v41_pool()
+        self.assertEqual(sorted(pool.window_decoders), [2, 3, 4])
+        for layer_id, owner, ratio in ((2, 2, 2), (3, 3, 1), (4, 3, 1)):
+            decoder = pool.window_decoders[layer_id]
+            self.assertTrue(torch.equal(decoder, masks[owner].decoder))
+            row_bytes = masks[owner].keep_count + 72
+            self.assertEqual(pool.get_extra_key_bytes_per_token(layer_id), row_bytes)
+        rows, slots = torch.zeros(1, 512, dtype=torch.bfloat16), torch.tensor([300])
+        for owner, ratio in ((2, 2), (3, 1)):
+            with patch.object(dsv4, "store_rotated_finished_rows") as store:
+                pool.set_extra_key_buffer_fused(owner, slots, rows)
+            self.assertIs(store.call_args.args[1], pool.kv_pools[ratio].kv_buffer[0])
+            kwargs = store.call_args.kwargs
+            self.assertEqual(kwargs["keep_count"], masks[owner].keep_count)
+            self.assertEqual(kwargs["page_size"], 256 // ratio)
+            encoder = kwargs["encoder"][:448, :448]
+            self.assertTrue(torch.equal(encoder, masks[owner].encoder.T))
+            torch.testing.assert_close(kwargs["selection"], masks[owner].bias.exp())
+
     def test_v4_prunes_only_ratio_4(self):
         for kv_cache_format, row_bytes, _ in FORMATS:
             with self.subTest(kv_cache_format=kv_cache_format):
@@ -318,10 +397,10 @@ class TestRemnantPools(CustomTestCase):
                     (page_bytes / 64 + 68) / 4,
                 )
 
-    def publish_masks(self):
+    def publish_masks(self, keep_counts={1: 64, 3: 192}):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        profile = write_profile(directory.name, {1: 64, 3: 192})
+        profile = write_profile(directory.name, keep_counts)
         self.publish(**profile)
         return rotation.layer_masks()
 

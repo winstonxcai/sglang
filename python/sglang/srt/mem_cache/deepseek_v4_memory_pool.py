@@ -1191,8 +1191,11 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             ratio_pool_cls = pool_classes(
                 self.sources_by_ratio, get_model().kv_cache_survivors
             )
+            decoders = {i: m.decoder.to(device) for i, m in layer_masks().items()}
             self.window_decoders = {
-                layer: mask.decoder.to(device) for layer, mask in layer_masks().items()
+                layer: decoders[self.source_layer_of(layer)]
+                for layer in range(self._stage_start, self._stage_end)
+                if decoders and self.compression_ratios[layer] in (1, 2, 4)
             }
         self._init_compressed_pools(
             stage_ratios=stage_ratios,

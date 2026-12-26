@@ -2,6 +2,7 @@
 // V4's ratio-4 rows under a trained rotation, on the pages of remnant_rows.cuh. A row's features are its
 // normalized latent times an encoder; it keeps the largest `|feature| * selection`, scaled up to the full
 // row's energy. Prefill computes the features with a GEMM first. A decode step does everything in one launch.
+// V4.1's ratio-1 and ratio-2 rows arrive normalized and with RoPE applied, so they always take the GEMM.
 #include <sgl_kernel/mbarrier.cuh>
 
 #include <sgl_kernel/deepseek_v4/rotation_cluster.cuh>
@@ -17,29 +18,16 @@ __device__ __forceinline__ float energy_gain(float total, float retained) {
   return sqrtf((total + kEnergyEps) / (retained + kEnergyEps));
 }
 
-/// \brief Prefill: prune and store the rows a GEMM has already encoded, one block per row.
+/// \brief Prune, rescale and store one row of features from its 256-thread block.
 template <int kKeep, uint32_t kPageBits>
-__global__ void rotated_store_kernel(
-    const float* __restrict__ features,
-    const float* __restrict__ selection,
-    const device::compress::CompressPlan* __restrict__ plans,
-    const int64_t* __restrict__ out_loc,
-    uint8_t* __restrict__ cache,
-    int32_t* __restrict__ positions,
-    const uint32_t compress_ratio) {
+__device__ __forceinline__ void rotated_store_row(
+    const float* __restrict__ x, const float* __restrict__ selection, uint8_t* __restrict__ cache, int64_t slot) {
   __shared__ uint64_t keys[512];
   __shared__ uint32_t masks[16];
   __shared__ float2 energies[8];
   __shared__ float amax[16];
 
-  const auto plan = plans[blockIdx.x];
-  if (plan.is_invalid()) return;
-  const int64_t slot = out_loc[plan.ragged_id];
-  if (slot <= 0) return;
-
   const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
-  if (tid == 0) positions[slot] = plan.seq_len - compress_ratio;
-  const float* x = features + int64_t{blockIdx.x} * 512;
   uint64_t key[2];
 #pragma unroll
   for (int half = 0; half < 2; ++half) {
@@ -77,6 +65,37 @@ __global__ void rotated_store_kernel(
   for (int half = 0; half < 2; ++half)
     v[half] = kept[half] ? __bfloat162float(__float2bfloat16_rn(x[tid + half * 256] * gain)) : 0.0f;
   remnant_store_row<kKeep, kPageBits>(cache, slot, v, kept, masks, amax);
+}
+
+/// \brief V4 prefill: store the rows a GEMM has already encoded, one block per row.
+template <int kKeep, uint32_t kPageBits>
+__global__ void rotated_store_kernel(
+    const float* __restrict__ features,
+    const float* __restrict__ selection,
+    const device::compress::CompressPlan* __restrict__ plans,
+    const int64_t* __restrict__ out_loc,
+    uint8_t* __restrict__ cache,
+    int32_t* __restrict__ positions,
+    const uint32_t compress_ratio) {
+  const auto plan = plans[blockIdx.x];
+  if (plan.is_invalid()) return;
+  const int64_t slot = out_loc[plan.ragged_id];
+  if (slot <= 0) return;
+  if (threadIdx.x == 0) positions[slot] = plan.seq_len - compress_ratio;
+  rotated_store_row<kKeep, kPageBits>(features + int64_t{blockIdx.x} * 512, selection, cache, slot);
+}
+
+/// \brief V4.1: store encoded rows at `slots`, one block per row.
+template <int kKeep, uint32_t kPageBits>
+__global__ void rotated_finished_kernel(
+    const float* __restrict__ features,
+    const float* __restrict__ selection,
+    const int64_t* __restrict__ slots,
+    uint8_t* __restrict__ cache) {
+  // Slot 0 pads several rows of a batch at once, so no row may write it.
+  const int64_t slot = slots[blockIdx.x];
+  if (slot <= 0) return;
+  rotated_store_row<kKeep, kPageBits>(features + int64_t{blockIdx.x} * 512, selection, cache, slot);
 }
 
 namespace rotated_decode {
@@ -273,7 +292,8 @@ struct RotatedRowsKernel {
     auto N = SymbolicSize{"num_tokens"};
     auto device = SymbolicDevice{};
     device.set_options<kDLCUDA>();
-    match(features, selection, cache, positions, N, device);
+    match(features, selection, cache, N, device);
+    match_positions(positions, cache, device);
     TensorMatcher({-1}).with_dtype<int64_t>().with_device(device).verify(out_loc);
     const auto* plans = compress::verify_plan_c(plan, N, device);
     if (N.unwrap() == 0) return;
@@ -286,6 +306,27 @@ struct RotatedRowsKernel {
         static_cast<uint8_t*>(cache.data_ptr()),
         static_cast<int32_t*>(positions.data_ptr()),
         compress_ratio);
+  }
+
+  /// Prune and quantize encoded fp32 rows that carry their RoPE already, so no position is kept.
+  static void store_finished(
+      tvm::ffi::TensorView features,
+      tvm::ffi::TensorView selection,
+      tvm::ffi::TensorView slots,
+      tvm::ffi::TensorView cache) {
+    using namespace host;
+    auto N = SymbolicSize{"num_tokens"};
+    auto device = SymbolicDevice{};
+    device.set_options<kDLCUDA>();
+    match(features, selection, cache, N, device);
+    TensorMatcher({N}).with_dtype<int64_t>().with_device(device).verify(slots);
+    if (N.unwrap() == 0) return;
+    LaunchKernel(static_cast<uint32_t>(N.unwrap()), 256, device.unwrap())(
+        rotated_finished_kernel<kKeep, kPageBits>,
+        static_cast<const float*>(features.data_ptr()),
+        static_cast<const float*>(selection.data_ptr()),
+        static_cast<const int64_t*>(slots.data_ptr()),
+        static_cast<uint8_t*>(cache.data_ptr()));
   }
 
   /// Normalize, encode, prune and quantize the raw fp32 latents of a decode step into `cache`.
@@ -304,7 +345,8 @@ struct RotatedRowsKernel {
     auto N = SymbolicSize{"num_tokens"};
     auto device = SymbolicDevice{};
     device.set_options<kDLCUDA>();
-    match(latents, selection, cache, positions, N, device);
+    match(latents, selection, cache, N, device);
+    match_positions(positions, cache, device);
     TensorMatcher({512, 512}).with_dtype<float>().with_device(device).ensure_alignment(16).verify(encoder);
     TensorMatcher({N}).with_dtype<int64_t>().with_device(device).verify(out_loc);
     const auto params = decode::Params{
@@ -330,7 +372,6 @@ struct RotatedRowsKernel {
       tvm::ffi::TensorView rows,
       tvm::ffi::TensorView selection,
       tvm::ffi::TensorView cache,
-      tvm::ffi::TensorView positions,
       host::SymbolicSize& N,
       host::SymbolicDevice& device) {
     using host::TensorMatcher;
@@ -342,6 +383,11 @@ struct RotatedRowsKernel {
         .with_device(device)
         .ensure_alignment(16)
         .verify(cache);
+  }
+
+  static void match_positions(
+      tvm::ffi::TensorView positions, tvm::ffi::TensorView cache, host::SymbolicDevice& device) {
+    using host::TensorMatcher;
     TensorMatcher({cache.size(0) * int64_t{kPageSize}}).with_dtype<int32_t>().with_device(device).verify(positions);
   }
 };
