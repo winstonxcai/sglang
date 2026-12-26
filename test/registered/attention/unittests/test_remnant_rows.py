@@ -185,8 +185,10 @@ def test_v41_native_attention_reads_expanded_rows(keep):
     slots = torch.arange(128, 512, device="cuda")
     workspace = torch.empty((384, 1, 512), device="cuda", dtype=torch.bfloat16)
     expand_remnant_rows(cache, slots, workspace, **layout)
-    # Prefill indexes the workspace, whose rows start at slot 128.
+    # Prefill indexes the workspace, whose rows start at slot 128, and wants a
+    # multiple of 128 indices.
     combined = torch.cat((main - 128, (extra - 128).masked_fill(~valid, -1)), dim=1)
+    combined = torch.nn.functional.pad(combined, (0, 64), value=-1)
     out, _, _ = flash_mla_sparse_fwd(
         q=q,
         kv=workspace,
