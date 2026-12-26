@@ -1,11 +1,13 @@
-"""Trained rotations of DeepSeek-V4 and V4.1 caches, for ``--kv-cache-mask-profile``.
+"""Trained rotations of DeepSeek-V4, V4.1 and GLM-5.3 caches, for ``--kv-cache-mask-profile``.
 
 A profile has one rotation per layer that owns compressed rows: V4's ratio-4 layers, and V4.1's
 kv_source layers, whose rows the layers after them read too. Every reader works in the owner's basis.
+GLM has one per full-attention layer.
 
 A layer stores its rows in a trained basis: ``key = [D stored, stored_rope]``. Scores and
 attention outputs are unchanged when each head's 448 non-RoPE rows of ``wq_b`` are multiplied
 by ``D.T`` and the matching columns of ``wo_a`` by ``D``, so attention itself is native's.
+GLM's rows have no RoPE, so D covers all 512 values and is folded into ``w_kc`` and ``w_vc``.
 
 Author: Winston Cai.
 """
@@ -15,7 +17,7 @@ import hashlib
 import io
 import logging
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, Sequence
 
 import torch
 
@@ -30,11 +32,11 @@ E4M3_MAX = 448.0
 
 
 class LayerMask(NamedTuple):
+    """One layer's rotation. E and D are [448, 448], or [512, 512] on GLM."""
+
     keep_count: int
-    encoder: (
-        torch.Tensor
-    )  # E [448, 448], applied to compressed rows when they are written
-    decoder: torch.Tensor  # D [448, 448], orthogonal
+    encoder: torch.Tensor  # E, applied to compressed rows when they are written
+    decoder: torch.Tensor  # D, orthogonal
     bias: torch.Tensor  # [512], added to log|feature| before the largest are kept
 
 
@@ -57,9 +59,12 @@ def load_masks(path: str, sha256: str) -> dict[int, LayerMask]:
         raise ValueError(f"mask profile format must be {FORMAT}")
     masks = {layer: LayerMask(**mask) for layer, mask in profile["layers"].items()}
     for layer, mask in masks.items():
+        dim = mask.decoder.shape[0]
+        if dim not in (NOPE_DIM, HEAD_DIM):
+            raise ValueError(f"mask profile layer {layer}: decoder has {dim} rows")
         for name, shape in (
-            ("encoder", (NOPE_DIM, NOPE_DIM)),
-            ("decoder", (NOPE_DIM, NOPE_DIM)),
+            ("encoder", (dim, dim)),
+            ("decoder", (dim, dim)),
             ("bias", (HEAD_DIM,)),
         ):
             value = getattr(mask, name)
@@ -70,7 +75,7 @@ def load_masks(path: str, sha256: str) -> dict[int, LayerMask]:
             if not value.isfinite().all():
                 raise ValueError(f"mask profile layer {layer}: {name} is not finite")
         gram = mask.decoder.double().T @ mask.decoder.double()
-        if (gram - torch.eye(NOPE_DIM, dtype=torch.float64)).abs().max() > 1e-3:
+        if (gram - torch.eye(dim, dtype=torch.float64)).abs().max() > 1e-3:
             raise ValueError(f"mask profile layer {layer}: decoder is not orthogonal")
     return masks
 
@@ -83,8 +88,22 @@ def layer_masks() -> dict[int, LayerMask]:
     return load_masks(args.kv_cache_mask_profile, args.kv_cache_mask_profile_sha256)
 
 
+def keep_counts(layers: Sequence[int], keep_count: int) -> list[int]:
+    """What each of `layers` keeps: its trained mask's count, or `keep_count` without one."""
+    masks = layer_masks()
+    return [masks[i].keep_count if i in masks else keep_count for i in layers]
+
+
+def rotated_dim(config: Any) -> int:
+    """How many of a row's 512 values the rotation mixes: all of them but the RoPE part."""
+    return HEAD_DIM if config.model_type == "glm5_next_text" else NOPE_DIM
+
+
 def mask_owners(config: Any) -> dict[int, int]:
     """Each layer that reads maskable rows, and the layer that owns them."""
+    if config.model_type == "glm5_next_text":
+        types = config.layer_types
+        return {i: i for i, t in enumerate(types) if t == "deepseek_sparse_attention"}
     ratios = config.compress_ratios
     sources = getattr(config, "kv_source_layer_ids", ())
     owners = {}
@@ -176,17 +195,39 @@ def fold_attention(attn: torch.nn.Module, mask: LayerMask) -> None:
             encoder=write_encoder(mask.encoder.to(norm_weight.device), norm_weight),
             selection=mask.bias.to(norm_weight.device).exp(),
         )
-    attn._derived_weight_cache_error = (
-        "Online weight updates are not supported with --kv-cache-mask-profile: its "
-        "rotations are folded into the attention weights when they load."
+
+
+def fold_mla_attention(attn: torch.nn.Module, mask: LayerMask) -> None:
+    """Move one GLM layer into its mask's basis: ``q @ w_kc @ D`` and ``D.T @ w_vc``.
+
+    Starts from `kv_b_proj`, which keeps the checkpoint's weight, so folding twice is harmless.
+    """
+    weight = attn.kv_b_proj.weight.data
+    if weight.dtype != torch.bfloat16:
+        raise ValueError("--kv-cache-mask-profile needs a BF16 kv_b_proj")
+    folded = weight.double() @ mask.decoder.to(weight.device).double()
+    heads = folded.bfloat16().unflatten(
+        0, (-1, attn.qk_nope_head_dim + attn.v_head_dim)
     )
+    keys, values = heads.split([attn.qk_nope_head_dim, attn.v_head_dim], dim=1)
+    # The memory layout that `DeepseekV2WeightLoaderMixin.post_load_weights` gives them.
+    attn.w_kc = keys.transpose(1, 2).contiguous().transpose(1, 2)
+    attn.w_vc = values.contiguous().transpose(1, 2)
+    attn.kv_a_layernorm.rotation = finished_row_writer(mask, weight.device)
 
 
 def fold_model(model: torch.nn.Module, config: Any) -> None:
     """Fold every layer of this pipeline stage that reads masked rows."""
+    is_glm = config.model_type == "glm5_next_text"
+    fold = fold_mla_attention if is_glm else fold_attention
     masks, owners = layer_masks(), mask_owners(config)
     layers = [i for i in owners if model.start_layer <= i < model.end_layer]
     for layer_id in layers:
-        fold_attention(model.layers[layer_id].self_attn, masks[owners[layer_id]])
+        attn = model.layers[layer_id].self_attn
+        fold(attn, masks[owners[layer_id]])
+        attn._derived_weight_cache_error = (
+            "Online weight updates are not supported with --kv-cache-mask-profile: its "
+            "rotations are folded into the attention weights when they load."
+        )
     if layers:
         logger.info("Folded the trained rotations of layers %s", layers)

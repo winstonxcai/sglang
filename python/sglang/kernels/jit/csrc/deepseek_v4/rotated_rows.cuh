@@ -12,12 +12,6 @@
 
 namespace sglang {
 
-constexpr float kEnergyEps = 1e-12f;
-
-__device__ __forceinline__ float energy_gain(float total, float retained) {
-  return sqrtf((total + kEnergyEps) / (retained + kEnergyEps));
-}
-
 /// \brief Prune, rescale and store one row of features from its 256-thread block.
 template <int kKeep, uint32_t kPageBits>
 __device__ __forceinline__ void rotated_store_row(
@@ -59,7 +53,7 @@ __device__ __forceinline__ void rotated_store_row(
     sum.x += energies[i].x;
     sum.y += energies[i].y;
   }
-  const float gain = energy_gain(sum.x, sum.y);
+  const float gain = remnant_energy_gain(sum.x, sum.y);
   float v[2];
 #pragma unroll
   for (int half = 0; half < 2; ++half)
@@ -240,7 +234,7 @@ __global__ __launch_bounds__(kDim, 1) void encode_store_kernel(const __grid_cons
       sum.x += energies[i].x;
       sum.y += energies[i].y;
     }
-    const float gain = energy_gain(sum.x, sum.y);
+    const float gain = remnant_energy_gain(sum.x, sum.y);
     const int tile = tid / 64;
     // Scaling and BF16 rounding are monotone, so this is the largest stored magnitude of the tile.
     peak = __bfloat162float(__float2bfloat16_rn(fmaxf(amax[2 * tile], amax[2 * tile + 1]) * gain));

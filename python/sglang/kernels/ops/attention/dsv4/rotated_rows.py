@@ -47,10 +47,14 @@ def _jit_rotated_window_module():
 
 
 def write_encoder(encoder: torch.Tensor, norm_weight: torch.Tensor) -> torch.Tensor:
-    """fp32 `[512, 512]` M with ``features = rmsnorm(row) @ M``, from E `[448, 448]`."""
+    """fp32 `[512, 512]` M with ``features = rmsnorm(row) @ M``, from E.
+
+    E is `[448, 448]` with the 64 RoPE values left alone, or `[512, 512]` without RoPE.
+    """
     weight = norm_weight.float()
     matrix = torch.diag(weight)
-    matrix[:NOPE_DIM, :NOPE_DIM] = weight[:NOPE_DIM, None] * encoder.float().T
+    n = encoder.shape[0]
+    matrix[:n, :n] = weight[:n, None] * encoder.float().T
     return matrix
 
 
