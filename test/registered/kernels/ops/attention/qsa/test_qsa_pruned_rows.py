@@ -31,7 +31,8 @@ from sglang.srt.layers.attention import qwen_sparse_attn_backend as qsa_backend_
 from sglang.srt.layers.attention.qwen_sparse_attn_backend import QwenSparseAttnBackend
 from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.remnant.qwen4 import PrunedMHATokenToKVPool
+from sglang.srt.remnant import qwen4 as remnant_qwen4
+from sglang.srt.remnant.qwen4 import PrunedMHATokenToKVPool, context_groups
 from sglang.srt.utils import is_sm90_supported
 from sglang.test.ci.ci_register import register_cuda_ci
 
@@ -262,13 +263,18 @@ def _native_prefill(case, q, selection, spans):
     )
 
 
-@pytest.mark.parametrize("survivors", [64, 256, 448])
-def test_prefill_reads_pruned_context(monkeypatch, survivors):
+@pytest.mark.parametrize(
+    "survivors, grouped", [(64, False), (256, False), (448, False), (256, True)]
+)
+def test_prefill_reads_pruned_context(monkeypatch, survivors, grouped):
     """A first chunk attends to its own pruned rows, a second one to the prefix's too.
 
     On a GPU the output must equal, bit for bit, native's kernel on the dense FP8 rows: it
     rounds queries and probabilities to BF16, so against the reference it is only close.
+    Unpacked in groups, smaller calls may round in another order.
     """
+    if grouped:
+        monkeypatch.setattr(remnant_qwen4, "MAX_UNPACKED_TOKENS", sum(CONTEXTS[:2]))
     case = _Case(monkeypatch, survivors)
     ends = [(0, c * 2 // 3, c) for c in CONTEXTS]
     for spans in ([e[:2] for e in ends], [e[1:] for e in ends]):
@@ -291,11 +297,18 @@ def test_prefill_reads_pruned_context(monkeypatch, survivors):
         )
         if GPU:
             native = _native_prefill(case, q, selection, spans)
-            assert torch.equal(out.view_as(native), native)
+            assert grouped or torch.equal(out.view_as(native), native)
             error = (out[picked].float().view_as(want) - want).norm() / want.norm()
             assert error < 1e-2  # measured on an H200: 4e-3
         else:
             _check(out[picked], want)
+
+
+def test_context_groups_bound_the_unpacked_tokens(monkeypatch):
+    """A prefill batch of long contexts must not be unpacked at once: it can exceed the GPU."""
+    monkeypatch.setattr(remnant_qwen4, "MAX_UNPACKED_TOKENS", 10)
+    assert context_groups([4, 6, 1, 25, 3, 7]) == [(0, 2), (2, 3), (3, 4), (4, 6)]
+    assert context_groups([25]) == [(0, 1)]
 
 
 def _decode_metadata(rows, in_graph=False):

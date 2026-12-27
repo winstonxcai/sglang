@@ -1,14 +1,15 @@
 """Pruned full-attention K/V of Qwen4: the pool stores it, the QSA backend unpacks it.
 
-Attention reads at most 2,051 tokens a query, so both prefill and decode unpack the tokens they
-need to E4M3 and then run native's kernels.
+Decode unpacks the tokens it selects. Prefill unpacks whole contexts, a bounded number of tokens
+at a time. Both then run native's kernels.
 
 Author: Winston Cai.
 """
 
-from typing import Optional
+from typing import Callable, Optional
 
 import torch
+import torch.nn.functional as F
 
 from sglang.kernels.ops.kvcache.qsa_pruned_rows import (
     HEAD_DIM,
@@ -22,6 +23,10 @@ from sglang.srt.mem_cache.memory_pool import (
     unwrap_write_loc,
 )
 from sglang.srt.utils.async_probe import maybe_detect_oob
+
+# 2 GiB of unpacked K and V at 1 KiB a token. The KV pool leaves about 11 GiB of an H200 free,
+# and the contexts of one prefill batch can add up to more than that.
+MAX_UNPACKED_TOKENS = 1 << 21
 
 
 def vector_bytes(survivors: int) -> int:
@@ -104,3 +109,66 @@ def unpack_contexts(
         max_count=max_length,
     )
     return out_k, out_v
+
+
+def context_groups(lengths: list[int]) -> list[tuple[int, int]]:
+    """Split a batch into runs of requests that unpack at most `MAX_UNPACKED_TOKENS`.
+
+    Returns `[first, end)` request ranges. A longer context gets a run of its own.
+    """
+    groups, first, held = [], 0, 0
+    for index, length in enumerate(lengths):
+        if index > first and held + length > MAX_UNPACKED_TOKENS:
+            groups.append((first, index))
+            first, held = index, 0
+        held += length
+    return [*groups, (first, len(lengths))]
+
+
+def prefill_from_pruned(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    req_to_token: torch.Tensor,
+    req_indices: torch.Tensor,
+    topk_indices: torch.Tensor,
+    query_lengths: list[int],
+    lengths: list[int],
+    scaling: float,
+    attend: Callable[..., torch.Tensor],
+) -> torch.Tensor:
+    """Native's prefill attention `attend` over unpacked contexts, a group at a time."""
+    outputs, row = [], 0
+    for first, end in context_groups(lengths):
+        rows = sum(query_lengths[first:end])
+        counts = torch.tensor(lengths[first:end], dtype=torch.int32, device=q.device)
+        queries = torch.tensor(
+            query_lengths[first:end], dtype=torch.int32, device=q.device
+        )
+        starts, query_starts = (
+            F.pad(x.cumsum(0, dtype=torch.int32), (1, 0)) for x in (counts, queries)
+        )
+        dense_k, dense_v = unpack_contexts(
+            k,
+            v,
+            req_to_token,
+            req_indices[first:end],
+            counts,
+            starts,
+            total=sum(lengths[first:end]),
+            max_length=max(lengths[first:end], default=1),
+        )
+        outputs.append(
+            attend(
+                q[row : row + rows].contiguous(),
+                dense_k,
+                dense_v,
+                topk_indices[row : row + rows],
+                query_starts,
+                starts,
+                counts,
+                scaling,
+            )
+        )
+        row += rows
+    return outputs[0] if len(outputs) == 1 else torch.cat(outputs)
