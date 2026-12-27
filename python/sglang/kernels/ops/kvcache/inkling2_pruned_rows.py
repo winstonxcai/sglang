@@ -133,13 +133,19 @@ def store_pruned_vectors(
 def _expand_codes(words, base, KEEP: tl.constexpr, DIM: tl.constexpr):
     """Four E4M3 codes per int32 [rows, DIM // 4], zero where pruned, of the vectors that
     start at int32 `base` of `words`."""
+    # Load a vector whole and pick its words afterwards. When each lane loads its own word,
+    # Triton's pipelined loops make that an async copy, 8x slower than native's decode (H200).
     group = tl.arange(0, DIM // 4)[None, :]
+    vector = tl.load(
+        words + base[:, None] + group, mask=group < DIM // 32 + KEEP // 4, other=0
+    )
+    first = tl.zeros([base.shape[0], DIM // 4], tl.int32)
     # The group's bitmap word, and the number of codes kept in the words before it.
-    bitmap = tl.load(words + base)[:, None]
-    rank = tl.zeros([base.shape[0], DIM // 4], tl.int32)
+    bitmap = tl.gather(vector, first, 1)
+    rank = first
     before = tl.extra.cuda.libdevice.popc(bitmap)
     for i in tl.static_range(1, DIM // 32):
-        word = tl.load(words + base + i)[:, None]
+        word = tl.gather(vector, first + i, 1)
         rank += tl.where(group >= 8 * i, before, 0)
         before = tl.extra.cuda.libdevice.popc(word)
         bitmap = tl.where(group >= 8 * i, word, bitmap)
@@ -147,9 +153,9 @@ def _expand_codes(words, base, KEEP: tl.constexpr, DIM: tl.constexpr):
     rank += tl.extra.cuda.libdevice.popc(bitmap & ((1 << shift) - 1))
     kept = (bitmap >> shift) & 0xF
     # Their codes lie in two words. The last one also stands in for those past the vector.
-    at = words + base[:, None] + DIM // 32
-    low = tl.load(at + tl.minimum(rank // 4, KEEP // 4 - 1))
-    high = tl.load(at + tl.minimum(rank // 4 + 1, KEEP // 4 - 1))
+    at, last = DIM // 32 + rank // 4, DIM // 32 + KEEP // 4 - 1
+    low = tl.gather(vector, tl.minimum(at, last), 1)
+    high = tl.gather(vector, tl.minimum(at + 1, last), 1)
     # Bit i of `kept` in hexadecimal digit i, then each digit's count of lower bits.
     digits = (kept | (kept << 6)) & 0x303
     digits = (digits | (digits << 3)) & 0x1111

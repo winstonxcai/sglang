@@ -22,7 +22,10 @@ from sglang.kernels.ops.kvcache.mxfp8_dequant_paged import (
 )
 
 MAX_SPLITS = 64
-PRUNED_BLOCK_N = 64  # 128 rows of a pruned cache spill registers
+# A pruned cache is read in smaller tiles by more programs than native's: 24 sequences of
+# 150K keys take 9.9 ms, against 15.0 ms in 128-row tiles without more programs (H200).
+PRUNED_BLOCK_N = 32
+PRUNED_SPLITS = 3
 
 
 def _sm12x_swa_launch_config(
@@ -409,6 +412,7 @@ def decode_partials(
         num_stages = 2 if qlen == 1 else 3
         if pruned:
             block_n = PRUNED_BLOCK_N
+            splits = min(triton.cdiv(span, block_n), PRUNED_SPLITS * splits, MAX_SPLITS)
     mxfp8 = k_scale is not None
     if mxfp8:
         assert v_scale is not None and page_size == MXFP8_PAGE
