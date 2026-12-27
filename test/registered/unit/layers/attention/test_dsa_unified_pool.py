@@ -130,6 +130,7 @@ def _metadata_backend(req_to_token, runner_ids):
         dsa_index_kpool=1,
         dsa_index_topk=16,
         dsa_shards_index_k=False,
+        prunes_rows=False,
         attn_dcp_size=1,
         attn_dcp_rank=0,
         dsa_kv_cache_store_fp8=True,

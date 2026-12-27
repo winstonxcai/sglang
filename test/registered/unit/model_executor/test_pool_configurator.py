@@ -109,6 +109,57 @@ class TestDefaultConfigurator(CustomTestCase):
             constrained = cfg.calculate_pool_sizes_from_max_tokens(1000, page_size=128)
         self.assertEqual(constrained.max_total_num_tokens, 896)  # 1000 // 128 * 128
 
+    def test_pruned_rows_are_budgeted_at_the_size_the_pool_allocates(self):
+        """Attune's rows differ by layer, so a uniform cell size would misprice them."""
+        import torch
+
+        from sglang.srt.model_executor.pool_configurator import DefaultPoolConfigurator
+        from sglang.srt.remnant import rotation
+        from sglang.srt.remnant.hy4 import PrunedDSATokenToKVPool, pruned_pool_kwargs
+
+        trained = {
+            layer: rotation.LayerMask(keep_count, None, None, None)
+            for layer, keep_count in enumerate((64, 128, 448))
+        }
+        text_config = SimpleNamespace(
+            layer_types=["deepseek_sparse_attention"] + ["sliding_attention"] * 2,
+            sliding_window=512,
+        )
+        indexer_bytes = 132
+        element_size = torch._utils._element_size
+        # 2 bytes x (32 bitmap words + 64 RoPE values + the values each layer keeps)
+        for masks, row_bytes in (({}, [704] * 3), (trained, [320, 448, 1088])):
+            mr = _make_model_runner(self, num_layers=3, use_mla_backend=True)
+            _configure_dsa_model(mr)
+            mr.kv_cache_dtype = torch.bfloat16
+            _publish_config(self, kv_cache_format="mustafar")
+            with (
+                self.subTest(row_bytes=row_bytes),
+                patch.object(rotation, "layer_masks", return_value=masks),
+                mock_cpu_env(),
+                patch("torch._utils._element_size", element_size),
+                get_parallel().override(attn_dcp_rank=0, attn_dcp_size=1),
+            ):
+                cell_size = DefaultPoolConfigurator(mr)._cell_size
+                pool = PrunedDSATokenToKVPool(
+                    size=64,
+                    page_size=64,
+                    kv_lora_rank=512,
+                    dtype=torch.bfloat16,
+                    qk_rope_head_dim=64,
+                    layer_num=3,
+                    device="cpu",
+                    kv_cache_dim=576,
+                    index_head_dim=128,
+                    start_layer=0,
+                    end_layer=3,
+                    enable_memory_saver=False,
+                    **pruned_pool_kwargs(text_config, range(3)),
+                )
+                allocated = [buffer.nbytes // 128 for buffer in pool.kv_buffer]
+                self.assertEqual(allocated, row_bytes)
+                self.assertEqual(cell_size, sum(row_bytes) + 3 * indexer_bytes)
+
 
 class TestHybridSWAConfigurator(CustomTestCase):
     """Hybrid SWA: full/swa split, ratio, memory invariant."""

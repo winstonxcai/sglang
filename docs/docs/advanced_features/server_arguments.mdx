@@ -434,6 +434,30 @@ The Python frontend keeps its legacy behavior for now: `--ssl-certfile` and `--s
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: Optional[List[str]]</td>
     </tr>
         <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--kv-cache-format`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>KV cache rows (Hy4 Flash and Hy4.1 Flash, on SM90 GPUs). Mustafar (arXiv 2505.22913) keeps only the largest magnitudes of each row. Attune rotates each row into a trained basis first and needs `--kv-cache-mask-profile`.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`baseline`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>baseline</code>, <code>mustafar</code>, <code>attune</code></td>
+    </tr>
+        <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--kv-cache-survivors`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Values of 512 that a Mustafar row keeps, 64 through 448 in steps of 64. Attune takes each layer's count from its profile.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`256`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: int</td>
+    </tr>
+        <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--kv-cache-mask-profile`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>File with the trained rotation and the number of kept values of each layer, for `--kv-cache-format attune`.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: str</td>
+    </tr>
+        <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--kv-cache-mask-profile-sha256`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>SHA-256 of the file given to `--kv-cache-mask-profile`. The server refuses a file that does not match.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: str</td>
+    </tr>
+        <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--indexer-kv-cache-dtype`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Quantization recipe for the DSA lightning-indexer KV cache (Ascend NPU only). None inherits from `--kv-cache-dtype`: an FP8 KV cache uses block-32 MXFP8 (quant_lightning_indexer quant_mode 3), an INT8 KV cache uses the INT8 indexer (v1 npu_quant_lightning_indexer, quant_mode 0), any other KV cache dtype leaves the quantized indexer disabled. "int8" stores the indexer keys in INT8 with FP16 scales and requires a non-FP8 main KV cache; "fp8_e4m3" (quant_mode 1), "mxfp8" (quant_mode 3) and "fp4_e2m1" (quant_mode 5) require `--kv-cache-dtype=fp8_e4m3`.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>

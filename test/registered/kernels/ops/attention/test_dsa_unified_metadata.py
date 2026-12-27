@@ -69,6 +69,7 @@ def _graph_backend(req_to_token, runner_ids, *, drop_wide, bs):
         physical_page_size=PAGE,
         real_page_span=PAGE,
         dsa_shards_index_k=False,
+        prunes_rows=False,
         attn_dcp_size=1,
         attn_dcp_rank=0,
         dsa_index_topk=TOPK,

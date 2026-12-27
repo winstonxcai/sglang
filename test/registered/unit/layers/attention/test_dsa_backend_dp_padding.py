@@ -55,6 +55,7 @@ def _trtllm_backend(metadata, *, dsa_index_topk, **overrides):
         num_dcp_q_heads=2,
         attn_dcp_size=1,
         dsa_shards_index_k=False,
+        prunes_rows=False,
     )
     backend.__dict__.update(overrides)
     backend._pad_topk_indices = MethodType(

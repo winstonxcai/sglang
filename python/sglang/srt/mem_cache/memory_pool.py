@@ -5689,6 +5689,10 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         """Rows for one layer's KV buffer; 0 in a subclass that skips the layer."""
         return self.size + self.page_size
 
+    def layer_row_width(self, layer_index: int) -> int:
+        """Elements in one row of a layer's KV buffer."""
+        return self.kv_cache_dim
+
     def _create_post_capture_owner_buffers(
         self,
         shapes: List[tuple],
@@ -5775,7 +5779,7 @@ class MLATokenToKVPool(KVCache, MLAKVView):
                 device=self.device,
                 dtype=self.store_dtype,
                 shapes=[
-                    (self.layer_buffer_rows(i), 1, self.kv_cache_dim)
+                    (self.layer_buffer_rows(i), 1, self.layer_row_width(i))
                     for i in range(self.layer_num)
                 ],
             )
@@ -5783,7 +5787,7 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         if self.post_capture_active:
             self.kv_buffer = self._create_post_capture_owner_buffers(
                 [
-                    (self.layer_buffer_rows(i), 1, self.kv_cache_dim)
+                    (self.layer_buffer_rows(i), 1, self.layer_row_width(i))
                     for i in range(self.layer_num)
                 ],
                 self.store_dtype,
@@ -5799,7 +5803,7 @@ class MLATokenToKVPool(KVCache, MLAKVView):
                 # The padded slot 0 is used for writing dummy outputs from padded tokens.
                 self.kv_buffer = [
                     torch.zeros(
-                        (self.layer_buffer_rows(i), 1, self.kv_cache_dim),
+                        (self.layer_buffer_rows(i), 1, self.layer_row_width(i)),
                         dtype=self.store_dtype,
                         device=self.device,
                     )
@@ -5820,13 +5824,16 @@ class MLATokenToKVPool(KVCache, MLAKVView):
     def get_contiguous_buf_infos(self):
         # MLA has only one kv_buffer, so only the information of this buffer needs to be returned.
         # Register only the backed rows (0 for a skipped layer).
-        row_bytes = self.kv_cache_dim * self.store_dtype.itemsize
+        row_bytes = [
+            self.layer_row_width(i) * self.store_dtype.itemsize
+            for i in range(self.layer_num)
+        ]
         kv_data_ptrs = [self.kv_buffer[i].data_ptr() for i in range(self.layer_num)]
         kv_data_lens = [
-            self.layer_buffer_rows(i) * row_bytes for i in range(self.layer_num)
+            self.layer_buffer_rows(i) * row_bytes[i] for i in range(self.layer_num)
         ]
         kv_item_lens = [
-            0 if self.layer_buffer_rows(i) == 0 else row_bytes * self.page_size
+            0 if self.layer_buffer_rows(i) == 0 else row_bytes[i] * self.page_size
             for i in range(self.layer_num)
         ]
         return kv_data_ptrs, kv_data_lens, kv_item_lens

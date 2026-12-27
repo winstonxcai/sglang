@@ -27,6 +27,23 @@ SGLang is an open-source inference framework for large language, vision-language
 >
 > Go deep on inference, training, and AI hardware through technical talks, live demos, and hands-on workshops. Bring your deployment challenges and meet the engineers and researchers building the stack.
 
+## Pruned KV Cache for Hy4.1 Flash
+
+This fork adds two KV-cache formats for Hy4.1 Flash and Hy4 Flash on SM90 GPUs such as the H200. Both keep only some of the 512 latent values in each cache row.
+
+- `--kv-cache-format mustafar`: the largest magnitudes, as in [Mustafar](https://arxiv.org/abs/2505.22913). `--kv-cache-survivors` sets how many stay: 256 by default, or any multiple of 64 from 64 to 448.
+- `--kv-cache-format attune`: each layer's rows are rotated into a trained basis first, and the profile sets how many values each layer keeps. It needs `--kv-cache-mask-profile` and `--kv-cache-mask-profile-sha256`, and a checkpoint with BF16 attention weights. No profile has been trained for these models yet.
+
+| Cache, per token and layer | Bytes |
+| --- | --- |
+| Native BF16, the default on H200 | 1,152 |
+| 256 values kept | 704 |
+| 128 values kept | 448 |
+
+All 42 layers are pruned. The 12 sparse-attention layers also keep native's 132-byte indexer key. Prefill and decode unpack the rows they need and then run native's attention kernels, so prefill over a cached prefix unpacks the whole context in every layer. Speculative decoding, disaggregation, HiCache and prefill CUDA graphs are not supported. The launch checks are in `python/sglang/srt/remnant/config.py`.
+
+Tests: `python -m pytest test/registered/kernels/ops/attention/test_hy4_flash_pruned_rows.py`. They run on an SM90 GPU, or without a GPU in Triton's interpreter. No model weights have been loaded with these formats yet.
+
 ## Get Started
 
 Pull the Docker image, which includes SGLang and its dependencies:

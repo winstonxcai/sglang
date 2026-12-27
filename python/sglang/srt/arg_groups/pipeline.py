@@ -466,4 +466,10 @@ def run_resolution_pipeline(server_args: Any) -> None:
 
     run_hook(validate_training_free_loop, server_args)
 
+    if cfg.kv_cache_format != "baseline" or cfg.kv_cache_mask_profile is not None:
+        from sglang.srt.arg_groups.model_override_base import model_config_of
+        from sglang.srt.remnant.config import validate
+
+        validate(resolving_view(server_args), model_config_of(server_args))
+
     server_args._resolution_finished = True
