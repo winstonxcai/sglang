@@ -57,6 +57,7 @@ from sglang.srt.mem_cache.layout.paged_view import paged_kv_view, paged_view
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.remnant.inkling2 import PrunedKVLayer, PrunedVectorKVPool
 from sglang.srt.runtime_context import (
     get_exec,
     get_memory,
@@ -228,6 +229,7 @@ class FlashAttentionBackend(AttentionBackend):
     _kv_shard_pool: Optional[PageInterleaveKVPoolMixin] = None
     _draft_kv_ring: Optional[DFlashDraftKVRing] = None
     _ring_page_cols: Optional[torch.Tensor] = None
+    mxfp8_via_bf16: bool = False
 
     # Chunked-prefix attention reads the stable ForwardBatch cu-seqlens and
     # KV-index buffers directly, so it needs no backend-private replay state.
@@ -618,15 +620,27 @@ class FlashAttentionBackend(AttentionBackend):
         k_sf, v_sf = self.kv_layers.read(layer.layer_id).kv_scales()
         return {"sfq": q_descale, "sfk": k_sf, "sfv": v_sf}
 
-    def _mxfp8_kv_scales(self, layer):
+    def _pruned_kv_layer(self, layer) -> Optional[PrunedKVLayer]:
+        """The layer's pruned rows, with --kv-cache-format."""
+        if not self.mxfp8_via_bf16:
+            return None
+        kv_layer = self.kv_layers.read(layer.layer_id)
+        if not isinstance(kv_layer.view, PrunedVectorKVPool):
+            return None
+        return kv_layer.view.pruned_layer(kv_layer.view_layer_id)
+
+    def _rel_bias_decode_kwargs(self, layer):
         if not self.kv_cache_is_mxfp8:
             return {}
+        if self._pruned_kv_layer(layer) is not None:
+            return {"pruned": True}
         k_scale, v_scale = self.kv_layers.read(layer.layer_id).kv_scales()
         return {"k_scale": k_scale, "v_scale": v_scale}
 
     def _mxfp8_bf16_kv_cache(
         self, *, layer, page_table, cache_seqlens, cu_seqlens_q, window_left
     ):
+        from sglang.kernels.ops.kvcache.inkling2_pruned_rows import unpack_pruned_pages
         from sglang.kernels.ops.kvcache.mxfp8_dequant_paged import (
             mxfp8_dequant_paged,
         )
@@ -634,19 +648,30 @@ class FlashAttentionBackend(AttentionBackend):
         kv_layer = self.kv_layers.read(layer.layer_id)
         k_out, v_out = kv_layer.dequant_workspace()
         k_cache, v_cache = kv_layer.kv()
-        k_scale, v_scale = kv_layer.kv_scales()
-        mxfp8_dequant_paged(
-            k_cache=k_cache,
-            v_cache=v_cache,
-            k_scale=k_scale,
-            v_scale=v_scale,
-            k_out=k_out,
-            v_out=v_out,
-            page_table=page_table,
-            seqlens=cache_seqlens,
-            cu_seqlens_q=cu_seqlens_q,
-            window_left=window_left,
-        )
+        if self._pruned_kv_layer(layer) is not None:
+            unpack_pruned_pages(
+                k_cache,
+                v_cache,
+                k_out,
+                v_out,
+                page_table,
+                cache_seqlens,
+                page_size=self.page_size,
+            )
+        else:
+            k_scale, v_scale = kv_layer.kv_scales()
+            mxfp8_dequant_paged(
+                k_cache=k_cache,
+                v_cache=v_cache,
+                k_scale=k_scale,
+                v_scale=v_scale,
+                k_out=k_out,
+                v_out=v_out,
+                page_table=page_table,
+                seqlens=cache_seqlens,
+                cu_seqlens_q=cu_seqlens_q,
+                window_left=window_left,
+            )
         return (
             paged_kv_view(
                 buf=k_out,
@@ -1841,6 +1866,11 @@ class FlashAttentionBackend(AttentionBackend):
         head_group_num: int = 1,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         key_cache, value_cache = self.kv_layers.read(layer.layer_id).kv()
+        if self._pruned_kv_layer(layer) is not None:
+            return (
+                paged_view(key_cache, self.page_size),
+                paged_view(value_cache, self.page_size),
+            )
         key_cache = paged_kv_view(
             key_cache, self.page_size, layer.tp_k_head_num, layer.head_dim
         )
@@ -2271,6 +2301,7 @@ class FlashAttentionBackend(AttentionBackend):
             window_size = (-1, -1)
 
         # Use Flash Attention for prefill
+        pruned_layer = None
         if not self.use_mla:
             # Do multi-head attention
             key_cache, value_cache = self.get_paged_mha_kv_cache(
@@ -2309,6 +2340,9 @@ class FlashAttentionBackend(AttentionBackend):
                     cu_seqlens_q=cu_seqlens_q,
                     window_left=window_size[0],
                 )
+                pruned_layer = self._pruned_kv_layer(layer)
+                if pruned_layer is not None:
+                    q = pruned_layer.rotate_query(q)
 
             target_verify_uses_decode_policy = (
                 ver == 4
@@ -2451,7 +2485,7 @@ class FlashAttentionBackend(AttentionBackend):
                             window_size[0] if window_size[0] >= 0 else None
                         ),
                         verify=True,
-                        **self._mxfp8_kv_scales(layer),
+                        **self._rel_bias_decode_kwargs(layer),
                     )
                 )
             else:
@@ -2553,6 +2587,8 @@ class FlashAttentionBackend(AttentionBackend):
                 )
             else:
                 o = result
+                if pruned_layer is not None:
+                    o = pruned_layer.restore_output(o)
         else:
             if (
                 forward_batch.attn_attend_prefix_cache is not None
@@ -3007,23 +3043,27 @@ class FlashAttentionBackend(AttentionBackend):
                         rel_bias_partials,
                     )
 
-                    result = rel_bias_decode_epilogue(
-                        *rel_bias_partials(
-                            q_reshaped,
-                            key_cache,
-                            value_cache,
-                            page_table,
-                            cache_seqlens,
-                            rel_bias,
-                            layer.scaling,
-                            _fa_out,
-                            window_size_left=(
-                                window_size[0] if window_size[0] >= 0 else None
-                            ),
-                            verify=False,
-                            **self._mxfp8_kv_scales(layer),
-                        )
+                    pruned_layer = self._pruned_kv_layer(layer)
+                    if pruned_layer is not None:
+                        q_reshaped = pruned_layer.rotate_query(q_reshaped)
+                    o_partials, *stats = rel_bias_partials(
+                        q_reshaped,
+                        key_cache,
+                        value_cache,
+                        page_table,
+                        cache_seqlens,
+                        rel_bias,
+                        layer.scaling,
+                        _fa_out,
+                        window_size_left=(
+                            window_size[0] if window_size[0] >= 0 else None
+                        ),
+                        verify=False,
+                        **self._rel_bias_decode_kwargs(layer),
                     )
+                    if pruned_layer is not None:
+                        o_partials = pruned_layer.restore_output(o_partials)
+                    result = rel_bias_decode_epilogue(o_partials, *stats)
                 else:
                     if self.mxfp8_via_bf16:
                         # FA4 would dequantize every sequence's whole context

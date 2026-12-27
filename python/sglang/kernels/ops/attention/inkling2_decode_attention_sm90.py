@@ -19,6 +19,7 @@ from sglang.kernels.ops.kvcache.mxfp8_dequant_paged import (
     mxfp8_dequant_rows,
     mxfp8_scale_words,
 )
+from sglang.kernels.ops.kvcache.qsa_pruned_rows import unpack_vectors
 
 MAX_SPLITS = 64
 
@@ -140,6 +141,21 @@ def _bias_tile(
 
 
 @triton.jit
+def _pruned_rows(Cache, row, mask, KEEP: tl.constexpr, D: tl.constexpr):
+    """BF16 vectors [len(row), D] of a pruned cache, zero where pruned (or masked)."""
+    x = unpack_vectors(Cache, row * (D // 8 + KEEP), mask, KEEP, D)
+    # The copy hides the 8-bit load from tl.dot, as in mxfp8_dequant_rows.
+    return tl.inline_asm_elementwise(
+        "mov.b32 $0, $1;",
+        "=r,r",
+        [x.to(tl.float32).to(tl.bfloat16)],
+        dtype=tl.bfloat16,
+        is_pure=False,
+        pack=2,
+    )
+
+
+@triton.jit
 def _decode_partials(
     Q,
     K,
@@ -177,6 +193,7 @@ def _decode_partials(
     INTERIOR: tl.constexpr,
     PREFETCH_BIAS: tl.constexpr,
     WIDE: tl.constexpr,
+    KEEP: tl.constexpr = 0,
 ):
     tl.extra.cuda.gdc_wait()
     tl.extra.cuda.gdc_launch_dependents()
@@ -270,7 +287,12 @@ def _decode_partials(
                 + hk * SK2
                 + d[None, :]
             )
-        k = tl.load(K + kv_offset, valid[:, None], other=0.0)
+        if KEEP > 0:
+            # PAGE is a multiple of BLOCK_N here too.
+            pruned_row = (page * PAGE + slot) * HEADS_K + hk
+            k = _pruned_rows(K, pruned_row, valid, KEEP, D)
+        else:
+            k = tl.load(K + kv_offset, valid[:, None], other=0.0)
         if MXFP8:
             # PAGE is a multiple of BLOCK_N: page is the tile's one page.
             scale_offset = page * SS0 + hk * SS1
@@ -294,7 +316,10 @@ def _decode_partials(
         alpha = tl.exp2((m - m_ref) * 1.4426950408889634)
         p = tl.exp2((s - m_ref[:, None]) * 1.4426950408889634)
         l = l * alpha + tl.sum(p, 1)
-        v = tl.load(V + kv_offset, valid[:, None], other=0.0)
+        if KEEP > 0:
+            v = _pruned_rows(V, pruned_row, valid, KEEP, D)
+        else:
+            v = tl.load(V + kv_offset, valid[:, None], other=0.0)
         if MXFP8:
             v = mxfp8_dequant_rows(v, VScale + scale_offset, slot, valid, D)
         acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
@@ -335,13 +360,15 @@ def decode_partials(
     window_size_left=None,
     k_scale=None,
     v_scale=None,
+    pruned=False,
 ):
     """q (tokens, heads_q, d) with tokens = batch * qlen, the last qlen positions
     of each sequence, attending causally; k/v cache (pages, page_size, heads_k, d);
     rel_bias (tokens, heads_q, rel_extent), indexed by query-key distance. Keys
     beyond the extent get bias 0, or are masked with a window. With k/v_scale, the
     cache is MXFP8: e4m3 data and the pool's interleaved UE8M0 scales
-    (pages, heads_k, 32, 4, d // 32), 128-token pages. Returns partials shaped
+    (pages, heads_k, 32, 4, d // 32), 128-token pages. With pruned, d is the bytes of an
+    inkling2_pruned_rows vector, and qlen must be 1. Returns partials shaped
     (splits, tokens, 1, heads_q[, d])."""
     tokens, heads_q, head_dim = q.shape
     batch = seqused_k.shape[0]
@@ -391,6 +418,14 @@ def decode_partials(
         assert k_words.stride() == v_words.stride()
     else:
         k_words = v_words = k_cache
+    keep_count = 0
+    if pruned:
+        assert not mxfp8 and qlen == 1 and page_size % block_n == 0
+        assert k_cache.is_contiguous() and v_cache.is_contiguous()
+        assert k_cache.shape == v_cache.shape
+        keep_count = k_cache.shape[3] - head_dim // 8
+        k_words = v_words = k_cache = k_cache.view(torch.uint8)
+        v_cache = v_cache.view(torch.uint8)
     interior, wide, prefetch = _verify_path(qlen, group, window_size_left, mxfp8)
     o = torch.empty(
         (splits, tokens, 1, heads_q, head_dim), dtype=torch.float32, device=q.device
@@ -434,6 +469,7 @@ def decode_partials(
         interior,
         prefetch,
         wide,
+        keep_count,
         num_warps=4,
         num_stages=2 if prefetch else num_stages,
         # 16-bit 64-row launches: 203-204 registers (212-217 uncapped), and up to 2.8%

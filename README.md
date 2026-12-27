@@ -41,6 +41,24 @@ Only the 10 sparse-attention layers have such rows. The other 30 layers keep a f
 
 Tests: `python -m pytest test/registered/kernels/ops/attention/qsa/test_qsa_pruned_rows.py`. They run on an SM90 GPU, or without a GPU in Triton's interpreter. No model weights have been loaded with this format yet.
 
+## Pruned KV Cache for Inkling 2
+
+The same flags cover Inkling 2 Mini on SM90 GPUs. A looped layer keeps separate rows for each pass, so Mini has 8 full-attention cache layers: 5, 11, 17, 23, 29, 35, 41 and 47. A key or value of one KV head has 128 values and keeps a quarter of the count, for example 64 at 256 survivors.
+
+- `--kv-cache-format mustafar`: the largest magnitudes, with `--kv-cache-survivors` as above.
+- `--kv-cache-format attune`: each key and value is rotated into a trained basis first, one per cache layer, KV head, and key or value. The profile sets how many values each layer keeps. It needs `--kv-cache-mask-profile` and `--kv-cache-mask-profile-sha256`. No profile has been trained for these models yet.
+
+| Full-attention cache of Mini, per token | Bytes |
+| --- | --- |
+| Native BF16, the default on H200 | 32,768 |
+| Native MXFP8 (`--kv-cache-dtype mxfp8`) | 16,896 |
+| 256 of 512 values kept | 10,240 |
+| 128 of 512 values kept | 6,144 |
+
+MXFP8 and both pruned formats also share a BF16 workspace of 4,096 bytes per token, which prefill unpacks into. The sliding-window layers are not pruned and stay native MXFP8, so use both formats with `--kv-cache-dtype mxfp8`. Decode reads the pruned rows in place. Speculative decoding, disaggregation and HiCache are not supported.
+
+Tests: `python -m pytest test/registered/kernels/ops/kvcache/test_inkling2_pruned_rows.py`. They run on an SM90 GPU, or without a GPU in Triton's interpreter. No model weights have been loaded with these formats yet.
+
 ## Get Started
 
 Pull the Docker image, which includes SGLang and its dependencies:

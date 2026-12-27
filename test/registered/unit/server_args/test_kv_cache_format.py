@@ -1,13 +1,19 @@
-"""Launch checks of ``--kv-cache-format mustafar``.
+"""Launch checks of ``--kv-cache-format mustafar`` and ``attune``.
 
 Author: Winston Cai.
 """
 
+import hashlib
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import torch
+
 from sglang.srt.remnant import config
+from sglang.srt.remnant.rotation import FORMAT
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -22,14 +28,42 @@ QWEN4 = dict(
     indexer_compress_ratio=4,
 )
 LAUNCH = dict(model_path="dummy", kv_cache_format="mustafar", kv_cache_dtype="fp8_e4m3")
+INKLING2 = dict(architectures=["Inkling2LoopForConditionalGeneration"])
+INKLING2_LAUNCH = dict(model=INKLING2, head_dim=128, kv_cache_dtype="mxfp8")
+KV_HEADS, FULL_LAYERS = 2, [5, 11, 29]
+
+
+def _write_profile(
+    path, *, layers=FULL_LAYERS, keep_count=128, heads=KV_HEADS, stretch=1.0
+):
+    """A profile of identity rotations; returns the launch arguments that name it."""
+    basis = torch.eye(128).expand(2, heads, 128, 128).clone()
+    mask = dict(
+        keep_count=keep_count,
+        encoder=basis,
+        decoder=basis * stretch,
+        bias=torch.zeros(2, heads, 128),
+    )
+    torch.save(dict(format=FORMAT, layers={layer: mask for layer in layers}), path)
+    return dict(
+        kv_cache_format="attune",
+        kv_cache_mask_profile=str(path),
+        kv_cache_mask_profile_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+    )
 
 
 class TestKVCacheFormat(CustomTestCase):
-    def validate(self, *, is_sm90=True, head_dim=256, model=QWEN4, **changes):
+    def validate(
+        self, *, is_sm90=True, head_dim=256, model=QWEN4, is_hybrid_swa=True, **changes
+    ):
         # Real arguments, so a flag that is renamed upstream fails here.
         args = ServerArgs(**(LAUNCH | changes))
         model_config = SimpleNamespace(
-            hf_config=SimpleNamespace(**model), head_dim=head_dim
+            hf_config=SimpleNamespace(**model),
+            head_dim=head_dim,
+            is_hybrid_swa=is_hybrid_swa,
+            full_attention_layer_ids=FULL_LAYERS,
+            get_total_num_kv_heads=lambda: KV_HEADS,
         )
         platform = SimpleNamespace(is_sm90=is_sm90)
         with patch.object(config, "get_platform", return_value=platform):
@@ -38,6 +72,10 @@ class TestKVCacheFormat(CustomTestCase):
     def test_supported_launches(self):
         for survivors in (64, 256, 448):
             self.validate(kv_cache_survivors=survivors)
+            self.validate(kv_cache_survivors=survivors, **INKLING2_LAUNCH)
+        with tempfile.TemporaryDirectory() as folder:
+            profile = _write_profile(Path(folder) / "profile.pt")
+            self.validate(**INKLING2_LAUNCH, **profile)
 
     def test_paths_that_would_misread_a_row_are_rejected(self):
         for changes, message in (
@@ -47,6 +85,11 @@ class TestKVCacheFormat(CustomTestCase):
             (dict(model={}), "no QSA indexer"),
             (dict(head_dim=128), "256 values"),
             (dict(kv_cache_dtype="auto"), "fp8_e4m3"),
+            (dict(kv_cache_format="attune"), "only Inkling 2"),
+            (INKLING2_LAUNCH | dict(kv_cache_dtype="auto"), "mxfp8"),
+            (INKLING2_LAUNCH | dict(head_dim=64), "128 values"),
+            (INKLING2_LAUNCH | dict(is_hybrid_swa=False), "own pool"),
+            (INKLING2_LAUNCH | dict(kv_cache_format="attune"), "kv-cache-mask-profile"),
             (dict(speculative_algorithm="EAGLE"), "speculative"),
             (dict(disaggregation_mode="prefill"), "disaggregation"),
             (dict(dcp_size=2), "dcp-size"),
@@ -58,6 +101,30 @@ class TestKVCacheFormat(CustomTestCase):
                 self.assertRaisesRegex(ValueError, message),
             ):
                 self.validate(**changes)
+
+    def test_unusable_mask_profiles_are_rejected(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "profile.pt"
+            for profile, changes, message in (
+                (
+                    {},
+                    dict(kv_cache_format="mustafar"),
+                    "needs --kv-cache-format attune",
+                ),
+                ({}, dict(kv_cache_mask_profile_sha256=None), "profile-sha256"),
+                ({}, dict(kv_cache_mask_profile_sha256="0" * 64), "hash"),
+                ({}, dict(kv_cache_mask_profile="/missing"), "No such file"),
+                (dict(layers=[5, 11]), {}, "covers cache layers"),
+                (dict(keep_count=100), {}, "count outside"),
+                (dict(heads=1), {}, "encoder is not FP32"),
+                (dict(stretch=1.01), {}, "not orthogonal"),
+            ):
+                launch = INKLING2_LAUNCH | _write_profile(path, **profile) | changes
+                with (
+                    self.subTest(profile=profile, changes=changes),
+                    self.assertRaisesRegex(ValueError, message),
+                ):
+                    self.validate(**launch)
 
 
 if __name__ == "__main__":

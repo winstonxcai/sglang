@@ -66,6 +66,8 @@ _TRITON_KERNELS = [
     ("mla_buffer", "get_mla_kv_buffer_triton"),
     ("dsa_quant_mxfp4", "set_mla_kv_buffer_mxfp4"),
     ("mxfp8_dequant_paged", "mxfp8_dequant_paged"),
+    ("inkling2_pruned_rows", "store_pruned_vectors"),
+    ("inkling2_pruned_rows", "unpack_pruned_pages"),
     ("qsa_pruned_rows", "store_pruned_rows"),
     ("qsa_pruned_rows", "unpack_pruned_rows"),
 ]

@@ -23,6 +23,41 @@ def row_bytes(keep_count: int) -> int:
 
 
 @triton.jit
+def keep_largest(
+    keys, KEEP: tl.constexpr, KEY_BITS: tl.constexpr, BLOCK_N: tl.constexpr
+):
+    """1 for the KEEP largest of each row's unique non-negative int32 keys, else 0."""
+    # The KEEP-th largest key, one bit at a time from the top.
+    threshold = tl.zeros([BLOCK_N], tl.int32)
+    for step in tl.static_range(KEY_BITS):
+        candidate = threshold | (1 << (KEY_BITS - 1 - step))
+        count = tl.sum((keys >= candidate[:, None]).to(tl.int32), axis=1)
+        threshold = tl.where(count >= KEEP, candidate, threshold)
+    return (keys >= threshold[:, None]).to(tl.int32)
+
+
+@triton.jit
+def store_vectors(
+    cache, base, codes, kept, mask, DIM: tl.constexpr, BLOCK_N: tl.constexpr
+):
+    """Write each row's bitmap and its kept codes from byte `base` on."""
+    dims = tl.arange(0, DIM)
+    rank = tl.cumsum(kept, axis=1) - 1
+    tl.store(
+        cache + base[:, None] + DIM // 8 + rank,
+        codes,
+        mask=mask[:, None] & (kept != 0),
+    )
+    grouped = tl.reshape(kept << (dims % 8)[None, :], [BLOCK_N, DIM // 8, 8])
+    bitmap = tl.sum(grouped, axis=2).to(tl.uint8)
+    tl.store(
+        cache + base[:, None] + tl.arange(0, DIM // 8)[None, :],
+        bitmap,
+        mask=mask[:, None],
+    )
+
+
+@triton.jit
 def _store_pruned_rows(
     values,
     codes,
@@ -51,14 +86,7 @@ def _store_pruned_rows(
     )
     # Unique keys, so exactly KEEP survive; the lowest coordinate wins a tie.
     keys = (bits.to(tl.int32) & 0x7FFF) * DIM + (DIM - 1 - dims[None, :])
-    # The KEEP-th largest key, one bit at a time from the top.
-    threshold = tl.zeros([BLOCK_N], tl.int32)
-    for step in tl.static_range(KEY_BITS):
-        candidate = threshold | (1 << (KEY_BITS - 1 - step))
-        count = tl.sum((keys >= candidate[:, None]).to(tl.int32), axis=1)
-        threshold = tl.where(count >= KEEP, candidate, threshold)
-    kept = (keys >= threshold[:, None]).to(tl.int32)
-    rank = tl.cumsum(kept, axis=1) - 1
+    kept = keep_largest(keys, KEEP, KEY_BITS, BLOCK_N)
 
     slot = tl.load(loc + row, mask=row_mask, other=0).to(tl.int64)
     base = (slot * HEADS + head) * (DIM // 8 + KEEP)
@@ -67,18 +95,7 @@ def _store_pruned_rows(
         mask=row_mask[:, None],
         other=0,
     )
-    tl.store(
-        cache + base[:, None] + DIM // 8 + rank,
-        code,
-        mask=row_mask[:, None] & (kept != 0),
-    )
-    grouped = tl.reshape(kept << (dims % 8)[None, :], [BLOCK_N, DIM // 8, 8])
-    bitmap = tl.sum(grouped, axis=2).to(tl.uint8)
-    tl.store(
-        cache + base[:, None] + tl.arange(0, DIM // 8)[None, :],
-        bitmap,
-        mask=row_mask[:, None],
-    )
+    store_vectors(cache, base, code, kept, row_mask, DIM, BLOCK_N)
 
 
 def store_pruned_rows(
@@ -117,7 +134,7 @@ def store_pruned_rows(
 
 
 @triton.jit
-def _unpack_vectors(cache, base, mask, KEEP: tl.constexpr, DIM: tl.constexpr):
+def unpack_vectors(cache, base, mask, KEEP: tl.constexpr, DIM: tl.constexpr):
     """E4M3 vectors [rows, DIM] that start at byte `base`; zero where pruned."""
     dims = tl.arange(0, DIM)
     bitmap = tl.load(
@@ -179,12 +196,12 @@ def _unpack_pruned_rows(
     out = ((start + col) * HEADS + head) * DIM
     tl.store(
         out_k + out[:, None] + dims[None, :],
-        _unpack_vectors(k, base, valid, KEEP, DIM).to(out_k.dtype.element_ty),
+        unpack_vectors(k, base, valid, KEEP, DIM).to(out_k.dtype.element_ty),
         mask=in_row[:, None],
     )
     tl.store(
         out_v + out[:, None] + dims[None, :],
-        _unpack_vectors(v, base, valid, KEEP, DIM).to(out_v.dtype.element_ty),
+        unpack_vectors(v, base, valid, KEEP, DIM).to(out_v.dtype.element_ty),
         mask=in_row[:, None],
     )
 
