@@ -27,6 +27,20 @@ SGLang is an open-source inference framework for large language, vision-language
 >
 > Go deep on inference, training, and AI hardware through technical talks, live demos, and hands-on workshops. Bring your deployment challenges and meet the engineers and researchers building the stack.
 
+## Pruned KV Cache for Qwen4
+
+This fork adds `--kv-cache-format mustafar` to SGLang v1.0.1 for Qwen4-35B-A3B on SM90 GPUs such as the H200. As in [Mustafar](https://arxiv.org/abs/2505.22913), a cache row keeps only its largest-magnitude values. `--kv-cache-survivors` sets how many of 512 stay: 256 by default, or any multiple of 64 from 64 to 448. A row is one KV head's key and value (256 values each), and half of the survivors are kept in each.
+
+| Cache, per token and attention layer | Bytes |
+| --- | --- |
+| Native BF16, the default on H200 | 2,048 |
+| Native FP8 (`--kv-cache-dtype fp8_e4m3`) | 1,024 |
+| Pruned, 256 survivors | 640 |
+
+Only the 10 sparse-attention layers have such rows. The other 30 layers keep a fixed-size state per request, which is unchanged. Prefill and decode unpack the rows they need and then run native's attention kernels. Use it with `--kv-cache-dtype fp8_e4m3` and without speculative decoding, disaggregation or HiCache. The launch checks are in `python/sglang/srt/remnant/config.py`.
+
+Tests: `python -m pytest test/registered/kernels/ops/attention/qsa/test_qsa_pruned_rows.py`. They run on an SM90 GPU, or without a GPU in Triton's interpreter. No model weights have been loaded with this format yet.
+
 ## Get Started
 
 Pull the Docker image, which includes SGLang and its dependencies:

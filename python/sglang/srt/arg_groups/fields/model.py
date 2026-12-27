@@ -316,6 +316,22 @@ class Model(msgspec.Struct):
             choices=["int8"],
         ),
     ] = None
+    kv_cache_format: A[
+        str,
+        Arg(
+            help="KV cache rows. Mustafar (arXiv 2505.22913) keeps only the largest "
+            "magnitudes of each row (Qwen4 with QSA, on SM90 GPUs).",
+            choices=["baseline", "mustafar"],
+        ),
+    ] = "baseline"
+    kv_cache_survivors: A[
+        int,
+        Arg(
+            help="Values of 512 that a Mustafar row keeps, 64 through 448 in steps of 64. "
+            "A Qwen4 row is one KV head's key and value, and half are kept in each. At 448 "
+            "it is as large as a baseline FP8 row."
+        ),
+    ] = 256
     qsa_indexer_dtype: A[
         str,
         Arg(

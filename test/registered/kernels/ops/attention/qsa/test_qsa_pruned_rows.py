@@ -1,0 +1,331 @@
+"""Pruned Qwen4 cache rows (`--kv-cache-format mustafar`): the kernels, and QSA over them.
+
+Every check compares with the same computation on dense tensors whose pruned coordinates are
+zero. Without a GPU our kernels run in Triton's interpreter on smaller inputs, and native's
+attention, which the interpreter does not reproduce, is replaced by the reference.
+
+Author: Winston Cai.
+"""
+
+import os
+import sys
+from functools import partial
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+GPU = torch.cuda.is_available()
+if not GPU:
+    os.environ["TRITON_INTERPRET"] = "1"  # read when a kernel is defined
+
+from sglang.kernels.ops.kvcache.qsa_pruned_rows import (
+    BITMAP_BYTES,
+    HEAD_DIM,
+    row_bytes,
+    store_pruned_rows,
+    unpack_pruned_rows,
+)
+from sglang.srt.layers.attention import qwen_sparse_attn_backend as qsa_backend_module
+from sglang.srt.layers.attention.qwen_sparse_attn_backend import QwenSparseAttnBackend
+from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.remnant.qwen4 import PrunedMHATokenToKVPool
+from sglang.srt.utils import is_sm90_supported
+from sglang.test.ci.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+
+pytestmark = pytest.mark.skipif(
+    GPU and not is_sm90_supported(), reason="the format is supported on SM90 only"
+)
+
+DEVICE = "cuda" if GPU else "cpu"
+Q_HEADS, KV_HEADS = 16, 2
+TOPK = 2051 if GPU else 19
+CONTEXTS = [7, 2051, 2052, 9000] if GPU else [7, 19, 40]
+POOL_SLOTS = 1 << 15 if GPU else 256
+LAYER = SimpleNamespace(
+    layer_id=3, tp_q_head_num=Q_HEADS, head_dim=HEAD_DIM, scaling=HEAD_DIM**-0.5
+)
+
+
+class _FakeCudaTensor(torch.Tensor):
+    """A CPU tensor that takes the backend's CUDA branches."""
+
+    is_cuda = True
+
+
+def _rows(count, seed):
+    gen = torch.Generator().manual_seed(seed)
+    return torch.randn(count, KV_HEADS, HEAD_DIM, generator=gen).bfloat16().to(DEVICE)
+
+
+def _prune(rows, keep):
+    """Keep the largest magnitudes, the lowest coordinate first on a tie, in FP8."""
+    order = rows.float().abs().sort(dim=-1, descending=True, stable=True).indices
+    mask = torch.zeros_like(rows, dtype=torch.bool).scatter(-1, order[..., :keep], True)
+    return torch.where(mask, rows.to(torch.float8_e4m3fn).float(), 0.0), mask
+
+
+@pytest.mark.parametrize("keep", [32, 128, 224])
+def test_rows_round_trip(keep):
+    count = 5000 if GPU else 37
+    k, v = _rows(count, 1), _rows(count, 2)
+    k[3] = 0
+    k[4] = k[4].sign()  # all magnitudes tie
+    slots = torch.randperm(count + 9, device=DEVICE)[:count]
+    caches = [
+        torch.zeros(
+            count + 9,
+            KV_HEADS,
+            row_bytes(keep),
+            dtype=torch.float8_e4m3fn,
+            device=DEVICE,
+        )
+        for _ in range(2)
+    ]
+    for rows, cache in zip((k, v), caches):
+        store_pruned_rows(rows, slots, cache)
+    (want_k, mask), (want_v, _) = _prune(k, keep), _prune(v, keep)
+
+    bitmap = caches[0].view(torch.uint8)[slots][..., :BITMAP_BYTES]
+    dims = torch.arange(HEAD_DIM, device=DEVICE)
+    assert torch.equal((bitmap[..., dims // 8] >> (dims % 8) & 1).bool(), mask)
+
+    # Two requests, in rows 2 and 1 of the slot table, whole and then by position.
+    lengths = torch.tensor([20, count - 20], dtype=torch.int32, device=DEVICE)
+    table = torch.zeros(3, count, dtype=torch.int32, device=DEVICE)
+    table[2, :20], table[1, : count - 20] = slots[:20], slots[20:]
+    table_rows = torch.tensor([2, 1], device=DEVICE)
+    out = [torch.ones_like(k).to(torch.float8_e4m3fn) for _ in range(2)]
+    starts = torch.tensor([0, 20, count], dtype=torch.int32, device=DEVICE)
+    unpack_pruned_rows(
+        *caches, table, table_rows, lengths, starts, *out, max_count=count - 20
+    )
+    assert torch.equal(out[0].float(), want_k) and torch.equal(out[1].float(), want_v)
+
+    positions = torch.full((2, 21), -1, dtype=torch.int32, device=DEVICE)
+    positions[0, :3] = torch.tensor([19, 0, 7])
+    positions[1, :16] = torch.arange(16, device=DEVICE).flip(0)
+    starts = torch.tensor([0, 3, 19], dtype=torch.int32, device=DEVICE)
+    out = [torch.ones_like(k[:25]) for _ in range(2)]
+    unpack_pruned_rows(
+        *caches,
+        table,
+        table_rows,
+        lengths,
+        starts,
+        *out,
+        max_count=21,
+        indices=positions,
+    )
+    chosen = torch.tensor([19, 0, 7, *range(35, 19, -1)], device=DEVICE)
+    for got, want in zip(out, (want_k, want_v)):
+        assert torch.equal(got[:19].float(), want[chosen])
+        assert (got[19:] == 1).all()  # nothing is written past the last request
+
+
+def _fake_flash_attn(q, k, v, cu_seqlens_q, cu_seqlens_k, softmax_scale, **_):
+    out = []
+    for row, (start, end) in enumerate(zip(cu_seqlens_k[:-1], cu_seqlens_k[1:])):
+        out.append(_attend(q[row], k[start:end], v[start:end], softmax_scale))
+    return torch.stack(out).to(q.dtype)
+
+
+def _fake_prefill(q, k, v, indices, cu_q, cu_k, lengths, scale):
+    out = []
+    for row in range(q.shape[0]):
+        request = int((cu_q[1:] <= row).sum())
+        chosen = indices[row][indices[row] >= 0].long()
+        assert (chosen < lengths[request]).all()
+        chosen += cu_k[request]
+        out.append(_attend(q[row], k[chosen], v[chosen], scale))
+    return torch.stack(out).to(q.dtype)
+
+
+def _attend(q, k, v, scale):
+    group = Q_HEADS // KV_HEADS
+    k, v = (x.float().repeat_interleave(group, dim=1) for x in (k, v))
+    scores = torch.einsum("hd,nhd->hn", q.float(), k) * scale
+    return torch.einsum("hn,nhd->hd", scores.softmax(-1), v)
+
+
+class _Case:
+    """A backend on a pruned pool, and dense copies of what each request should read."""
+
+    def __init__(self, monkeypatch, survivors, graph_rows=0):
+        if not GPU:
+            monkeypatch.setattr(
+                qsa_backend_module,
+                "_resolve_flash_attn_varlen_func",
+                lambda: _fake_flash_attn,
+            )
+            monkeypatch.setattr(
+                qsa_backend_module, "sparse_gqa_fwd_interface_triton_ck", _fake_prefill
+            )
+        self.keep = survivors // 2
+        self.pool = HybridLinearKVPool(
+            size=POOL_SLOTS - 64,
+            dtype=torch.float8_e4m3fn,
+            page_size=64,
+            head_num=KV_HEADS,
+            head_dim=HEAD_DIM,
+            full_attention_layer_ids=[LAYER.layer_id, 7],
+            device=DEVICE,
+            mamba_pool=SimpleNamespace(),
+            full_kv_pool_class=partial(PrunedMHATokenToKVPool, survivors=survivors),
+        )
+        slots = torch.randperm(POOL_SLOTS - 64) + 64
+        self.table = torch.zeros(9, max(CONTEXTS), dtype=torch.int32, device=DEVICE)
+        for request, context in enumerate(CONTEXTS):
+            self.table[request + 1, :context], slots = slots[:context], slots[context:]
+        self.backend = QwenSparseAttnBackend(
+            SimpleNamespace(
+                token_to_kv_pool=self.pool,
+                req_to_token_pool=SimpleNamespace(req_to_token=self.table),
+            )
+        )
+        self.backend._cuda_graph_max_tokens = graph_rows
+        self.k = [_rows(c, 10 + i) for i, c in enumerate(CONTEXTS)]
+        self.v = [_rows(c, 20 + i) for i, c in enumerate(CONTEXTS)]
+
+    def query(self, rows):
+        q = _rows(rows * Q_HEADS // KV_HEADS, 5).view(rows, Q_HEADS, HEAD_DIM) * 4
+        return q if GPU else q.as_subclass(_FakeCudaTensor)
+
+    def slots(self, spans):
+        return torch.cat([self.table[r + 1, a:b] for r, (a, b) in enumerate(spans)])
+
+    def batch(self, spans, **fields):
+        """The tokens `spans[r]` of every request r, as one forward batch."""
+        new = [b - a for a, b in spans]
+        return SimpleNamespace(
+            out_cache_loc=self.slots(spans),
+            extend_seq_lens=torch.tensor(new, device=DEVICE),
+            extend_seq_lens_cpu=new,
+            seq_lens_cpu=[b for _, b in spans],
+            req_pool_indices=torch.arange(1, len(spans) + 1, device=DEVICE),
+            **fields,
+        )
+
+    def new_kv(self, spans):
+        return (
+            torch.cat([x[r][a:b] for r, (a, b) in enumerate(spans)]).flatten(1)
+            for x in (self.k, self.v)
+        )
+
+    def expected(self, q, selection, requests):
+        out = []
+        for row, request in enumerate(requests):
+            chosen = selection[row][selection[row] >= 0].long()
+            k, v = (_prune(x[request][chosen], self.keep)[0] for x in (self.k, self.v))
+            out.append(_attend(q[row], k, v, LAYER.scaling))
+        return torch.stack(out)
+
+
+def _select(lengths):
+    """Up to TOPK positions below each query's length, then -1."""
+    gen = torch.Generator().manual_seed(6)
+    rows = torch.full((len(lengths), TOPK), -1, dtype=torch.int32)
+    for row, length in zip(rows, lengths):
+        chosen = torch.randperm(length, generator=gen)[:TOPK].sort().values
+        row[: chosen.numel()] = chosen
+    return rows.to(DEVICE)
+
+
+def _check(out, want):
+    torch.testing.assert_close(
+        out.as_subclass(torch.Tensor).float().view_as(want), want, atol=5e-3, rtol=2e-2
+    )
+
+
+@pytest.mark.parametrize("survivors", [64, 256, 448])
+def test_prefill_reads_pruned_context(monkeypatch, survivors):
+    """A first chunk attends to its own pruned rows, a second one to the prefix's too."""
+    case = _Case(monkeypatch, survivors)
+    ends = [(0, c * 2 // 3, c) for c in CONTEXTS]
+    for spans in ([e[:2] for e in ends], [e[1:] for e in ends]):
+        # A few hundred queries a request at most: the reference is a loop.
+        queries = [(r, p) for r, (a, b) in enumerate(spans) for p in range(a, b)]
+        selection = _select([p + 1 for _, p in queries])
+        q = case.query(len(queries))
+        out = case.backend.forward_extend(
+            q.flatten(1),
+            *case.new_kv(spans),
+            LAYER,
+            case.batch(spans, forward_mode=ForwardMode.EXTEND),
+            topk_indices=selection,
+        )
+        picked = torch.arange(0, len(queries), max(1, len(queries) // 200))
+        want = case.expected(
+            q.as_subclass(torch.Tensor)[picked],
+            selection[picked],
+            [queries[i][0] for i in picked],
+        )
+        _check(out[picked], want)
+
+
+def _decode_metadata(rows, in_graph=False):
+    return SimpleNamespace(
+        sequence_lengths=torch.tensor(CONTEXTS, dtype=torch.int32, device=DEVICE),
+        row_req_pool_indices=None,
+        is_cuda_graph=in_graph,
+        topk_valid_counts=torch.zeros(rows, dtype=torch.int32, device=DEVICE),
+        fa2_cu_seqlens_k=torch.zeros(rows + 1, dtype=torch.int32, device=DEVICE),
+        fa2_cu_seqlens_q=torch.arange(rows + 1, dtype=torch.int32, device=DEVICE),
+    )
+
+
+def _fill(case, layer_id=LAYER.layer_id):
+    spans = [(0, c) for c in CONTEXTS]
+    layer = SimpleNamespace(layer_id=layer_id)
+    case.pool.set_kv_buffer(layer, case.slots(spans), *case.new_kv(spans))
+
+
+@pytest.mark.parametrize("survivors", [64, 256, 448])
+def test_decode_reads_pruned_context(monkeypatch, survivors):
+    case = _Case(monkeypatch, survivors)
+    _fill(case)
+    rows = len(CONTEXTS)
+    spans = [(c - 1, c) for c in CONTEXTS]
+    for x in (case.k, case.v):  # the step's own token is written before it is read
+        for request in range(rows):
+            x[request][-1] = -x[request][-1]
+    selection, q = _select(CONTEXTS), case.query(rows)
+    case.backend.forward_metadata = _decode_metadata(rows)
+    out = case.backend.forward_decode(
+        q.flatten(1),
+        *case.new_kv(spans),
+        LAYER,
+        case.batch(spans, forward_mode=ForwardMode.DECODE),
+        topk_indices=selection,
+    )
+    _check(out, case.expected(q.as_subclass(torch.Tensor), selection, range(rows)))
+
+
+@pytest.mark.skipif(not GPU, reason="needs CUDA graphs")
+def test_decode_graph_replay(monkeypatch):
+    """A captured step must read the pool, positions and query of each replay."""
+    rows = len(CONTEXTS)
+    case = _Case(monkeypatch, 256, graph_rows=rows)
+    selection, q = _select(CONTEXTS), case.query(rows)
+    case.backend.forward_metadata = _decode_metadata(rows, in_graph=True)
+    batch = case.batch([(c - 1, c) for c in CONTEXTS])
+    run = partial(
+        case.backend._forward_paged_attention, q, LAYER, batch, topk_indices=selection
+    )
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = run()
+    _fill(case)
+    q.neg_()
+    selection.copy_(torch.where(selection >= 0, selection.flip(0) % 5, -1))
+    graph.replay()
+    torch.cuda.synchronize()
+    _check(out, case.expected(q, selection, range(rows)))
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__]))
