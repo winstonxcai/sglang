@@ -128,6 +128,39 @@ def test_rows_round_trip(keep):
         assert (got[19:] == 1).all()  # nothing is written past the last request
 
 
+@pytest.mark.skipif(not GPU, reason="a limit of CUDA's launch grid")
+def test_unpacks_the_longest_context():
+    """1,048,576 tokens, the longest context served, are 65,536 blocks of columns."""
+    length, slots = 1 << 20, 1024
+    rows = _rows(slots, 3)
+    cache = torch.zeros(
+        slots, KV_HEADS, row_bytes(128), dtype=torch.float8_e4m3fn, device=DEVICE
+    )
+    store_pruned_rows(rows, torch.arange(slots, device=DEVICE), cache)
+    table = (torch.arange(length, dtype=torch.int32, device=DEVICE) % slots)[None]
+    lengths = torch.tensor([length], dtype=torch.int32, device=DEVICE)
+    out = [
+        torch.zeros(
+            length, KV_HEADS, HEAD_DIM, dtype=torch.float8_e4m3fn, device=DEVICE
+        )
+        for _ in range(2)
+    ]
+    unpack_pruned_rows(
+        cache,
+        cache,
+        table,
+        torch.zeros(1, dtype=torch.int64, device=DEVICE),
+        lengths,
+        F.pad(lengths, (1, 0)),
+        *out,
+        max_count=length,
+    )
+    want = _prune(rows, 128)[0]
+    for got in out:
+        for part in got.split(slots * 128):
+            assert (part.float().view(-1, *want.shape) == want).all()
+
+
 def _fake_flash_attn(q, k, v, cu_seqlens_q, cu_seqlens_k, softmax_scale, **_):
     out = []
     for row, (start, end) in enumerate(zip(cu_seqlens_k[:-1], cu_seqlens_k[1:])):

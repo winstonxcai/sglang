@@ -153,13 +153,13 @@ def _unpack_pruned_rows(
     BLOCK_N: tl.constexpr,
     SELECTED: tl.constexpr,
 ):
-    request = tl.program_id(0)
+    request = tl.program_id(2)
     head = tl.program_id(1)
-    col = tl.program_id(2) * BLOCK_N + tl.arange(0, BLOCK_N)
+    col = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
     dims = tl.arange(0, DIM)
     start = tl.load(starts + request).to(tl.int64)
     count = tl.load(starts + request + 1).to(tl.int64) - start
-    if tl.program_id(2) * BLOCK_N >= count:
+    if tl.program_id(0) * BLOCK_N >= count:
         return
     if SELECTED:
         position = tl.load(
@@ -221,7 +221,9 @@ def unpack_pruned_rows(
     if requests == 0 or max_count == 0:
         return
     block_n = 16
-    _unpack_pruned_rows[(requests, heads, triton.cdiv(max_count, block_n))](
+    # Columns go first: CUDA allows 65,535 blocks in the other two grid dimensions, and a
+    # 1,048,576-token context needs 65,536.
+    _unpack_pruned_rows[(triton.cdiv(max_count, block_n), heads, requests)](
         k.view(torch.uint8),
         v.view(torch.uint8),
         slot_table,
