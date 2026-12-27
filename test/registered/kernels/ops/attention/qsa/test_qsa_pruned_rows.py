@@ -76,7 +76,7 @@ def test_rows_round_trip(keep):
     k, v = _rows(count, 1), _rows(count, 2)
     k[3] = 0
     k[4] = k[4].sign()  # all magnitudes tie
-    slots = torch.randperm(count + 9, device=DEVICE)[:count]
+    slots = torch.randperm(count + 8, device=DEVICE)[:count] + 1
     caches = [
         torch.zeros(
             count + 9,
@@ -128,16 +128,28 @@ def test_rows_round_trip(keep):
         assert (got[19:] == 1).all()  # nothing is written past the last request
 
 
+def test_padding_rows_are_not_stored():
+    """Every padding row of a CUDA graph has slot 0. Two of them written at once left a bitmap with
+    too many bits, whose reader took the next vector's bitmap for codes, among them NaN."""
+    cache = torch.zeros(
+        3, KV_HEADS, row_bytes(128), dtype=torch.float8_e4m3fn, device=DEVICE
+    )
+    rows = _rows(3, 4)
+    store_pruned_rows(rows, torch.tensor([0, 2, 0], device=DEVICE), cache)
+    assert not cache.view(torch.uint8)[:2].any()
+    assert cache.view(torch.uint8)[2].any(-1).all()
+
+
 @pytest.mark.skipif(not GPU, reason="a limit of CUDA's launch grid")
 def test_unpacks_the_longest_context():
     """1,048,576 tokens, the longest context served, are 65,536 blocks of columns."""
     length, slots = 1 << 20, 1024
     rows = _rows(slots, 3)
     cache = torch.zeros(
-        slots, KV_HEADS, row_bytes(128), dtype=torch.float8_e4m3fn, device=DEVICE
+        slots + 1, KV_HEADS, row_bytes(128), dtype=torch.float8_e4m3fn, device=DEVICE
     )
-    store_pruned_rows(rows, torch.arange(slots, device=DEVICE), cache)
-    table = (torch.arange(length, dtype=torch.int32, device=DEVICE) % slots)[None]
+    store_pruned_rows(rows, torch.arange(slots, device=DEVICE) + 1, cache)
+    table = (torch.arange(length, dtype=torch.int32, device=DEVICE) % slots + 1)[None]
     lengths = torch.tensor([length], dtype=torch.int32, device=DEVICE)
     out = [
         torch.zeros(
