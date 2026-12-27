@@ -11,11 +11,7 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.ops.kvcache.qsa_pruned_rows import (
-    keep_largest,
-    store_vectors,
-    unpack_vectors,
-)
+from sglang.kernels.ops.kvcache.qsa_pruned_rows import keep_largest, store_vectors
 
 HEAD_DIM = 128
 BITMAP_BYTES = HEAD_DIM // 8
@@ -134,6 +130,45 @@ def store_pruned_vectors(
 
 
 @triton.jit
+def _expand_codes(words, base, KEEP: tl.constexpr, DIM: tl.constexpr):
+    """Four E4M3 codes per int32 [rows, DIM // 4], zero where pruned, of the vectors that
+    start at int32 `base` of `words`."""
+    group = tl.arange(0, DIM // 4)[None, :]
+    # The group's bitmap word, and the number of codes kept in the words before it.
+    bitmap = tl.load(words + base)[:, None]
+    rank = tl.zeros([base.shape[0], DIM // 4], tl.int32)
+    before = tl.extra.cuda.libdevice.popc(bitmap)
+    for i in tl.static_range(1, DIM // 32):
+        word = tl.load(words + base + i)[:, None]
+        rank += tl.where(group >= 8 * i, before, 0)
+        before = tl.extra.cuda.libdevice.popc(word)
+        bitmap = tl.where(group >= 8 * i, word, bitmap)
+    shift = group % 8 * 4
+    rank += tl.extra.cuda.libdevice.popc(bitmap & ((1 << shift) - 1))
+    kept = (bitmap >> shift) & 0xF
+    # Their codes lie in two words. The last one also stands in for those past the vector.
+    at = words + base[:, None] + DIM // 32
+    low = tl.load(at + tl.minimum(rank // 4, KEEP // 4 - 1))
+    high = tl.load(at + tl.minimum(rank // 4 + 1, KEEP // 4 - 1))
+    # Bit i of `kept` in hexadecimal digit i, then each digit's count of lower bits.
+    digits = (kept | (kept << 6)) & 0x303
+    digits = (digits | (digits << 3)) & 0x1111
+    source = (digits * 0x1110 & 0xFFFF) + rank % 4 * 0x1111
+    codes = tl.extra.cuda.libdevice.byte_perm(low, high, source)
+    return codes & ((kept * 0x204081 & 0x1010101) * 0xFF)
+
+
+@triton.jit
+def read_vectors(words, base, KEEP: tl.constexpr, DIM: tl.constexpr):
+    """BF16 vectors [rows, DIM] that start at int32 `base` of `words`; zero where pruned."""
+    codes = _expand_codes(words, base, KEEP, DIM)
+    # Each code's sign and magnitude where FP32 has them; 2 ** 120 corrects the exponent.
+    bits = codes[:, :, None] << (24 - 8 * tl.arange(0, 4))[None, None, :]
+    x = ((bits >> 4) & -0x78100000).to(tl.float32, bitcast=True) * 2.0**120
+    return tl.reshape(x, [base.shape[0], DIM]).to(tl.bfloat16)
+
+
+@triton.jit
 def _unpack_pruned_pages(
     k,
     v,
@@ -152,18 +187,15 @@ def _unpack_pruned_pages(
     head = tl.program_id(0) % HEADS
     pages = tl.cdiv(tl.load(lengths + request), PAGE)
     dims = tl.arange(0, DIM)
-    every_row = tl.arange(0, BLOCK_N) >= 0
     for index in range(tl.program_id(1), pages, tl.num_programs(1)):
         page = tl.load(page_table + request.to(tl.int64) * table_stride + index)
         for block in tl.static_range(PAGE // BLOCK_N):
             slot = page.to(tl.int64) * PAGE + block * BLOCK_N + tl.arange(0, BLOCK_N)
             vector = slot * HEADS + head
-            base = vector * (DIM // 8 + KEEP)
+            base = vector * ((DIM // 8 + KEEP) // 4)
             out = vector[:, None] * DIM + dims[None, :]
-            x = unpack_vectors(k, base, every_row, KEEP, DIM)
-            tl.store(out_k + out, x.to(tl.float32).to(tl.bfloat16))
-            x = unpack_vectors(v, base, every_row, KEEP, DIM)
-            tl.store(out_v + out, x.to(tl.float32).to(tl.bfloat16))
+            tl.store(out_k + out, read_vectors(k, base, KEEP, DIM))
+            tl.store(out_v + out, read_vectors(v, base, KEEP, DIM))
 
 
 def unpack_pruned_pages(
@@ -197,8 +229,8 @@ def unpack_pruned_pages(
     programs = triton.cdiv(4 * sms, requests * heads)
     programs = max(1, min(page_table.shape[1], programs))
     _unpack_pruned_pages[(requests * heads, programs)](
-        k.view(torch.uint8),
-        v.view(torch.uint8),
+        k.view(torch.int32),
+        v.view(torch.int32),
         out_k,
         out_v,
         page_table,

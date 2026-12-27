@@ -14,14 +14,15 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.arch import current_arch
+from sglang.kernels.ops.kvcache.inkling2_pruned_rows import read_vectors
 from sglang.kernels.ops.kvcache.mxfp8_dequant_paged import (
     MXFP8_PAGE,
     mxfp8_dequant_rows,
     mxfp8_scale_words,
 )
-from sglang.kernels.ops.kvcache.qsa_pruned_rows import unpack_vectors
 
 MAX_SPLITS = 64
+PRUNED_BLOCK_N = 64  # 128 rows of a pruned cache spill registers
 
 
 def _sm12x_swa_launch_config(
@@ -141,14 +142,14 @@ def _bias_tile(
 
 
 @triton.jit
-def _pruned_rows(Cache, row, mask, KEEP: tl.constexpr, D: tl.constexpr):
-    """BF16 vectors [len(row), D] of a pruned cache, zero where pruned (or masked)."""
-    x = unpack_vectors(Cache, row * (D // 8 + KEEP), mask, KEEP, D)
+def _pruned_rows(Cache, row, KEEP: tl.constexpr, D: tl.constexpr):
+    """BF16 vectors [len(row), D] of a pruned cache, zero where pruned."""
+    x = read_vectors(Cache, row * ((D // 8 + KEEP) // 4), KEEP, D)
     # The copy hides the 8-bit load from tl.dot, as in mxfp8_dequant_rows.
     return tl.inline_asm_elementwise(
         "mov.b32 $0, $1;",
         "=r,r",
-        [x.to(tl.float32).to(tl.bfloat16)],
+        [x],
         dtype=tl.bfloat16,
         is_pure=False,
         pack=2,
@@ -288,9 +289,10 @@ def _decode_partials(
                 + d[None, :]
             )
         if KEEP > 0:
-            # PAGE is a multiple of BLOCK_N here too.
+            # PAGE is a multiple of BLOCK_N here too: rows past the end are in this page, so
+            # they can be read, and their scores are masked below.
             pruned_row = (page * PAGE + slot) * HEADS_K + hk
-            k = _pruned_rows(K, pruned_row, valid, KEEP, D)
+            k = _pruned_rows(K, pruned_row, KEEP, D)
         else:
             k = tl.load(K + kv_offset, valid[:, None], other=0.0)
         if MXFP8:
@@ -317,7 +319,7 @@ def _decode_partials(
         p = tl.exp2((s - m_ref[:, None]) * 1.4426950408889634)
         l = l * alpha + tl.sum(p, 1)
         if KEEP > 0:
-            v = _pruned_rows(V, pruned_row, valid, KEEP, D)
+            v = _pruned_rows(V, pruned_row, KEEP, D)
         else:
             v = tl.load(V + kv_offset, valid[:, None], other=0.0)
         if MXFP8:
@@ -405,6 +407,8 @@ def decode_partials(
         block_n = 128 if qlen == 1 and span >= 128 * max_splits else 32
         splits = min(triton.cdiv(span, block_n), max_splits)
         num_stages = 2 if qlen == 1 else 3
+        if pruned:
+            block_n = PRUNED_BLOCK_N
     mxfp8 = k_scale is not None
     if mxfp8:
         assert v_scale is not None and page_size == MXFP8_PAGE
@@ -424,8 +428,8 @@ def decode_partials(
         assert k_cache.is_contiguous() and v_cache.is_contiguous()
         assert k_cache.shape == v_cache.shape
         keep_count = k_cache.shape[3] - head_dim // 8
-        k_words = v_words = k_cache = k_cache.view(torch.uint8)
-        v_cache = v_cache.view(torch.uint8)
+        k_words = v_words = k_cache = k_cache.view(torch.int32)
+        v_cache = v_cache.view(torch.int32)
     interior, wide, prefetch = _verify_path(qlen, group, window_size_left, mxfp8)
     o = torch.empty(
         (splits, tokens, 1, heads_q, head_dim), dtype=torch.float32, device=q.device

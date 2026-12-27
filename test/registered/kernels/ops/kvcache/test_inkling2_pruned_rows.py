@@ -13,6 +13,7 @@ import sys
 from functools import partial
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
@@ -25,7 +26,7 @@ from sglang.test.test_utils import maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()
 
 import triton.language as tl
-from triton.runtime.interpreter import interpreter_builder
+from triton.runtime.interpreter import TensorHandle, interpreter_builder
 
 from sglang.kernels.ops.attention import inkling2_decode_attention_sm90 as sm90_attn
 from sglang.kernels.ops.kvcache.inkling2_pruned_rows import (
@@ -63,7 +64,8 @@ LENGTHS = [2900, 1537, 130, 128, 1] if GPU else [300, 128, 1]
 @pytest.fixture(autouse=True)
 def _interpret_decode(monkeypatch):
     """Stand in for what the interpreter lacks: inline assembly (decode has only a plain copy),
-    dependent launch, and a dot of BF16 operands, which it keeps as bit patterns."""
+    CUDA's bit functions, dependent launch, and a dot of BF16 operands, which it keeps as bit
+    patterns."""
     if GPU:
         return
     arch = SimpleNamespace(num_sms=6)
@@ -71,6 +73,8 @@ def _interpret_decode(monkeypatch):
     monkeypatch.setattr(tl, "inline_asm_elementwise", lambda *args, **_: args[2][0])
     for name in ("gdc_wait", "gdc_launch_dependents"):
         monkeypatch.setattr(tl.extra.cuda, name, lambda: None)
+    monkeypatch.setattr(tl.extra.cuda.libdevice, "popc", _popc)
+    monkeypatch.setattr(tl.extra.cuda.libdevice, "byte_perm", _byte_perm)
     native_dot = interpreter_builder.create_dot
 
     def dot(a, b, *args):
@@ -79,6 +83,23 @@ def _interpret_decode(monkeypatch):
         return native_dot(a, b, *args)
 
     monkeypatch.setattr(interpreter_builder, "create_dot", dot)
+
+
+def _int32(data, like):
+    return tl.tensor(TensorHandle(data.astype(np.int32), like.dtype.scalar), like.type)
+
+
+def _popc(x):
+    return _int32(np.bitwise_count(x.handle.data.astype(np.uint32)), x)
+
+
+def _byte_perm(low, high, selector):
+    low, high = (x.handle.data.astype(np.uint32).astype(np.uint64) for x in (low, high))
+    source, out = low | high << np.uint64(32), 0
+    for i in range(4):
+        byte = (selector.handle.data >> 4 * i & 7).astype(np.uint64)
+        out |= (source >> np.uint64(8) * byte & np.uint64(0xFF)) << np.uint64(8 * i)
+    return _int32(out.astype(np.uint32), selector)
 
 
 def _vectors(rows, seed):
