@@ -218,7 +218,7 @@ class _Case:
 
     def new_kv(self, spans):
         return (
-            torch.cat([x[r][a:b] for r, (a, b) in enumerate(spans)]).flatten(1)
+            torch.cat([x[r][a:b] for r, (a, b) in enumerate(spans)])
             for x in (self.k, self.v)
         )
 
