@@ -290,7 +290,8 @@ def test_prefill_reads_pruned_context(monkeypatch, survivors):
             [queries[i][0] for i in picked],
         )
         if GPU:
-            assert torch.equal(out, _native_prefill(case, q, selection, spans))
+            native = _native_prefill(case, q, selection, spans)
+            assert torch.equal(out.view_as(native), native)
             error = (out[picked].float().view_as(want) - want).norm() / want.norm()
             assert error < 1e-2  # measured on an H200: 4e-3
         else:
