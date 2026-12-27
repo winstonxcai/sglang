@@ -66,7 +66,7 @@ from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MHATokenToKVPoo
 from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.remnant.qwen4 import is_pruned, unpack_contexts
+from sglang.srt.remnant.qwen4 import is_pruned, prefill_from_pruned
 from sglang.srt.runtime_context import get_parallel, get_spec, get_stream
 from sglang.srt.utils import (
     is_gfx95_supported,
@@ -1974,29 +1974,31 @@ class QwenSparseAttnBackend(AttentionBackend):
         else:
             k_cache, v_cache, kv_scales = fp4_kv
         if pruned:
-            packed_k, packed_v = unpack_contexts(
+            output = prefill_from_pruned(
+                q,
                 k_cache,
                 v_cache,
                 req_to_token,
                 req_indices,
-                sequence_lens_tensor,
-                cu_seqlens_k,
-                total=sum(sequence_lens),
-                max_length=max_seqlen,
+                topk_indices,
+                extend_lens,
+                sequence_lens,
+                layer.scaling,
+                sparse_gqa_fwd_interface_triton_ck,
             )
-        else:
-            packed_k, packed_v = pack_qsa_prefill_kv(
-                k=k_cache,
-                v=v_cache,
-                req_to_token=req_to_token,
-                req_indices=req_indices,
-                cu_k=cu_seqlens_k,
-                total_k=sum(sequence_lens),
-                max_k=max_seqlen,
-                output_dtype=q.dtype,
-                k_scales=kv_scales[0],
-                v_scales=kv_scales[1],
-            )
+            return self._pad_extend_output(output, num_output_rows)
+        packed_k, packed_v = pack_qsa_prefill_kv(
+            k=k_cache,
+            v=v_cache,
+            req_to_token=req_to_token,
+            req_indices=req_indices,
+            cu_k=cu_seqlens_k,
+            total_k=sum(sequence_lens),
+            max_k=max_seqlen,
+            output_dtype=q.dtype,
+            k_scales=kv_scales[0],
+            v_scales=kv_scales[1],
+        )
         output = sparse_gqa_fwd_interface_triton_ck(
             q.contiguous(),
             packed_k,
