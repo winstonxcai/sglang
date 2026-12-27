@@ -66,6 +66,9 @@ _TRITON_KERNELS = [
     ("mla_buffer", "get_mla_kv_buffer_triton"),
     ("dsa_quant_mxfp4", "set_mla_kv_buffer_mxfp4"),
     ("mxfp8_dequant_paged", "mxfp8_dequant_paged"),
+    ("mla_pruned_rows", "keep_largest"),
+    ("mla_pruned_rows", "store_pruned_rows"),
+    ("mla_pruned_rows", "unpack_pruned_rows"),
 ]
 for _mod, _fn in _TRITON_KERNELS:
     register_op(f"kvcache.{_fn}", KernelBackend.TRITON, module=_mod)

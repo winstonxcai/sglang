@@ -103,9 +103,12 @@ from sglang.srt.models.hunyuan_v4 import (
 )
 from sglang.srt.models.hunyuan_v4_vl import HYV4VisionMixin, HYV4VisionTransformer
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.remnant.hy4 import PrunedLatentNorm
+from sglang.srt.remnant.rotation import fold_model, keep_counts
 from sglang.srt.runtime_context import (
     get_exec,
     get_forward,
+    get_model,
     get_parallel,
     get_spec,
     should_skip_vision_tower,
@@ -1409,6 +1412,12 @@ class HYV4FlashAttention(HYV4Attention):
             layer_config.qk_rope_head_dim = config.swa_qk_rope_head_dim
             layer_config.v_head_dim = config.swa_v_head_dim
         super().__init__(layer_config, layer_id, quant_config, prefix, alt_stream)
+        if get_model().kv_cache_format != "baseline":
+            self.kv_a_layernorm = PrunedLatentNorm(
+                config.kv_lora_rank,
+                eps=config.rms_norm_eps,
+                keep_count=keep_counts([layer_id])[0],
+            )
         if rope_store is not None:
             self.rotary_emb = _FlashMRotaryEmbedding(
                 self.rotary_emb,
@@ -2130,6 +2139,13 @@ class HYV4FlashForConditionalGeneration(
             self.dfly.load_weights(dfly_weights)
         if model.engram_hasher is not None and not model.engram_hasher._loaded:
             raise ValueError("Hy4-Flash checkpoint is missing the Engram lookup_table")
+
+    def post_load_weights(
+        self, is_nextn: bool = False, weight_names: Optional[Iterable[str]] = None
+    ) -> None:
+        super().post_load_weights(is_nextn=is_nextn, weight_names=weight_names)
+        if get_model().kv_cache_mask_profile is not None:
+            fold_model(self.model)
 
     def _load_engram(self, name: str, value: torch.Tensor):
         prefix, leaf = name.split(".engram_layer.", 1)

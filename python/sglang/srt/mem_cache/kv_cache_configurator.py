@@ -2941,6 +2941,17 @@ class KVCacheConfigurator:
             dsa_cp_layer_shard_size,
         ) = get_glm_dsa_cp_layer_shard_info(self)
         pool_kwargs = {}
+        if get_model().kv_cache_format != "baseline":
+            from sglang.srt.remnant.hy4 import (
+                PrunedDSATokenToKVPool,
+                pruned_pool_kwargs,
+            )
+
+            dsa_pool_class = PrunedDSATokenToKVPool
+            pool_kwargs |= pruned_pool_kwargs(
+                self.model_config.hf_text_config,
+                range(self.layer_info.start_layer, self.layer_info.end_layer),
+            )
         if self.kv_shard_rank is not None:
             if dsa_cp_layer_shard_rank is not None or get_memory().enable_hisparse:
                 raise ValueError(

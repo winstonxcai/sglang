@@ -641,5 +641,9 @@ POSITIONAL_FIELD_ORDER = (
     "shortest_prefill_small_bypass_tokens",
     "shortest_prefill_age_cap_s",
     "shortest_prefill_hard_age_cap_s",
+    "kv_cache_format",
+    "kv_cache_survivors",
+    "kv_cache_mask_profile",
+    "kv_cache_mask_profile_sha256",
 )
 # fmt: on

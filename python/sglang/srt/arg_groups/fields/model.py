@@ -320,6 +320,34 @@ class Model(msgspec.Struct):
             nargs="+",
         ),
     ] = None
+    kv_cache_format: A[
+        str,
+        Arg(
+            help="KV cache rows. Mustafar (arXiv 2505.22913) keeps only the largest "
+            "magnitudes of each 512-value latent (Hy4-Flash and Hy4.1-Flash, on SM90 "
+            "GPUs). Attune chooses them in a trained basis and needs "
+            "--kv-cache-mask-profile.",
+            choices=["baseline", "mustafar", "attune"],
+        ),
+    ] = "baseline"
+    kv_cache_survivors: A[
+        int,
+        Arg(
+            help="Values of 512 that a Mustafar row keeps, 64 through 448 in steps of 64."
+        ),
+    ] = 256
+    kv_cache_mask_profile: A[
+        Optional[str],
+        Arg(
+            help="File of trained rotations for Attune rows, trained for the model "
+            "served. Each layer stores its rows in its rotated basis and keeps the "
+            "profile's own count, so --kv-cache-survivors does not apply."
+        ),
+    ] = None
+    kv_cache_mask_profile_sha256: A[
+        Optional[str],
+        Arg(help="SHA-256 of the --kv-cache-mask-profile file. Required with it."),
+    ] = None
     indexer_kv_cache_dtype: A[
         Optional[str],
         Arg(

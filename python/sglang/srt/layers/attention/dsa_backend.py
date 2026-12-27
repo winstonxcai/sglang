@@ -154,6 +154,12 @@ from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.remnant.hy4 import (
+    PrunedDSATokenToKVPool,
+    unpack_contexts,
+    unpack_selected,
+    window_rows,
+)
 from sglang.srt.utils import (
     is_cuda,
     is_gfx95_supported,
@@ -492,6 +498,9 @@ class DSAMetadata:
     # The flattened 1D page table with shape (seq_lens_sum,), prefill only
     # this table is always with page_size = 1
     page_table_1_flattened: Optional[torch.Tensor] = None
+    # Pruned KV rows, prefill only: the entries of page_table_1_flattened that
+    # sliding-window layers read
+    pruned_window_rows: Optional[torch.Tensor] = None
     # The offset of topk indices in ragged kv, prefill only
     # shape: (seq_lens_sum,)
     topk_indices_offset: Optional[torch.Tensor] = None
@@ -885,6 +894,7 @@ class DeepseekSparseAttnBackend(
     _multi_ctas_kv_counter_buffer: Optional[torch.Tensor] = None
     draft_decode_len: int = 0
     _uses_paged_mqa_indexer: bool = True
+    prunes_rows: bool = False
 
     def _call_flash_mla_sparse_fwd_small_heads(self, *args):
         from sglang.kernels.ops.attention.flash_mla_interface import (
@@ -938,6 +948,9 @@ class DeepseekSparseAttnBackend(
             self.draft_decode_len = speculative_step_id + 1
         self.dsa_kv_cache_store_fp8 = (
             model_runner.token_to_kv_pool.dsa_kv_cache_store_fp8
+        )
+        self.prunes_rows = isinstance(
+            model_runner.token_to_kv_pool, PrunedDSATokenToKVPool
         )
         self.kv_scale_ue8m0 = model_runner.token_to_kv_pool.kv_scale_ue8m0
         self.dsa_index_topk = get_dsa_index_topk(hf_config)
@@ -2107,6 +2120,16 @@ class DeepseekSparseAttnBackend(
             seq_lens_sum=forward_batch.seq_lens_sum,
             page_table_1=page_table,
             page_table_1_flattened=page_table_1_flattened,
+            pruned_window_rows=(
+                window_rows(
+                    indexer_seq_lens_cpu.tolist(),
+                    extend_seq_lens_cpu,
+                    self.token_to_kv_pool.window,
+                    device,
+                )
+                if self.prunes_rows and page_table_1_flattened is not None
+                else None
+            ),
             flashmla_metadata=(
                 self._compute_flashmla_metadata(
                     cache_seqlens=dsa_cache_seqlens_int32,
@@ -3344,9 +3367,14 @@ class DeepseekSparseAttnBackend(
                 # as the slot table) and differ only in the kernel they call.
                 if _has_prefix:
                     assert page_table_1_flattened is not None
-                    kv_cache = dequantize_k_cache_paged_dsa(
-                        kv_cache, page_table_1_flattened
-                    )
+                    if self.prunes_rows:
+                        kv_cache = unpack_contexts(
+                            self.token_to_kv_pool, layer.layer_id, metadata
+                        )
+                    else:
+                        kv_cache = dequantize_k_cache_paged_dsa(
+                            kv_cache, page_table_1_flattened
+                        )
                 else:
                     kv_cache = _cat([k, k_rope], dim=-1)
 
@@ -3568,6 +3596,8 @@ class DeepseekSparseAttnBackend(
                 topk_indices=topk_indices,
                 page_size=1,
             )
+        if self.prunes_rows:
+            kv_cache, page_table_1 = unpack_selected(kv_cache, page_table_1)
 
         if dsa_impl == "flashmla_sparse":
             if self._use_triton_sink_decode(q_nope, kv_cache, page_table_1, attn_sink):
@@ -5791,7 +5821,10 @@ class DeepseekSparseAttnBackend(
         SGLANG_DSA_FUSE_TOPK controls whether to fuse the topk transform into the topk kernel.
         This method is used to select the topk transform method which can be fused or unfused.
         """
-        if (
+        if self.prunes_rows and forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED):
+            # Prefix rows are unpacked into one contiguous BF16 context.
+            topk_transform_method = TopkTransformMethod.RAGGED
+        elif (
             # disable for MTP
             (
                 self.dsa_kv_cache_store_fp8
