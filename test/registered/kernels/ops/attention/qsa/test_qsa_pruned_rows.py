@@ -152,9 +152,12 @@ def _attend(q, k, v, scale):
 
 
 class _Case:
-    """A backend on a pruned pool, and dense copies of what each request should read."""
+    """A backend on a pruned pool, and dense copies of what each request should read.
 
-    def __init__(self, monkeypatch, survivors, graph_rows=0):
+    With `native`, the pool is SGLang's own FP8 one and the rows arrive already pruned.
+    """
+
+    def __init__(self, monkeypatch, survivors, graph_rows=0, native=False):
         if not GPU:
             monkeypatch.setattr(
                 qsa_backend_module,
@@ -165,6 +168,7 @@ class _Case:
                 qsa_backend_module, "sparse_gqa_fwd_interface_triton_ck", _fake_prefill
             )
         self.keep = survivors // 2
+        pruned_pool = partial(PrunedMHATokenToKVPool, survivors=survivors)
         self.pool = HybridLinearKVPool(
             size=POOL_SLOTS - 64,
             dtype=torch.float8_e4m3fn,
@@ -174,7 +178,7 @@ class _Case:
             full_attention_layer_ids=[LAYER.layer_id, 7],
             device=DEVICE,
             mamba_pool=SimpleNamespace(),
-            full_kv_pool_class=partial(PrunedMHATokenToKVPool, survivors=survivors),
+            **({} if native else {"full_kv_pool_class": pruned_pool}),
         )
         slots = torch.randperm(POOL_SLOTS - 64) + 64
         self.table = torch.zeros(9, max(CONTEXTS), dtype=torch.int32, device=DEVICE)
@@ -189,6 +193,9 @@ class _Case:
         self.backend._cuda_graph_max_tokens = graph_rows
         self.k = [_rows(c, 10 + i) for i, c in enumerate(CONTEXTS)]
         self.v = [_rows(c, 20 + i) for i, c in enumerate(CONTEXTS)]
+        if native:
+            for x in (self.k, self.v):
+                x[:] = [_prune(rows, self.keep)[0].bfloat16() for rows in x]
 
     def query(self, rows):
         q = _rows(rows * Q_HEADS // KV_HEADS, 5).view(rows, Q_HEADS, HEAD_DIM) * 4
@@ -242,28 +249,42 @@ def _check(out, want):
 
 @pytest.mark.parametrize("survivors", [64, 256, 448])
 def test_prefill_reads_pruned_context(monkeypatch, survivors):
-    """A first chunk attends to its own pruned rows, a second one to the prefix's too."""
+    """A first chunk attends to its own pruned rows, a second one to the prefix's too.
+
+    On a GPU the output must equal, bit for bit, native's on an FP8 cache of the same rows:
+    its prefill kernel rounds more than a comparison with the reference could allow for.
+    """
     case = _Case(monkeypatch, survivors)
+    native = _Case(monkeypatch, survivors, native=True) if GPU else None
     ends = [(0, c * 2 // 3, c) for c in CONTEXTS]
     for spans in ([e[:2] for e in ends], [e[1:] for e in ends]):
-        # A few hundred queries a request at most: the reference is a loop.
         queries = [(r, p) for r, (a, b) in enumerate(spans) for p in range(a, b)]
         selection = _select([p + 1 for _, p in queries])
         q = case.query(len(queries))
-        out = case.backend.forward_extend(
-            q.flatten(1),
-            *case.new_kv(spans),
-            LAYER,
-            case.batch(spans, forward_mode=ForwardMode.EXTEND),
-            topk_indices=selection,
-        )
+
+        def run(on):
+            return on.backend.forward_extend(
+                q.flatten(1),
+                *on.new_kv(spans),
+                LAYER,
+                on.batch(spans, forward_mode=ForwardMode.EXTEND),
+                topk_indices=selection,
+            )
+
+        # A few hundred queries at most: the reference is a loop.
         picked = torch.arange(0, len(queries), max(1, len(queries) // 200))
         want = case.expected(
             q.as_subclass(torch.Tensor)[picked],
             selection[picked],
             [queries[i][0] for i in picked],
         )
-        _check(out[picked], want)
+        out = run(case)
+        if GPU:
+            assert torch.equal(out, run(native))
+            error = (out[picked].float().view_as(want) - want).norm() / want.norm()
+            assert error < 1e-2
+        else:
+            _check(out[picked], want)
 
 
 def _decode_metadata(rows, in_graph=False):
