@@ -29,11 +29,12 @@ from sglang.srt.utils.async_probe import maybe_detect_oob
 # 2 GiB of unpacked K and V at 2 KiB a token. The KV pool leaves about 11 GiB of an H200 free,
 # and the contexts of one prefill batch can add up to more than that.
 MAX_UNPACKED_TOKENS = 1 << 20
-# Up to this many queries, finding the blocks they select costs less than unpacking all blocks:
-# in the LongSWE replay, 300 to 800 queries select a quarter of a 170,000-token context.
+# Up to this many queries a request, on average, finding the blocks they select costs less than
+# unpacking all blocks: in the LongSWE replay, 300 to 800 queries select a quarter of a
+# 170,000-token context.
 MAX_MARKING_QUERIES = 1024
 # Up to this many queries, native's attention reads BF16 rows fastest in blocks of 64.
-MAX_WIDE_QUERIES = 2048
+MAX_WIDE_QUERIES = 4096
 
 
 def vector_bytes(survivors: int) -> int:
@@ -170,7 +171,7 @@ def prefill_from_pruned(
         counts = counts[:-1]
         total, chosen = sum(lengths[first:end]), topk_indices[row : row + rows]
         marks = None
-        if rows <= MAX_MARKING_QUERIES:
+        if rows <= MAX_MARKING_QUERIES * (end - first):
             marks = mark_selected_blocks(
                 chosen, query_starts, starts, total=total, max_queries=max_query
             )
