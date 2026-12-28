@@ -264,7 +264,7 @@ def test_decode_reads_rows_in_place(keep, spread):
         read = (pages[:, None] * PAGE + torch.arange(PAGE, device=DEVICE)).flatten()
         k, v = (x[read[:length]] for x in dense)
         want = _attend(q[row], k, v, bias[row], scale)[0]
-        # Queries and weights go in as two E4M3 terms each, about as exact as BF16.
+        # Queries and weights go in as F16, and exp2 is approximate.
         torch.testing.assert_close(got[row], want, rtol=2e-3, atol=2e-3)
 
 
