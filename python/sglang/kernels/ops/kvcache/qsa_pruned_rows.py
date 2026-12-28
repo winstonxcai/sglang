@@ -122,41 +122,76 @@ def store_pruned_rows(
 
 @triton.jit
 def _unpack_vectors(
-    cache,
-    base,
-    mask,
-    KEEP: tl.constexpr,
-    WIDTH: tl.constexpr,
-    DIM: tl.constexpr,
-    ROWS: tl.constexpr,
-    dtype: tl.constexpr,
+    cache, base, mask, KEEP: tl.constexpr, DIM: tl.constexpr, ROWS: tl.constexpr
 ):
-    """`dtype` vectors [rows, DIM] of the E4M3 codes that start at byte `base`; zero where pruned.
-
-    Both parts of a vector are loaded whole and the codes are converted before they are spread
-    out: one load per kept coordinate made the kernel slower. `WIDTH` is KEEP or the next power of 2.
-    """
-    BYTES: tl.constexpr = DIM // 8
+    """E4M3 vectors [ROWS, DIM] that start at byte `base`; zero where pruned."""
     dims = tl.arange(0, DIM)
+    # The bitmap is loaded once and spread out, not once per coordinate.
     bitmap = tl.load(
-        cache + base[:, None] + tl.arange(0, BYTES)[None, :],
+        cache + base[:, None] + tl.arange(0, DIM // 8)[None, :],
         mask=mask[:, None],
         other=0,
-    ).to(tl.int32)
-    place = tl.arange(0, WIDTH)
+    )
+    bitmap = tl.reshape(
+        tl.broadcast_to(bitmap[:, :, None], [ROWS, DIM // 8, 8]), [ROWS, DIM]
+    )
+    kept = (bitmap.to(tl.int32) >> (dims % 8)[None, :]) & 1
+    rank = tl.cumsum(kept, axis=1) - 1
     codes = tl.load(
-        cache + base[:, None] + BYTES + place[None, :],
-        mask=mask[:, None] & (place < KEEP)[None, :],
+        cache + base[:, None] + DIM // 8 + rank,
+        mask=mask[:, None] & (kept != 0),
         other=0,
     )
-    bytes_of_dims = tl.reshape(
-        tl.broadcast_to(bitmap[:, :, None], [ROWS, BYTES, 8]), [ROWS, DIM]
+    return codes.to(tl.float8e4nv, bitcast=True)
+
+
+@triton.jit
+def _mark_selected_blocks(
+    indices, marks, query_starts, starts, cols, index_stride, WIDTH: tl.constexpr
+):
+    request = tl.program_id(1)
+    row = tl.load(query_starts + request) + tl.program_id(0)
+    if row >= tl.load(query_starts + request + 1):
+        return
+    col = tl.arange(0, WIDTH)
+    position = tl.load(
+        indices + row.to(tl.int64) * index_stride + col, mask=col < cols, other=-1
     )
-    kept = (bytes_of_dims >> (dims % 8)[None, :]) & 1
-    # A row that isn't there has no bits, so its ranks are -1.
-    rank = tl.maximum(tl.cumsum(kept, axis=1) - 1, 0)
-    values = codes.to(tl.float8e4nv, bitcast=True).to(dtype)
-    return tl.where(kept != 0, tl.gather(values, rank, 1), tl.zeros([1, 1], dtype))
+    first = tl.load(starts + request) // 4 + request
+    tl.store(
+        marks + first + position // 4,
+        tl.full([WIDTH], 1, tl.uint8),
+        mask=position >= 0,
+    )
+
+
+def mark_selected_blocks(
+    indices: torch.Tensor,
+    query_starts: torch.Tensor,
+    starts: torch.Tensor,
+    *,
+    total: int,
+    max_queries: int,
+) -> torch.Tensor:
+    """Which 4-token blocks of each request's context its queries select, for `unpack_pruned_rows`.
+
+    Rows `query_starts[i]:query_starts[i + 1]` of `indices` are request `i`'s, and hold positions
+    or -1. Its blocks start at `starts[i] // 4 + i`. `total` is `starts[-1]`.
+    """
+    assert indices.stride(-1) == 1
+    requests = starts.numel() - 1
+    marks = torch.zeros(total // 4 + requests, dtype=torch.uint8, device=indices.device)
+    _mark_selected_blocks[(max_queries, requests)](
+        indices,
+        marks,
+        query_starts,
+        starts,
+        indices.shape[1],
+        indices.stride(0),
+        WIDTH=triton.next_power_of_2(indices.shape[1]),
+        num_warps=4,
+    )
+    return marks
 
 
 @triton.jit(do_not_specialize=["cols", "table_stride"])
@@ -166,6 +201,7 @@ def _unpack_pruned_rows(
     slot_table,
     table_rows,
     indices,
+    marks,
     lengths,
     starts,
     out_k,
@@ -175,10 +211,10 @@ def _unpack_pruned_rows(
     index_stride,
     HEADS: tl.constexpr,
     KEEP: tl.constexpr,
-    WIDTH: tl.constexpr,
     DIM: tl.constexpr,
     BLOCK_N: tl.constexpr,
     SELECTED: tl.constexpr,
+    MARKED: tl.constexpr,
 ):
     request = tl.program_id(2)
     head = tl.program_id(1)
@@ -198,6 +234,12 @@ def _unpack_pruned_rows(
         position = col
     in_row = col < count
     valid = in_row & (position >= 0) & (position < tl.load(lengths + request))
+    if MARKED:
+        mark = marks + start // 4 + request + col // 4
+        in_row = in_row & (tl.load(mark, mask=in_row, other=0) != 0)
+        if tl.max(in_row.to(tl.int32)) == 0:
+            return
+        valid = valid & in_row
     table_row = tl.load(table_rows + request).to(tl.int64)
     slot = tl.load(
         slot_table + table_row * table_stride + position, mask=valid, other=0
@@ -206,16 +248,12 @@ def _unpack_pruned_rows(
     out = ((start + col) * HEADS + head) * DIM
     tl.store(
         out_k + out[:, None] + dims[None, :],
-        _unpack_vectors(
-            k, base, valid, KEEP, WIDTH, DIM, BLOCK_N, out_k.dtype.element_ty
-        ),
+        _unpack_vectors(k, base, valid, KEEP, DIM, BLOCK_N).to(out_k.dtype.element_ty),
         mask=in_row[:, None],
     )
     tl.store(
         out_v + out[:, None] + dims[None, :],
-        _unpack_vectors(
-            v, base, valid, KEEP, WIDTH, DIM, BLOCK_N, out_v.dtype.element_ty
-        ),
+        _unpack_vectors(v, base, valid, KEEP, DIM, BLOCK_N).to(out_v.dtype.element_ty),
         mask=in_row[:, None],
     )
 
@@ -232,11 +270,13 @@ def unpack_pruned_rows(
     *,
     max_count: int,
     indices: torch.Tensor | None = None,
+    marks: torch.Tensor | None = None,
 ) -> None:
     """Write request `i`'s tokens to rows `starts[i]:starts[i + 1]` of `out_k` and `out_v`.
 
     Its tokens are the positions in `indices[i]`, or 0, 1, 2, ... without `indices`. They are
     looked up in row `table_rows[i]` of `slot_table`; those past `lengths[i]` read as zero.
+    With `marks` from `mark_selected_blocks`, rows of the other blocks are left as they are.
     `max_count` bounds every request's row count. The output is E4M3 or BF16. Nothing is read
     back to the host, so the call can be captured in a CUDA graph.
     """
@@ -245,21 +285,23 @@ def unpack_pruned_rows(
     assert out_k.is_contiguous() and out_v.is_contiguous()
     assert out_k.shape[1:] == (heads, HEAD_DIM) and out_v.dtype == out_k.dtype
     assert slot_table.stride(-1) == 1
-    selected = indices is not None
+    selected, marked = indices is not None, marks is not None
+    assert not (selected and marked)
     if selected:
         assert indices.stride(-1) == 1 and indices.shape[1] == max_count
     requests = table_rows.numel()
     if requests == 0 or max_count == 0:
         return
-    block_n, keep = 16, k.shape[2] - BITMAP_BYTES
+    block_n = 8
     # Columns go first: CUDA allows 65,535 blocks in the other two grid dimensions, and a
-    # 1,048,576-token context needs 65,536.
+    # 1,048,576-token context needs 131,072.
     _unpack_pruned_rows[(triton.cdiv(max_count, block_n), heads, requests)](
         k.view(torch.uint8),
         v.view(torch.uint8),
         slot_table,
         table_rows,
         indices if selected else slot_table,
+        marks if marked else slot_table,
         lengths,
         starts,
         out_k,
@@ -268,10 +310,10 @@ def unpack_pruned_rows(
         slot_table.stride(0),
         indices.stride(0) if selected else 0,
         HEADS=heads,
-        KEEP=keep,
-        WIDTH=triton.next_power_of_2(keep),
+        KEEP=k.shape[2] - BITMAP_BYTES,
         DIM=HEAD_DIM,
         BLOCK_N=block_n,
         SELECTED=selected,
-        num_warps=4,
+        MARKED=marked,
+        num_warps=2,
     )
