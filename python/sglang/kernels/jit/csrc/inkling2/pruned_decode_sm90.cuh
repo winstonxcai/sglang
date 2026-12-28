@@ -101,15 +101,16 @@ __device__ __forceinline__ uint32_t permutation(uint32_t bits) {
   return selector;
 }
 
-template <int KEEP, int KV_HEADS>
+/// A tile's rows are next to each other, 16 bytes to a chunk.
+template <int KEEP>
 __device__ __forceinline__ void fetch(uint32_t* to, uint8_t const* from, int lane) {
-  constexpr int kChunks = 1 + KEEP / 16, kRow = kBitmapBytes + KEEP;
+  constexpr int kChunks = (kBitmapBytes + KEEP) / 16;
 #pragma unroll
   for (int at = 0; at < kTile * kChunks; at += 32) {
     int const chunk = at + lane;  // kTile * kChunks is a multiple of 32
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
                  :: "r"(shared_address(to) + chunk * 16),
-                    "l"(from + static_cast<int64_t>(chunk / kChunks) * (KV_HEADS * kRow) + chunk % kChunks * 16)
+                    "l"(from + chunk * 16)
                  : "memory");
   }
 }
@@ -228,10 +229,9 @@ __global__ void __launch_bounds__(32) decode_kernel(
     return static_cast<int64_t>(page_table[b * sp + tile / (kPage / kTile)]);
   };
   auto const fetch_tile = [&](int tile, int64_t page) {
-    int64_t const slot = page * kPage + tile % (kPage / kTile) * kTile;
-    int64_t const at = (slot * KV_HEADS + kv_head) * kRow;
-    fetch<KEEP, KV_HEADS>(s.rows[tile & 1][0], keys + at, lane);
-    fetch<KEEP, KV_HEADS>(s.rows[tile & 1][1], values + at, lane);
+    int64_t const at = ((page * KV_HEADS + kv_head) * kPage + tile % (kPage / kTile) * kTile) * kRow;
+    fetch<KEEP>(s.rows[tile & 1][0], keys + at, lane);
+    fetch<KEEP>(s.rows[tile & 1][1], values + at, lane);
     asm volatile("cp.async.commit_group;" ::: "memory");
   };
 

@@ -8,9 +8,12 @@ import torch
 
 from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once, load_jit
-from sglang.kernels.ops.kvcache.inkling2_pruned_rows import BITMAP_BYTES, HEAD_DIM
+from sglang.kernels.ops.kvcache.inkling2_pruned_rows import (
+    BITMAP_BYTES,
+    HEAD_DIM,
+    PAGE_SIZE,
+)
 
-PAGE_SIZE = 128
 TILE = 32  # keys that a split reads at a time
 MAX_SPLITS = 64
 # A split is a block of one warp and 16 KB of shared memory, so 14 of them fit an SM. Several
@@ -47,7 +50,8 @@ def pruned_decode_partials(
     rel_bias: torch.Tensor,
     softmax_scale: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """BF16 `q` [batch, query heads, 128] over caches [pages, 128, KV heads, `vector_bytes`].
+    """BF16 `q` [batch, query heads, 128] over caches of `store_pruned_vectors`, shaped
+    [pages, 128, KV heads, `vector_bytes`].
 
     `rel_bias` [batch, query heads, extent] is indexed by the distance to the key; keys past
     the extent get none. Returns what `decode_partials` returns for native's caches: each

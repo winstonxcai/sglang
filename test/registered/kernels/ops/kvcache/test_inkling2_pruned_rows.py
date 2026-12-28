@@ -134,13 +134,20 @@ def _prune(x, keep, encoder=None, selection=None):
 
 
 def _cache(slots, keep):
-    shape = (slots, KV_HEADS, vector_bytes(keep))
+    """Room for `slots` rows, in whole pages."""
+    shape = (-(-slots // PAGE) * PAGE, KV_HEADS, vector_bytes(keep))
     return torch.zeros(shape, dtype=torch.float8_e4m3fn, device=DEVICE)
 
 
+def _by_slot(cache):
+    """A cache's bytes as [slots, KV heads, vector bytes]; a page holds one head after another."""
+    paged = cache.view(torch.uint8).view(-1, KV_HEADS, PAGE, cache.shape[-1])
+    return paged.transpose(1, 2).flatten(0, 1)
+
+
 def _unpack(cache, keep):
-    """A dense reading of a cache, independent of the kernels."""
-    raw = cache.view(torch.uint8)
+    """A dense reading [slots, KV heads, 128] of a cache, independent of the kernels."""
+    raw = _by_slot(cache)
     dims = torch.arange(HEAD_DIM, device=DEVICE)
     mask = (raw[..., dims // 8] >> (dims % 8) & 1).bool()
     rank = (mask.cumsum(-1) - 1).clamp(0, keep - 1)
@@ -161,9 +168,9 @@ def test_store_keeps_the_largest_values(keep, rotated):
     store_pruned_vectors(x, slots, cache, encoder=rotation[0], selection=rotation[1])
     got, got_mask = _unpack(cache, keep)
     assert (got_mask[slots].sum(-1) == keep).all()
-    untouched = torch.ones(rows + 10, dtype=torch.bool, device=DEVICE)
+    untouched = torch.ones(len(cache), dtype=torch.bool, device=DEVICE)
     untouched[slots] = False
-    assert not cache.view(torch.uint8)[untouched].any()
+    assert not _by_slot(cache)[untouched].any()
 
     want, want_mask = _prune(x, keep, *rotation)
     if rotated:
@@ -190,15 +197,15 @@ def test_store_rounds_every_bf16_value_as_torch_does():
     x = x.to(DEVICE)
     cache = _cache(len(x) + 1, 64)
     store_pruned_vectors(x, 1 + torch.arange(len(x), device=DEVICE), cache)
-    assert torch.equal(_unpack(cache, 64)[0][1:], x.to(torch.float8_e4m3fn).bfloat16())
+    assert torch.equal(_unpack(cache, 64)[0][1 : 1 + len(x)], x.to(torch.float8_e4m3fn).bfloat16())
 
 
 def test_store_never_writes_the_padding_slot():
     cache = _cache(8, 64)
     slots = torch.tensor([0, 5, 0], device=DEVICE)
     store_pruned_vectors(_vectors(3, 1), slots, cache)
-    written = cache.view(torch.uint8).flatten(1).any(-1)
-    assert written.tolist() == [i == 5 for i in range(8)]
+    written = _by_slot(cache).flatten(1).any(-1)
+    assert written.nonzero().flatten().tolist() == [5]
 
 
 def _paged_case(keep):
