@@ -121,20 +121,42 @@ def store_pruned_rows(
 
 
 @triton.jit
-def _unpack_vectors(cache, base, mask, KEEP: tl.constexpr, DIM: tl.constexpr):
-    """E4M3 vectors [rows, DIM] that start at byte `base`; zero where pruned."""
+def _unpack_vectors(
+    cache,
+    base,
+    mask,
+    KEEP: tl.constexpr,
+    WIDTH: tl.constexpr,
+    DIM: tl.constexpr,
+    ROWS: tl.constexpr,
+    dtype: tl.constexpr,
+):
+    """`dtype` vectors [rows, DIM] of the E4M3 codes that start at byte `base`; zero where pruned.
+
+    Both parts of a vector are loaded whole and the codes are converted before they are spread
+    out: one load per kept coordinate made the kernel slower. `WIDTH` is KEEP or the next power of 2.
+    """
+    BYTES: tl.constexpr = DIM // 8
     dims = tl.arange(0, DIM)
     bitmap = tl.load(
-        cache + base[:, None] + (dims // 8)[None, :], mask=mask[:, None], other=0
-    )
-    kept = (bitmap.to(tl.int32) >> (dims % 8)[None, :]) & 1
-    rank = tl.cumsum(kept, axis=1) - 1
+        cache + base[:, None] + tl.arange(0, BYTES)[None, :],
+        mask=mask[:, None],
+        other=0,
+    ).to(tl.int32)
+    place = tl.arange(0, WIDTH)
     codes = tl.load(
-        cache + base[:, None] + DIM // 8 + rank,
-        mask=mask[:, None] & (kept != 0),
+        cache + base[:, None] + BYTES + place[None, :],
+        mask=mask[:, None] & (place < KEEP)[None, :],
         other=0,
     )
-    return codes.to(tl.float8e4nv, bitcast=True)
+    bytes_of_dims = tl.reshape(
+        tl.broadcast_to(bitmap[:, :, None], [ROWS, BYTES, 8]), [ROWS, DIM]
+    )
+    kept = (bytes_of_dims >> (dims % 8)[None, :]) & 1
+    # A row that isn't there has no bits, so its ranks are -1.
+    rank = tl.maximum(tl.cumsum(kept, axis=1) - 1, 0)
+    values = codes.to(tl.float8e4nv, bitcast=True).to(dtype)
+    return tl.where(kept != 0, tl.gather(values, rank, 1), tl.zeros([1, 1], dtype))
 
 
 @triton.jit(do_not_specialize=["cols", "table_stride"])
@@ -153,6 +175,7 @@ def _unpack_pruned_rows(
     index_stride,
     HEADS: tl.constexpr,
     KEEP: tl.constexpr,
+    WIDTH: tl.constexpr,
     DIM: tl.constexpr,
     BLOCK_N: tl.constexpr,
     SELECTED: tl.constexpr,
@@ -183,12 +206,16 @@ def _unpack_pruned_rows(
     out = ((start + col) * HEADS + head) * DIM
     tl.store(
         out_k + out[:, None] + dims[None, :],
-        _unpack_vectors(k, base, valid, KEEP, DIM).to(out_k.dtype.element_ty),
+        _unpack_vectors(
+            k, base, valid, KEEP, WIDTH, DIM, BLOCK_N, out_k.dtype.element_ty
+        ),
         mask=in_row[:, None],
     )
     tl.store(
         out_v + out[:, None] + dims[None, :],
-        _unpack_vectors(v, base, valid, KEEP, DIM).to(out_v.dtype.element_ty),
+        _unpack_vectors(
+            v, base, valid, KEEP, WIDTH, DIM, BLOCK_N, out_v.dtype.element_ty
+        ),
         mask=in_row[:, None],
     )
 
@@ -224,7 +251,7 @@ def unpack_pruned_rows(
     requests = table_rows.numel()
     if requests == 0 or max_count == 0:
         return
-    block_n = 16
+    block_n, keep = 16, k.shape[2] - BITMAP_BYTES
     # Columns go first: CUDA allows 65,535 blocks in the other two grid dimensions, and a
     # 1,048,576-token context needs 65,536.
     _unpack_pruned_rows[(triton.cdiv(max_count, block_n), heads, requests)](
@@ -241,7 +268,8 @@ def unpack_pruned_rows(
         slot_table.stride(0),
         indices.stride(0) if selected else 0,
         HEADS=heads,
-        KEEP=k.shape[2] - BITMAP_BYTES,
+        KEEP=keep,
+        WIDTH=triton.next_power_of_2(keep),
         DIM=HEAD_DIM,
         BLOCK_N=block_n,
         SELECTED=selected,

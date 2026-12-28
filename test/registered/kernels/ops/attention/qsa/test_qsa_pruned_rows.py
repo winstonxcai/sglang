@@ -180,7 +180,7 @@ def _fake_flash_attn(q, k, v, cu_seqlens_q, cu_seqlens_k, softmax_scale, **_):
     return torch.stack(out).to(q.dtype)
 
 
-def _fake_prefill(q, k, v, indices, cu_q, cu_k, lengths, scale):
+def _fake_prefill(q, k, v, indices, cu_q, cu_k, lengths, scale, max_q):
     out = []
     for row in range(q.shape[0]):
         request = int((cu_q[1:] <= row).sum())

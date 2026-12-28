@@ -6,10 +6,10 @@ at a time. Both then run native's kernels.
 Author: Winston Cai.
 """
 
+from itertools import accumulate
 from typing import Callable, Optional
 
 import torch
-import torch.nn.functional as F
 
 from sglang.kernels.ops.kvcache.qsa_pruned_rows import (
     HEAD_DIM,
@@ -24,9 +24,9 @@ from sglang.srt.mem_cache.memory_pool import (
 )
 from sglang.srt.utils.async_probe import maybe_detect_oob
 
-# 2 GiB of unpacked K and V at 1 KiB a token. The KV pool leaves about 11 GiB of an H200 free,
+# 2 GiB of unpacked K and V at 2 KiB a token. The KV pool leaves about 11 GiB of an H200 free,
 # and the contexts of one prefill batch can add up to more than that.
-MAX_UNPACKED_TOKENS = 1 << 21
+MAX_UNPACKED_TOKENS = 1 << 20
 
 
 def vector_bytes(survivors: int) -> int:
@@ -92,10 +92,14 @@ def unpack_contexts(
     total: int,
     max_length: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """E4M3 K and V of every request's whole context, one request after another."""
+    """BF16 K and V of every request's whole context, one request after another.
+
+    A chunk's queries read each selected token many times, so its codes are converted once here
+    and not in the attention kernel, where that took 40% of its time on 8,192 queries.
+    """
     shape = (total, k.shape[1], HEAD_DIM)
     out_k, out_v = (
-        torch.empty(shape, dtype=torch.float8_e4m3fn, device=k.device) for _ in range(2)
+        torch.empty(shape, dtype=torch.bfloat16, device=k.device) for _ in range(2)
     )
     unpack_pruned_rows(
         k,
@@ -140,14 +144,20 @@ def prefill_from_pruned(
     """Native's prefill attention `attend` over unpacked contexts, a group at a time."""
     outputs, row = [], 0
     for first, end in context_groups(lengths):
-        rows = sum(query_lengths[first:end])
-        counts = torch.tensor(lengths[first:end], dtype=torch.int32, device=q.device)
-        queries = torch.tensor(
-            query_lengths[first:end], dtype=torch.int32, device=q.device
+        rows, max_query = sum(query_lengths[first:end]), max(query_lengths[first:end])
+        # One copy that the host doesn't wait for; the kernels are launched behind it.
+        layout = torch.tensor(
+            [
+                lengths[first:end] + [0],
+                [0, *accumulate(lengths[first:end])],
+                [0, *accumulate(query_lengths[first:end])],
+            ],
+            dtype=torch.int32,
         )
-        starts, query_starts = (
-            F.pad(x.cumsum(0, dtype=torch.int32), (1, 0)) for x in (counts, queries)
-        )
+        if q.is_cuda and torch.cuda.is_available():
+            layout = layout.pin_memory()
+        counts, starts, query_starts = layout.to(q.device, non_blocking=True)
+        counts = counts[:-1]
         dense_k, dense_v = unpack_contexts(
             k,
             v,
@@ -168,6 +178,7 @@ def prefill_from_pruned(
                 starts,
                 counts,
                 scaling,
+                max_q=max_query,
             )
         )
         row += rows
