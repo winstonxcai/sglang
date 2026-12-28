@@ -15,11 +15,11 @@ from sglang.kernels.ops.kvcache.inkling2_pruned_rows import (
 )
 
 TILE = 32  # keys that a split reads at a time
-MAX_SPLITS = 64
-# A split is a block of one warp and 16 KB of shared memory, so 14 of them fit an SM. Several
-# rounds of blocks even out sequences of different lengths.
+MAX_SPLITS = 128
+# A split is a block of one warp, and an SM's registers hold 14 of them. Many rounds of blocks even
+# out sequences of different lengths; more splits than this gain nothing on an H200.
 BLOCKS_PER_SM = 14
-ROUNDS = 3
+ROUNDS = 8
 
 
 @cache_once
