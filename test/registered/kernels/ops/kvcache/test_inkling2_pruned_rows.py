@@ -1,8 +1,8 @@
 """Pruned Inkling 2 cache rows (`--kv-cache-format`): the kernels, and FlashAttention over them.
 
 Every check compares with the same computation on dense tensors whose pruned coordinates are
-zero. Without a GPU our kernels run in Triton's interpreter on smaller inputs, and native's
-prefill attention is replaced by the reference.
+zero. Without a GPU our Triton kernels run in its interpreter on smaller inputs, and both
+attention kernels are replaced by the reference.
 
 Author: Winston Cai.
 """
@@ -26,9 +26,9 @@ from sglang.test.test_utils import maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()
 
 import triton.language as tl
-from triton.runtime.interpreter import TensorHandle, interpreter_builder
+from triton.runtime.interpreter import TensorHandle
 
-from sglang.kernels.ops.attention import inkling2_decode_attention_sm90 as sm90_attn
+from sglang.kernels.ops.attention import inkling2_pruned_decode_sm90 as pruned_decode
 from sglang.kernels.ops.kvcache.inkling2_pruned_rows import (
     BITMAP_BYTES,
     HEAD_DIM,
@@ -62,27 +62,27 @@ LENGTHS = [2900, 1537, 130, 128, 1] if GPU else [300, 128, 1]
 
 
 @pytest.fixture(autouse=True)
-def _interpret_decode(monkeypatch):
-    """Stand in for what the interpreter lacks: inline assembly (decode has only a plain copy),
-    CUDA's bit functions, dependent launch, and a dot of BF16 operands, which it keeps as bit
-    patterns."""
+def _run_without_gpu(monkeypatch):
+    """Stand in for CUDA's bit functions, which the interpreter lacks, and for the decode kernel,
+    which is CUDA code."""
     if GPU:
         return
-    arch = SimpleNamespace(num_sms=6)
-    monkeypatch.setattr(sm90_attn, "current_arch", lambda: arch)
-    monkeypatch.setattr(tl, "inline_asm_elementwise", lambda *args, **_: args[2][0])
-    for name in ("gdc_wait", "gdc_launch_dependents"):
-        monkeypatch.setattr(tl.extra.cuda, name, lambda: None)
     monkeypatch.setattr(tl.extra.cuda.libdevice, "popc", _popc)
     monkeypatch.setattr(tl.extra.cuda.libdevice, "byte_perm", _byte_perm)
-    native_dot = interpreter_builder.create_dot
+    monkeypatch.setattr(pruned_decode, "pruned_decode_partials", _reference_decode)
 
-    def dot(a, b, *args):
-        if a.dtype == tl.bfloat16:
-            a, b = (interpreter_builder.create_fp_ext(x, tl.float32) for x in (a, b))
-        return native_dot(a, b, *args)
 
-    monkeypatch.setattr(interpreter_builder, "create_dot", dot)
+def _reference_decode(q, k_cache, v_cache, page_table, lengths, rel_bias, scale):
+    """One split of `pruned_decode_partials`."""
+    keep = k_cache.shape[-1] - BITMAP_BYTES
+    k, v = (_unpack(x.flatten(0, 1), keep)[0] for x in (k_cache, v_cache))
+    out = []
+    for row, length in enumerate(lengths.tolist()):
+        slots = (page_table[row].long()[:, None] * PAGE + torch.arange(PAGE)).flatten()
+        read = slots[:length]
+        out.append(_attend(q[row], k[read], v[read], rel_bias[row], scale))
+    o, lse = (torch.stack(x)[None, :, None].float() for x in zip(*out))
+    return o, lse, torch.ones_like(lse)
 
 
 def _int32(data, like):
@@ -227,23 +227,25 @@ def test_unpack_fills_only_the_pages_in_use(keep):
         assert (got[:PAGE] == 1).all()  # page 0 only pads the table
 
 
-@pytest.mark.parametrize("keep", [32, 64, 112])
-def test_decode_reads_rows_in_place(keep):
+@pytest.mark.skipif(not GPU, reason="the decode kernel is CUDA code")
+@pytest.mark.parametrize("keep", [16, 32, 64, 112])
+@pytest.mark.parametrize("spread", [1, 200])  # of the queries' magnitudes
+def test_decode_reads_rows_in_place(keep, spread):
     pools, dense, table, lengths = _paged_case(keep)
     batch, heads = len(LENGTHS), KV_HEADS * GROUP
     gen = torch.Generator().manual_seed(9)
-    q = torch.randn(batch, heads, HEAD_DIM, generator=gen).bfloat16().to(DEVICE)
+    q = torch.randn(batch, heads, HEAD_DIM, generator=gen)
+    q *= spread ** (torch.rand(HEAD_DIM, generator=gen) * 2 - 1)
+    q = q.bfloat16().to(DEVICE)
     bias = torch.randn(batch, heads, REL_EXTENT, generator=gen).bfloat16().to(DEVICE)
-    scale = HEAD_DIM**-0.5
-    o, m, l = sm90_attn.decode_partials(
-        q=q,
-        k_cache=pools[0].view(-1, PAGE, KV_HEADS, vector_bytes(keep)),
-        v_cache=pools[1].view(-1, PAGE, KV_HEADS, vector_bytes(keep)),
-        page_table=table,
-        seqused_k=lengths,
-        rel_bias=bias,
-        softmax_scale=scale,
-        pruned=True,
+    scale = 1 / q.float().norm(dim=-1).max().item()
+    o, m, l = pruned_decode.pruned_decode_partials(
+        q,
+        *(x.view(-1, PAGE, KV_HEADS, vector_bytes(keep)) for x in pools),
+        table,
+        lengths,
+        bias,
+        scale,
     )
     # A split holds its largest score m, and the sums of exp(s - m) and of exp(s - m) * v.
     o, m, l = (x[:, :, 0].double() for x in (o, m, l))
@@ -255,7 +257,8 @@ def test_decode_reads_rows_in_place(keep):
         read = (pages[:, None] * PAGE + torch.arange(PAGE, device=DEVICE)).flatten()
         k, v = (x[read[:length]] for x in dense)
         want = _attend(q[row], k, v, bias[row], scale)[0]
-        torch.testing.assert_close(got[row], want, rtol=2e-2, atol=5e-3)
+        # Queries and weights go in as two E4M3 terms each, about as exact as BF16.
+        torch.testing.assert_close(got[row], want, rtol=2e-3, atol=2e-3)
 
 
 def _attend(q, k, v, bias, scale):
