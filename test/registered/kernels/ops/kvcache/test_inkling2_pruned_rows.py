@@ -197,7 +197,9 @@ def test_store_rounds_every_bf16_value_as_torch_does():
     x = x.to(DEVICE)
     cache = _cache(len(x) + 1, 64)
     store_pruned_vectors(x, 1 + torch.arange(len(x), device=DEVICE), cache)
-    assert torch.equal(_unpack(cache, 64)[0][1 : 1 + len(x)], x.to(torch.float8_e4m3fn).bfloat16())
+    assert torch.equal(
+        _unpack(cache, 64)[0][1 : 1 + len(x)], x.to(torch.float8_e4m3fn).bfloat16()
+    )
 
 
 def test_store_never_writes_the_padding_slot():

@@ -26,7 +26,7 @@
 namespace sglang::inkling2_pruned_decode {
 
 constexpr int kDim = 128;
-constexpr int kTile = 32;           // keys at a time
+constexpr int kTile = 32;  // keys at a time
 constexpr int kPage = 128;
 constexpr int kBitmapBytes = kDim / 8;
 constexpr float kLog2E = 1.4426950408889634f;
@@ -42,13 +42,18 @@ struct Shared {
   static constexpr int kGap = 16;  // words between the tile's halves, to put them in different banks
   // [tile parity][key or value]; the end pads reads past the last row
   uint32_t rows[2][2][kTile * kRowWords + kGap + 4];
-  uint32_t header[kTile][8];  // per 16 bits of bitmap: where its codes start, in bits, << 18 | bitmap << 2; see header_at()
-  uint32_t table[16];         // of each four bits: the length of their codes, in bits, << 16 | byte permutation
-  uint2 weight[4][8];         // [query][group of four keys], F16
+  // Per 16 bits of bitmap: where its codes start, in bits, << 18 | bitmap << 2; see header_at()
+  uint32_t header[kTile][8];
+  uint32_t table[16];  // of each four bits: the length of their codes, in bits, << 16 | byte permutation
+  uint2 weight[4][8];  // [query][group of four keys], F16
 
-  __device__ __forceinline__ static constexpr int row_at(int t) { return t * kRowWords + t / 16 * kGap; }
+  __device__ __forceinline__ static constexpr int row_at(int t) {
+    return t * kRowWords + t / 16 * kGap;
+  }
   // The second half of a tile has its headers swapped in pairs, for the banks again.
-  __device__ __forceinline__ static constexpr int header_at(int t, int i) { return i ^ (t / 16); }
+  __device__ __forceinline__ static constexpr int header_at(int t, int i) {
+    return i ^ (t / 16);
+  }
 };
 
 __device__ __forceinline__ uint32_t shared_address(void const* p) {
@@ -104,9 +109,9 @@ __device__ __forceinline__ void fetch(uint32_t* to, uint8_t const* from, int lan
 #pragma unroll
   for (int at = 0; at < kTile * kChunks; at += 32) {
     int const chunk = at + lane;  // kTile * kChunks is a multiple of 32
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
-                 :: "r"(shared_address(to) + chunk * 16 + chunk / (kTile / 2 * kChunks) * (Shared<KEEP>::kGap * 4)),
-                    "l"(from + chunk * 16)
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(
+                     shared_address(to) + chunk * 16 + chunk / (kTile / 2 * kChunks) * (Shared<KEEP>::kGap * 4)),
+                 "l"(from + chunk * 16)
                  : "memory");
   }
 }
@@ -133,8 +138,8 @@ __device__ __forceinline__ void write_header(Shared<KEEP>& s, uint32_t const* ro
 
 /// Codes of `HALVES` * 16 dimensions of each of `ROWS` rows, from the 16 bits `half` on, zero where pruned.
 template <int KEEP, int ROWS, int HALVES>
-__device__ __forceinline__ void expand(
-    Shared<KEEP> const& s, uint32_t const* rows, int const (&t)[ROWS], int half, uint32_t (&out)[ROWS][4 * HALVES]) {
+__device__ __forceinline__ void
+expand(Shared<KEEP> const& s, uint32_t const* rows, int const (&t)[ROWS], int half, uint32_t (&out)[ROWS][4 * HALVES]) {
   uint32_t const* codes[ROWS];
   uint32_t header[ROWS], at[ROWS], low[ROWS], high[ROWS];  // `at` counts bits
 #pragma unroll
@@ -214,11 +219,13 @@ __global__ void __launch_bounds__(32) decode_kernel(
     if (r % 2 == 0 && r / 2 < GROUP) {
       __nv_bfloat16 const* from = q + b * sq0 + (kv_head * GROUP + r / 2) * sq1 + 32 * c;
 #pragma unroll
-      for (int i = 0; i < 32; ++i) x[i] = __bfloat162float(from[i]);
+      for (int i = 0; i < 32; ++i)
+        x[i] = __bfloat162float(from[i]);
     }
     float top = 0.0f;
 #pragma unroll
-    for (int i = 0; i < 32; ++i) top = fmaxf(top, fabsf(x[i]));
+    for (int i = 0; i < 32; ++i)
+      top = fmaxf(top, fabsf(x[i]));
     top = fmaxf(top, __shfl_xor_sync(kAll, top, 1));
     top = fmaxf(top, __shfl_xor_sync(kAll, top, 2));
     // A power of two that brings the largest magnitude into [128, 256); the FP32 exponent field.
@@ -226,15 +233,14 @@ __global__ void __launch_bounds__(32) decode_kernel(
     float const up = __int_as_float((127 + 127 + 7 - exponent) << 23);
     unscale = __int_as_float((exponent - 7) << 23);
 #pragma unroll
-    for (int j = 0; j < 16; ++j) qb[j / 2][j % 2] = f16x2(x[2 * j] * up, x[2 * j + 1] * up);
+    for (int j = 0; j < 16; ++j)
+      qb[j / 2][j % 2] = f16x2(x[2 * j] * up, x[2 * j + 1] * up);
     // Lane (r, c) will hold the scores of query c.
     unscale = __shfl_sync(kAll, unscale, 8 * c);
   }
   float const to_score = unscale * scale;
 
-  auto const page_of = [&](int tile) {
-    return static_cast<int64_t>(page_table[b * sp + tile / (kPage / kTile)]);
-  };
+  auto const page_of = [&](int tile) { return static_cast<int64_t>(page_table[b * sp + tile / (kPage / kTile)]); };
   auto const fetch_tile = [&](int tile, int64_t page) {
     int64_t const at = ((page * KV_HEADS + kv_head) * kPage + tile % (kPage / kTile) * kTile) * kRow;
     fetch<KEEP>(s.rows[tile & 1][0], keys + at, lane);
@@ -296,7 +302,8 @@ __global__ void __launch_bounds__(32) decode_kernel(
     }
     float top = fmaxf(fmaxf(score[0], score[1]), fmaxf(score[2], score[3]));
 #pragma unroll
-    for (int by = 4; by < 32; by *= 2) top = fmaxf(top, __shfl_xor_sync(kAll, top, by));
+    for (int by = 4; by < 32; by *= 2)
+      top = fmaxf(top, __shfl_xor_sync(kAll, top, by));
     float weight[4], sum = 0.0f;
 #pragma unroll
     for (int x = 0; x < 4; ++x) {
@@ -305,7 +312,8 @@ __global__ void __launch_bounds__(32) decode_kernel(
       weight[x] = c < GROUP ? p : 0.0f;
     }
 #pragma unroll
-    for (int by = 4; by < 32; by *= 2) sum += __shfl_xor_sync(kAll, sum, by);
+    for (int by = 4; by < 32; by *= 2)
+      sum += __shfl_xor_sync(kAll, sum, by);
     s.weight[c][r] = make_uint2(f16x2(weight[0], weight[1]), f16x2(weight[2], weight[3]));
 
     float const m_new = fmaxf(m, top);
@@ -362,7 +370,8 @@ __global__ void __launch_bounds__(32) decode_kernel(
     }
     float4* out = reinterpret_cast<float4*>(o_partial + stat * kDim + 16 * r);
 #pragma unroll
-    for (int i = 0; i < 4; ++i) out[i] = make_float4(acc[4 * i], acc[4 * i + 1], acc[4 * i + 2], acc[4 * i + 3]);
+    for (int i = 0; i < 4; ++i)
+      out[i] = make_float4(acc[4 * i], acc[4 * i + 1], acc[4 * i + 2], acc[4 * i + 3]);
   }
 }
 
