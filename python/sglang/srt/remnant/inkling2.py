@@ -175,3 +175,9 @@ class PrunedVectorKVPool(MHATokenToKVPool):
 
     def set_kv_buffer_prefix_valid(self, *args, **kwargs) -> None:
         raise NotImplementedError("speculative decoding is not supported")
+
+    def _slot_copies_unsupported(self, *args, **kwargs):
+        # A page holds one KV head after another, so a slot is not one run of bytes.
+        raise NotImplementedError("pruned vectors can only be copied in whole pages")
+
+    move_kv_cache = get_cpu_copy = load_cpu_copy = _slot_copies_unsupported

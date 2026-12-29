@@ -2,7 +2,9 @@
 
 A token's key and value are stored per KV head. Each of these 128-value vectors becomes a
 16-byte bitmap and its kept E4M3 codes, in the layout of ``qsa_pruned_rows``. Decode reads the
-vectors in place (``inkling2_decode_attention_sm90``).
+vectors in place (``inkling2_pruned_decode_sm90``), one KV head at a time, so a page holds the
+vectors of its first head, then those of the next: ``[page, head, slot in page]``. Whole pages can
+be copied like native's, single slots can't.
 
 Author: Winston Cai.
 """
@@ -15,11 +17,18 @@ from sglang.kernels.ops.kvcache.qsa_pruned_rows import keep_largest, store_vecto
 
 HEAD_DIM = 128
 BITMAP_BYTES = HEAD_DIM // 8
+PAGE_SIZE = 128
 
 
 def vector_bytes(keep_count: int) -> int:
     """Bytes of one pruned key or value vector."""
     return BITMAP_BYTES + keep_count
+
+
+@triton.jit
+def _vector_index(slot, head, HEADS: tl.constexpr, PAGE: tl.constexpr):
+    """Where in a cache the vector of `slot` and `head` lies, in vectors."""
+    return (slot // PAGE * HEADS + head) * PAGE + slot % PAGE
 
 
 @triton.jit
@@ -49,6 +58,7 @@ def _store_pruned_vectors(
     HEADS: tl.constexpr,
     KEEP: tl.constexpr,
     DIM: tl.constexpr,
+    PAGE: tl.constexpr,
     ROTATED: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
@@ -81,7 +91,7 @@ def _store_pruned_vectors(
     slot = tl.load(loc + row, mask=row_mask, other=0).to(tl.int64)
     # Slot 0 pads several rows of a batch at once, so no row may write it.
     row_mask = row_mask & (slot != 0)
-    base = (slot * HEADS + head) * (DIM // 8 + KEEP)
+    base = _vector_index(slot, head, HEADS, PAGE) * (DIM // 8 + KEEP)
     store_vectors(cache, base, _e4m3_codes(x), kept, row_mask, DIM, BLOCK_N)
 
 
@@ -95,7 +105,7 @@ def store_pruned_vectors(
 ) -> None:
     """Keep the largest magnitudes of BF16 `values` [rows, heads, 128] and write them at `loc`.
 
-    `cache` is [slots, heads, `vector_bytes`]. With a trained rotation, each head's vectors are
+    `cache` is [slots, heads, `vector_bytes`] in size, a whole number of pages. With a trained rotation, each head's vectors are
     multiplied by its FP32 `encoder` [heads, 128, 128] first, the largest
     ``|feature| * selection`` [heads, 128] are kept, and they are scaled up to the whole
     vector's energy.
@@ -103,6 +113,7 @@ def store_pruned_vectors(
     rows, heads, dim = values.shape
     assert values.dtype == torch.bfloat16 and dim == HEAD_DIM
     assert cache.is_contiguous() and cache.shape[1] == heads
+    assert cache.shape[0] % PAGE_SIZE == 0
     assert (encoder is None) == (selection is None)
     if rows == 0:
         return
@@ -123,6 +134,7 @@ def store_pruned_vectors(
         HEADS=heads,
         KEEP=cache.shape[2] - BITMAP_BYTES,
         DIM=dim,
+        PAGE=PAGE_SIZE,
         ROTATED=encoder is not None,
         BLOCK_N=block_n,
         num_warps=4,
@@ -197,9 +209,8 @@ def _unpack_pruned_pages(
         page = tl.load(page_table + request.to(tl.int64) * table_stride + index)
         for block in tl.static_range(PAGE // BLOCK_N):
             slot = page.to(tl.int64) * PAGE + block * BLOCK_N + tl.arange(0, BLOCK_N)
-            vector = slot * HEADS + head
-            base = vector * ((DIM // 8 + KEEP) // 4)
-            out = vector[:, None] * DIM + dims[None, :]
+            base = _vector_index(slot, head, HEADS, PAGE) * ((DIM // 8 + KEEP) // 4)
+            out = (slot * HEADS + head)[:, None] * DIM + dims[None, :]
             tl.store(out_k + out, read_vectors(k, base, KEEP, DIM))
             tl.store(out_v + out, read_vectors(v, base, KEEP, DIM))
 
@@ -216,11 +227,13 @@ def unpack_pruned_pages(
 ) -> None:
     """Unpack every page that paged attention reads into the same slots of `out_k` and `out_v`.
 
-    `k` and `v` are [slots, heads, `vector_bytes`], the BF16 outputs [slots, heads, 128].
+    `k` and `v` are caches as `store_pruned_vectors` fills them, the BF16 outputs are laid out
+    as [slots, heads, 128].
     Request `i` reads the first `lengths[i]` tokens of the pages in `page_table[i]`; its last
     page is unpacked whole. The grid depends only on shapes, so CUDA graphs can capture it.
     """
     slots, heads, _ = k.shape
+    assert page_size == PAGE_SIZE
     assert k.shape == v.shape and k.is_contiguous() and v.is_contiguous()
     for out in (out_k, out_v):
         assert out.dtype == torch.bfloat16 and out.is_contiguous()

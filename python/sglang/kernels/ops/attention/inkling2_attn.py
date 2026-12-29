@@ -216,7 +216,15 @@ def rel_bias_partials(
     from sglang.srt.runtime_context import get_platform
     from sglang.srt.utils import get_device_core_count
 
-    assert not pruned or get_platform().is_sm90
+    if pruned:
+        from sglang.kernels.ops.attention.inkling2_pruned_decode_sm90 import (
+            pruned_decode_partials,
+        )
+
+        assert get_platform().is_sm90 and not verify and window_size_left is None
+        return pruned_decode_partials(
+            q, k_cache, v_cache, page_table, seqused_k, rel_bias, softmax_scale
+        )
     # The SM100 kernel needs tcgen05, which SM90 and SM120 lack.
     if not (get_platform().is_sm90 or get_platform().is_sm120):
         assert k_scale is None, "the SM100 bias decode reads a 16-bit cache"
@@ -285,7 +293,6 @@ def rel_bias_partials(
         window_size_left=window_size_left,
         k_scale=k_scale,
         v_scale=v_scale,
-        pruned=pruned,
     )
 
 
