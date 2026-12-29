@@ -180,7 +180,7 @@ def _fake_flash_attn(q, k, v, cu_seqlens_q, cu_seqlens_k, softmax_scale, **_):
     return torch.stack(out).to(q.dtype)
 
 
-def _fake_prefill(q, k, v, indices, cu_q, cu_k, lengths, scale):
+def _fake_prefill(q, k, v, indices, cu_q, cu_k, lengths, scale, max_q, config):
     out = []
     for row in range(q.shape[0]):
         request = int((cu_q[1:] <= row).sum())
@@ -288,7 +288,7 @@ def _check(out, want):
 
 
 def _native_prefill(case, q, selection, spans):
-    """Native's chunk kernel on every request's rows up to its span's end, dense in FP8."""
+    """Native's chunk kernel on every request's rows up to its span's end: the FP8 values in BF16."""
     lengths = torch.tensor([b for _, b in spans], dtype=torch.int32, device=DEVICE)
     new = torch.tensor([b - a for a, b in spans], dtype=torch.int32, device=DEVICE)
     k, v = (
@@ -296,15 +296,17 @@ def _native_prefill(case, q, selection, spans):
         for rows in (case.k, case.v)
     )
     cu_q, cu_k = (F.pad(x.cumsum(0), (1, 0)).int() for x in (new, lengths))
+    wide = q.shape[0] <= remnant_qwen4.MAX_WIDE_QUERIES
     return qsa_backend_module.sparse_gqa_fwd_interface_triton_ck(
         q,
-        k.to(torch.float8_e4m3fn),
-        v.to(torch.float8_e4m3fn),
+        k.bfloat16(),
+        v.bfloat16(),
         selection,
         cu_q,
         cu_k,
         lengths,
         LAYER.scaling,
+        config=(64, 4, 2) if wide else None,
     )
 
 
@@ -312,9 +314,9 @@ def _native_prefill(case, q, selection, spans):
     "survivors, grouped", [(64, False), (256, False), (448, False), (256, True)]
 )
 def test_prefill_reads_pruned_context(monkeypatch, survivors, grouped):
-    """A first chunk attends to its own pruned rows, a second one to the prefix's too.
+    """A first chunk attends to its own pruned rows, later ones to the prefix's too.
 
-    On a GPU the output must equal, bit for bit, native's kernel on the dense FP8 rows: it
+    On a GPU the output must equal, bit for bit, native's kernel on the dense rows: it
     rounds queries and probabilities to BF16, so against the reference it is only close.
     Unpacked in groups, smaller calls may round in another order.
     """
@@ -322,7 +324,10 @@ def test_prefill_reads_pruned_context(monkeypatch, survivors, grouped):
         monkeypatch.setattr(remnant_qwen4, "MAX_UNPACKED_TOKENS", sum(CONTEXTS[:2]))
     case = _Case(monkeypatch, survivors)
     ends = [(0, c * 2 // 3, c) for c in CONTEXTS]
-    for spans in ([e[:2] for e in ends], [e[1:] for e in ends]):
+    # Few enough queries that only the blocks they select are unpacked.
+    small = [(c - max(1, c // 20), c) for c in CONTEXTS]
+    assert sum(b - a for a, b in small) <= remnant_qwen4.MAX_MARKING_QUERIES
+    for spans in ([e[:2] for e in ends], [e[1:] for e in ends], small):
         queries = [(r, p) for r, (a, b) in enumerate(spans) for p in range(a, b)]
         selection = _select([p + 1 for _, p in queries])
         q = case.query(len(queries))
