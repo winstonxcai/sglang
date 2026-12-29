@@ -612,5 +612,7 @@ POSITIONAL_FIELD_ORDER = (
     "max_running_requests_cap",
     "kv_cache_format",
     "kv_cache_survivors",
+    "kv_cache_mask_profile",
+    "kv_cache_mask_profile_sha256",
 )
 # fmt: on
