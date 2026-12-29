@@ -17,6 +17,7 @@ import torch
 import torch.nn.functional as F
 
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
+from sglang.kernels.ops.kvcache.qsa_pruned_rows import unpack_pruned_rows
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
@@ -65,6 +66,7 @@ from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MHATokenToKVPoo
 from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.remnant.qwen4 import is_pruned, prefill_from_pruned
 from sglang.srt.runtime_context import get_parallel, get_spec, get_stream
 from sglang.srt.utils import (
     is_gfx95_supported,
@@ -1895,9 +1897,13 @@ class QwenSparseAttnBackend(AttentionBackend):
             (1, 0),
         ).contiguous()
         fp4_kv = self._fp4_kv(layer.layer_id)
-        if fp4_kv is not None and not save_kv_cache:
-            raise NotImplementedError("FP4 QSA KV is read back from the cache")
-        if not any(prefix_lens) and fp4_kv is None:
+        pruned = is_pruned(self.token_to_kv_pool)
+        reads_back = fp4_kv is not None or pruned
+        if reads_back and not save_kv_cache:
+            raise NotImplementedError(
+                "FP4 and pruned QSA KV are read back from the cache"
+            )
+        if not any(prefix_lens) and not reads_back:
             output = sparse_gqa_fwd_interface_triton(
                 q.contiguous(),
                 k[:num_valid_rows].contiguous(),
@@ -1915,7 +1921,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             sequence_lens, dtype=torch.int32, device=q.device
         )
         max_seqlen = max(sequence_lens, default=1)
-        if save_kv_cache and fp4_kv is None:
+        if save_kv_cache and not reads_back:
             # Every selected token, prefix or new, is in the pool now, so read
             # it in place instead of packing each request's whole context per
             # layer.
@@ -1967,6 +1973,20 @@ class QwenSparseAttnBackend(AttentionBackend):
             kv_scales = (None, None)
         else:
             k_cache, v_cache, kv_scales = fp4_kv
+        if pruned:
+            output = prefill_from_pruned(
+                q,
+                k_cache,
+                v_cache,
+                req_to_token,
+                req_indices,
+                topk_indices,
+                extend_lens,
+                sequence_lens,
+                layer.scaling,
+                sparse_gqa_fwd_interface_triton_ck,
+            )
+            return self._pad_extend_output(output, num_output_rows)
         packed_k, packed_v = pack_qsa_prefill_kv(
             k=k_cache,
             v=v_cache,
@@ -2633,26 +2653,40 @@ class QwenSparseAttnBackend(AttentionBackend):
         packed_k, packed_v = self._get_fa2_scratch(
             scratch_capacity,
             k_buffer.shape[1],
-            k_buffer.shape[2] * (1 if kv_scales is None else 2),
+            q.shape[2],
             q.dtype,
             k_buffer.device,
             in_graph=metadata.is_cuda_graph,
         )
-        qwen_sparse_kv_extraction_compact_triton(
-            k_buffer,
-            v_buffer,
-            self.req_to_token_pool.req_to_token,
-            row_req_pool_indices,
-            topk_indices,
-            sequence_lens,
-            cu_seqlens_k,
-            packed_k,
-            packed_v,
-            batch,
-            topk,
-            k_scales=None if kv_scales is None else kv_scales[0],
-            v_scales=None if kv_scales is None else kv_scales[1],
-        )
+        if is_pruned(pool):
+            unpack_pruned_rows(
+                k_buffer,
+                v_buffer,
+                self.req_to_token_pool.req_to_token,
+                row_req_pool_indices,
+                sequence_lens,
+                cu_seqlens_k,
+                packed_k,
+                packed_v,
+                max_count=topk,
+                indices=topk_indices,
+            )
+        else:
+            qwen_sparse_kv_extraction_compact_triton(
+                k_buffer,
+                v_buffer,
+                self.req_to_token_pool.req_to_token,
+                row_req_pool_indices,
+                topk_indices,
+                sequence_lens,
+                cu_seqlens_k,
+                packed_k,
+                packed_v,
+                batch,
+                topk,
+                k_scales=None if kv_scales is None else kv_scales[0],
+                v_scales=None if kv_scales is None else kv_scales[1],
+            )
         if is_hip():
             relative_indices = torch.arange(
                 topk, dtype=torch.int32, device=q.device

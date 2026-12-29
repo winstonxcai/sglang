@@ -272,6 +272,35 @@ class TestDefaultConfigurator(CustomTestCase):
             constrained = cfg.calculate_pool_sizes_from_max_tokens(1000, page_size=128)
         self.assertEqual(constrained.max_total_num_tokens, 896)  # 1000 // 128 * 128
 
+    def test_pruned_rows_are_budgeted_at_the_size_the_pool_allocates(self):
+        from sglang.srt.model_executor.pool_configurator import DefaultPoolConfigurator
+        from sglang.srt.remnant.qwen4 import PrunedMHATokenToKVPool
+
+        shape = dict(num_kv_heads=2, head_dim=256, v_head_dim=256, num_layers=3)
+        # 2 heads x (key + value) x (32-byte bitmap + the values each keeps)
+        for survivors, token_bytes in ((64, 256), (256, 640), (448, 1024)):
+            with self.subTest(survivors=survivors):
+                mr = _make_model_runner(self, **shape)
+                _publish_config(
+                    self, kv_cache_format="mustafar", kv_cache_survivors=survivors
+                )
+                with mock_cpu_env(kv_size=1):
+                    cell_size = DefaultPoolConfigurator(mr)._cell_size
+                pool = PrunedMHATokenToKVPool(
+                    size=64,
+                    page_size=64,
+                    dtype=torch.float8_e4m3fn,
+                    head_num=2,
+                    head_dim=256,
+                    layer_num=3,
+                    device="cpu",
+                    enable_memory_saver=False,
+                    survivors=survivors,
+                )
+                allocated = sum(b.nbytes for b in pool.k_buffer + pool.v_buffer)
+                self.assertEqual(cell_size, 3 * token_bytes)
+                self.assertEqual(allocated, 128 * cell_size)
+
     def test_npu_bf16_dsa_indexer_sizes_match_target_owners_and_draft_layers(self):
         from sglang.srt.model_executor import pool_configurator
 

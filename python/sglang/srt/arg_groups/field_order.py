@@ -610,5 +610,7 @@ POSITIONAL_FIELD_ORDER = (
     "training_free_loop",
     "shared_experts_dwdp_size",
     "max_running_requests_cap",
+    "kv_cache_format",
+    "kv_cache_survivors",
 )
 # fmt: on

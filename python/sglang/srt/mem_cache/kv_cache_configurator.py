@@ -3261,6 +3261,12 @@ class KVCacheConfigurator:
                 shard_spec=self.kv_shard_spec,
                 shard_group=self.kv_shard_group,
             )
+        if get_model().kv_cache_format != "baseline":
+            from sglang.srt.remnant.qwen4 import PrunedMHATokenToKVPool
+
+            full_pool_class = partial(
+                PrunedMHATokenToKVPool, survivors=get_model().kv_cache_survivors
+            )
         qsa_indexer_dtype = get_model().qsa_indexer_dtype
         if qsa_indexer_dtype != "auto" and qsa_profile is None:
             raise ValueError(
