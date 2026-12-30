@@ -1,6 +1,7 @@
 """Pruned GLM latent rows: `keep_count` raw E4M3 bytes followed by a 64-byte bitmap.
 
-Author: Winston Cai. Attention over these rows is `tilelang_sparse_fwd` with a different load.
+Author: Winston Cai. Attention over these rows is `pruned_attention` on SM90 and `tilelang_sparse_fwd`
+with a different load elsewhere.
 """
 
 from pathlib import Path
@@ -9,9 +10,15 @@ import tilelang
 import tilelang.language as T
 import torch
 
+from sglang.kernels.jit.utils import cache_once, get_jit_cuda_arch, load_jit
 from sglang.kernels.ops.attention.dsa.tilelang_kernel import pass_configs
 
 _HEADERS = Path(__file__).resolve().parents[3] / "jit/include/sgl_kernel"
+
+BITMAP_BYTES = 64
+HEAD_GROUP = 16  # heads of a block of `pruned_attention`
+TILE = 32  # rows that such a block reads at a time
+BLOCKS_PER_SM = 2  # that an SM's registers hold
 
 
 def remnant_source() -> str:
@@ -138,3 +145,69 @@ def rotated_store(
     return rotated_store_kernel(cache.shape[1] - 64)(
         normalized.float() @ encoder, selection, loc, cache
     )
+
+
+@cache_once
+def _attention_module(keep_count: int, warps: int):
+    return load_jit(
+        "glm_pruned_attention_sm90",
+        str(keep_count),
+        str(warps),
+        cuda_files=["dsa/glm_pruned_attention_sm90.cuh"],
+        cuda_wrappers=[
+            ("run", f"sglang::glm_pruned_attention::run<{keep_count}, {warps}>")
+        ],
+    )
+
+
+def supports_pruned_attention(num_heads: int) -> bool:
+    arch = get_jit_cuda_arch()
+    return (arch.major, arch.minor) == (9, 0) and num_heads % HEAD_GROUP == 0
+
+
+def split_count(blocks: int, tiles: int, num_sms: int) -> int:
+    """Parts of each query's rows, so that few queries still fill the GPU."""
+    return max(1, min(BLOCKS_PER_SM * num_sms // blocks, tiles))
+
+
+def pruned_attention(
+    q: torch.Tensor,
+    cache: torch.Tensor,
+    indices: torch.Tensor,
+    sm_scale: float,
+    *,
+    splits: int | None = None,
+    warps: int = 4,
+) -> torch.Tensor:
+    """Attention of BF16 `q` [queries, heads, 512] over the rows `indices` [queries, n] select.
+
+    A negative index selects none, and `n` is a multiple of 32. Returns BF16 [queries, heads, 512].
+    """
+    queries, heads, dim = q.shape
+    cache = cache.view(torch.uint8).view(cache.shape[0], -1)
+    assert q.dtype == torch.bfloat16 and dim == 512 and heads % HEAD_GROUP == 0
+    assert indices.dtype == torch.int32 and indices.shape[1] % TILE == 0
+    assert indices.shape[0] == queries and cache.is_contiguous()
+    if queries == 0:
+        return torch.empty_like(q)
+    if splits is None:
+        splits = split_count(
+            queries * (heads // HEAD_GROUP),
+            indices.shape[1] // TILE,
+            torch.cuda.get_device_properties(q.device).multi_processor_count,
+        )
+    out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
+    parts = (queries, splits, heads) if splits > 1 else (0,)
+    partial = torch.empty((*parts, dim), dtype=q.dtype, device=q.device)
+    lse = torch.empty(parts, dtype=torch.float32, device=q.device)
+    _attention_module(cache.shape[1] - BITMAP_BYTES, warps).run(
+        q.contiguous(),
+        cache,
+        indices.contiguous(),
+        out,
+        partial,
+        lse,
+        splits,
+        sm_scale,
+    )
+    return out

@@ -1421,6 +1421,12 @@ def tilelang_sparse_fwd(
     topk = indices.shape[-1]
     assert topk % 64 == 0, "topk must be padded to a multiple of 64"
 
+    if pruned and tail_dim == 0:
+        from sglang.kernels.ops.attention.dsa import remnant
+
+        if remnant.supports_pruned_attention(num_heads):
+            return remnant.pruned_attention(q, kv, indices[:, 0], sm_scale)
+
     is_fp8_kv = kv.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
     if _is_hip or is_fp8_kv:
         if is_fp8_kv:

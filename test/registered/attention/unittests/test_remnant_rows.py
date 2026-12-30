@@ -696,18 +696,47 @@ def test_glm_rotated_rows_match_reference(keep, n):
     assert not stored[:256].any()
 
 
+@pytest.mark.parametrize("splits", [None, 1, 5, 66])
 @pytest.mark.parametrize("batch", [1, 24, 128])
 @pytest.mark.parametrize("heads", [16, 64])
 @pytest.mark.parametrize("keep", KEEP_COUNTS)
-def test_glm_attention_matches_native_on_dense_rows(keep, heads, batch):
+def test_glm_attention_matches_exact_arithmetic(keep, heads, batch, splits):
+    from sglang.kernels.ops.attention.dsa.remnant import pruned_attention
     from sglang.kernels.ops.attention.dsa.tilelang_kernel import tilelang_sparse_fwd
 
     with get_context().override_server_args(device="cuda"):
         cache, dense = glm_cache(keep)
+        cache.view(torch.uint8)[0] = 0x7F  # NaN: a masked index must not read slot 0
         indices = torch.randint(256, 769, (batch, 1, 2112), device="cuda").int()
         indices[:, :, 2050:] = -1
         indices[0, :, :1000] = -1
+        if batch > 1:
+            indices[1] = -1
         q = torch.randn((batch, heads, 512), device="cuda", dtype=torch.bfloat16)
+        q *= torch.logspace(-2, 2, batch * heads, device="cuda").view(batch, heads, 1)
+        if splits is None:
+            out = tilelang_sparse_fwd(q, cache, indices, SCALE, pruned=True)
+        else:
+            out = pruned_attention(q, cache, indices[:, 0], SCALE, splits=splits)
+        values = dense[:, 0].float()
+        for i in range(batch):
+            rows = values[indices[i, 0][indices[i, 0] >= 0].long()]
+            weights = (q[i].float() @ rows.T * SCALE).softmax(-1)
+            # The queries keep FP16's 11 bits, and the output BF16's 8.
+            torch.testing.assert_close(
+                out[i].float(), weights @ rows, rtol=2**-7, atol=2e-3
+            )
+
+
+@pytest.mark.parametrize("keep", KEEP_COUNTS)
+def test_glm_attention_of_other_head_counts_matches_native(keep):
+    from sglang.kernels.ops.attention.dsa.tilelang_kernel import tilelang_sparse_fwd
+
+    with get_context().override_server_args(device="cuda"):
+        cache, dense = glm_cache(keep)
+        indices = torch.randint(256, 769, (24, 1, 2112), device="cuda").int()
+        indices[:, :, 2050:] = -1
+        q = torch.randn((24, 8, 512), device="cuda", dtype=torch.bfloat16)
         torch.testing.assert_close(
             tilelang_sparse_fwd(q, cache, indices, SCALE, pruned=True),
             tilelang_sparse_fwd(q, dense, indices, SCALE),
