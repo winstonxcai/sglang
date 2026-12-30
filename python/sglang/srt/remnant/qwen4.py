@@ -10,6 +10,7 @@ basis folds into the model's weights: the backend rotates each query and output.
 Author: Winston Cai.
 """
 
+from contextlib import nullcontext
 from itertools import accumulate
 from typing import Callable, Optional, Sequence
 
@@ -23,8 +24,10 @@ from sglang.kernels.ops.kvcache.qsa_pruned_rows import (
     unpack_pruned_rows,
 )
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.mem_cache.memory_pool import (
     HybridLinearKVPool,
+    KvBufferDesc,
     MHATokenToKVPool,
     unwrap_write_loc,
 )
@@ -59,29 +62,60 @@ def server_masks(kv_heads: int) -> list[LayerMask]:
     return [masks[layer] for layer in sorted(masks)]
 
 
-def row_survivors(masks: Sequence[LayerMask]) -> int:
-    """Values of 512 that every row keeps; `validate` checks that a profile has one count."""
-    return masks[0].keep_count if masks else get_model().kv_cache_survivors
+def vector_sizes(masks: Sequence[LayerMask], layers: int) -> list[int]:
+    """Bytes of one head's key, or value, in each full-attention layer."""
+    if masks:
+        return [vector_bytes(mask.keep_count) for mask in masks]
+    return [vector_bytes(get_model().kv_cache_survivors)] * layers
 
 
 class PrunedMHATokenToKVPool(MHATokenToKVPool):
-    """Native pool whose key and value vectors are narrowed to a bitmap and the kept codes."""
+    """Native pool whose key and value vectors are narrowed to a bitmap and the kept codes.
 
-    def __init__(
-        self, *args, survivors: int, masks: Sequence[LayerMask] = (), **kwargs
-    ) -> None:
-        self.vector_bytes = vector_bytes(survivors)
+    Trained masks may keep another count in each layer, so each has its own row width.
+    """
+
+    def __init__(self, *args, masks: Sequence[LayerMask] = (), **kwargs) -> None:
+        self.masks = masks
         super().__init__(*args, **kwargs)
         self.bases = [KVBasis()] * self.layer_num
         if masks:
             first = get_parallel().attn_tp_rank * self.head_num
             heads = slice(first, first + self.head_num)
             self.bases = [KVBasis.from_mask(m, heads, self.device) for m in masks]
-            assert len(self.bases) == self.layer_num
 
-    def _kv_buffer_shapes(self):
-        shape = (self.size + self.page_size, self.head_num, self.vector_bytes)
-        return shape, shape
+    def _layer_shapes(self) -> list[tuple[int, int, int]]:
+        sizes = vector_sizes(self.masks, self.layer_num)
+        assert len(sizes) == self.layer_num
+        return [(self.size + self.page_size, self.head_num, size) for size in sizes]
+
+    def _create_buffers_normal(self) -> None:
+        with (
+            self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE),
+            torch.cuda.use_mem_pool(self.custom_mem_pool)
+            if self.enable_custom_mem_pool
+            else nullcontext(),
+        ):
+            self.k_buffer, self.v_buffer = (
+                [
+                    torch.zeros(shape, dtype=self.store_dtype, device=self.device)
+                    for shape in self._layer_shapes()
+                ]
+                for _ in range(2)
+            )
+
+    def _build_kv_buffer_descs(self) -> list[KvBufferDesc]:
+        itemsize = self.store_dtype.itemsize
+        return [
+            KvBufferDesc(
+                f"{part}{layer}",
+                shape,
+                row_bytes=shape[1] * shape[2] * itemsize,
+                tokens_per_row=1,
+            )
+            for part in "kv"
+            for layer, shape in enumerate(self._layer_shapes())
+        ]
 
     def set_kv_buffer(
         self,

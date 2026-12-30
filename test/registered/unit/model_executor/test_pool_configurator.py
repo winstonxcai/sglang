@@ -278,14 +278,16 @@ class TestDefaultConfigurator(CustomTestCase):
 
         shape = dict(num_kv_heads=2, head_dim=256, v_head_dim=256, num_layers=3)
         basis = torch.eye(256).expand(2, 2, 256, 256)
-        mask = rotation.LayerMask(128, basis, basis, torch.zeros(2, 2, 256))
-        trained = dict.fromkeys((3, 7, 11), mask)
+        trained = {
+            layer: rotation.LayerMask(keep, basis, basis, torch.zeros(2, 2, 256))
+            for layer, keep in ((3, 192), (7, 64), (11, 192))
+        }
         # 2 heads x (key + value) x (32-byte bitmap + the values each keeps)
         for survivors, masks, token_bytes in (
-            (64, {}, 256),
-            (256, {}, 640),
-            (448, {}, 1024),
-            (256, trained, 384),  # the profile's count wins
+            (64, {}, 3 * 256),
+            (256, {}, 3 * 640),
+            (448, {}, 3 * 1024),
+            (256, trained, 512 + 256 + 512),  # the profile's counts win
         ):
             with (
                 self.subTest(survivors=survivors, trained=bool(masks)),
@@ -309,12 +311,17 @@ class TestDefaultConfigurator(CustomTestCase):
                         layer_num=3,
                         device="cpu",
                         enable_memory_saver=False,
-                        survivors=qwen4.row_survivors(served),
                         masks=served,
                     )
                 allocated = sum(b.nbytes for b in pool.k_buffer + pool.v_buffer)
-                self.assertEqual(cell_size, 3 * token_bytes)
+                self.assertEqual(cell_size, token_bytes)
                 self.assertEqual(allocated, 128 * cell_size)
+                descs = pool._build_kv_buffer_descs()
+                self.assertEqual(
+                    [desc.shape for desc in descs],
+                    [tuple(b.shape) for b in pool.k_buffer + pool.v_buffer],
+                )
+                self.assertEqual(sum(desc.row_bytes for desc in descs), cell_size)
 
     def test_npu_bf16_dsa_indexer_sizes_match_target_owners_and_draft_layers(self):
         from sglang.srt.model_executor import pool_configurator

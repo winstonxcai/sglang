@@ -269,7 +269,13 @@ class _Case:
                 qsa_backend_module, "sparse_gqa_fwd_interface_triton_ck", _fake_prefill
             )
         self.keep = survivors // 2
-        self.masks = [_mask(survivors, seed) for seed in (8, 9)] if rotated else []
+        # The other layer keeps another count, as under a global budget.
+        self.masks = [_mask(survivors, 8), _mask(192, 9)] if rotated else []
+        monkeypatch.setattr(
+            remnant_qwen4,
+            "get_model",
+            lambda: SimpleNamespace(kv_cache_survivors=survivors),
+        )
         monkeypatch.setattr(
             remnant_qwen4, "get_parallel", lambda: SimpleNamespace(attn_tp_rank=0)
         )
@@ -282,9 +288,7 @@ class _Case:
             full_attention_layer_ids=[LAYER.layer_id, 7],
             device=DEVICE,
             mamba_pool=SimpleNamespace(),
-            full_kv_pool_class=partial(
-                PrunedMHATokenToKVPool, survivors=survivors, masks=self.masks
-            ),
+            full_kv_pool_class=partial(PrunedMHATokenToKVPool, masks=self.masks),
         )
         slots = torch.randperm(POOL_SLOTS - 64) + 64
         self.table = torch.zeros(9, max(CONTEXTS), dtype=torch.int32, device=DEVICE)

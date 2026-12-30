@@ -80,10 +80,12 @@ class TestKVCacheFormat(CustomTestCase):
         with tempfile.TemporaryDirectory() as folder:
             profile = _write_profile(Path(folder) / "profile.pt")
             self.validate(**INKLING2_LAUNCH, **profile)
-            # Inkling 2's layers can keep different counts.
-            profile = _write_profile(Path(folder) / "mixed.pt", keep_count="mixed")
+            # Layers can keep different counts.
+            mixed = dict(keep_count="mixed")
+            profile = _write_profile(Path(folder) / "mixed.pt", **mixed)
             self.validate(**INKLING2_LAUNCH, **profile)
-            self.validate(**_write_profile(Path(folder) / "qwen4.pt", dim=256))
+            profile = _write_profile(Path(folder) / "qwen4.pt", dim=256, **mixed)
+            self.validate(**profile)
 
     def test_paths_that_would_misread_a_row_are_rejected(self):
         for changes, message in (
@@ -136,7 +138,6 @@ class TestKVCacheFormat(CustomTestCase):
             for profile, message in (
                 (dict(layers=[5, 11]), "covers cache layers"),
                 (dict(dim=128), "encoder is not FP32"),
-                (dict(keep_count="mixed"), "same count"),
             ):
                 launch = _write_profile(path, **(dict(dim=256) | profile))
                 with (

@@ -27,7 +27,6 @@ def _qwen4_problems(args: Any, model_config: Any) -> list[str]:
             args,
             qwen4.mask_shape(model_config.get_total_num_kv_heads()),
             model_config.hf_text_config.full_attention_layer_ids,
-            one_count=True,
         )
     return problems
 
@@ -49,12 +48,9 @@ def _inkling2_problems(args: Any, model_config: Any) -> list[str]:
 
 
 def _mask_profile_problems(
-    args: Any, shape: tuple[int, int, int], layers: Sequence[int], one_count=False
+    args: Any, shape: tuple[int, int, int], layers: Sequence[int]
 ) -> list[str]:
-    """Why the trained rotations cannot serve this model; reads the profile.
-
-    `one_count`: the model's pool has one row width for all layers.
-    """
+    """Why the trained rotations cannot serve this model; reads the profile."""
     if args.kv_cache_mask_profile is None:
         if args.kv_cache_format == "attune":
             return ["it needs --kv-cache-mask-profile"]
@@ -77,8 +73,6 @@ def _mask_profile_problems(
     counts = {mask.keep_count for mask in masks.values()}
     if not counts <= set(SURVIVORS):
         problems.append(f"the mask profile keeps a count outside {list(SURVIVORS)}")
-    if one_count and len(counts) > 1:
-        problems.append("the mask profile must keep the same count in every layer")
     return problems
 
 
