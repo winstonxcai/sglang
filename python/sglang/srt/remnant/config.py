@@ -9,17 +9,23 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsv4.sparse_prefill_utils import (
     use_dsv4_q8kv8_sparse_prefill,
 )
-from sglang.srt.remnant.rotation import load_masks, mask_owners, rotated_dim
+from sglang.srt.remnant.rotation import (
+    layer_survivors,
+    load_masks,
+    mask_owners,
+    rotated_dim,
+)
 from sglang.srt.runtime_context import get_platform
 
 KEEP_COUNTS = range(64, 449, 64)
+MODEL_TYPES = ("deepseek_v4", "deepseek_v41", "glm5_next_text")
 
 
 def mask_profile_problems(args: Any, config: Any) -> list[str]:
     """Why the trained rotations cannot serve this model; reads the profile."""
     if args.kv_cache_format != "attune":
         return ["--kv-cache-mask-profile needs --kv-cache-format attune"]
-    if config.model_type not in ("deepseek_v4", "deepseek_v41", "glm5_next_text"):
+    if config.model_type not in MODEL_TYPES:
         return []  # `validate` refuses the model
     if args.enable_lora or args.lora_paths:
         return ["LoRA adapters are trained in the basis that the mask profile replaces"]
@@ -44,6 +50,26 @@ def mask_profile_problems(args: Any, config: Any) -> list[str]:
         problems.append(f"the mask profile must rotate {dim} values on this model")
     if any(mask.keep_count not in KEEP_COUNTS for mask in masks.values()):
         problems.append(f"the mask profile keeps a count outside {list(KEEP_COUNTS)}")
+    return problems
+
+
+def layer_survivors_problems(args: Any, config: Any) -> list[str]:
+    """Why the per-layer counts cannot be used."""
+    name = "--kv-cache-layer-survivors"
+    if args.kv_cache_format != "mustafar":
+        return [f"{name} needs --kv-cache-format mustafar"]
+    if config.model_type not in MODEL_TYPES:
+        return []  # `validate` refuses the model
+    try:
+        counts = layer_survivors(args.kv_cache_layer_survivors)
+    except ValueError as error:
+        return [f"{name} must be LAYER=COUNT pairs, such as 2=192,20=320: {error}"]
+    problems = []
+    layers = sorted(set(mask_owners(config).values()))
+    if not counts.keys() <= set(layers):
+        problems.append(f"{name} may only name layers that own pruned rows: {layers}")
+    if any(count not in KEEP_COUNTS for count in counts.values()):
+        problems.append(f"{name} counts must be among {list(KEEP_COUNTS)}")
     return problems
 
 
@@ -86,6 +112,8 @@ def validate(args: Any, model_config: Any) -> None:
             problems.append("both DSA backends must be tilelang")
     else:
         problems.append(f"model type {config.model_type} is not supported")
+    if args.kv_cache_layer_survivors is not None:
+        problems += layer_survivors_problems(args, config)
     if args.kv_cache_format == "attune" and args.kv_cache_mask_profile is None:
         problems.append("it needs --kv-cache-mask-profile")
     if args.kv_cache_mask_profile is not None:

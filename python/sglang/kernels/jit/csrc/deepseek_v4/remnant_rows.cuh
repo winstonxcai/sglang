@@ -20,6 +20,8 @@
 
 namespace sglang {
 
+constexpr int kRemnantStoreRows = 8;  // Rows of a block of remnant_store_kernel.
+
 template <int kKeep, uint32_t kPageBits>
 struct RemnantPage {
   static constexpr int64_t kPageSize = int64_t{1} << kPageBits;
@@ -69,33 +71,50 @@ __device__ __forceinline__ void remnant_store_row(
   }
 }
 
-/// \brief V4.1: prune and store finished (normed and rotated) bf16 rows, one block per row.
+/// \brief V4.1: prune and store finished (normed and rotated) bf16 rows, one warp per row.
 template <int kKeep, uint32_t kPageBits, typename IndicesT>
 __global__ void remnant_store_kernel(
-    const bf16_t* __restrict__ input, uint8_t* __restrict__ cache, const IndicesT* __restrict__ indices) {
-  __shared__ uint32_t keys[512];
-  __shared__ uint32_t masks[16];
-  __shared__ float amax[16];
-
+    const bf16_t* __restrict__ input, uint8_t* __restrict__ cache, const IndicesT* __restrict__ indices, int64_t rows) {
+  using Page = RemnantPage<kKeep, kPageBits>;
+  const int lane = threadIdx.x % 32;
+  const int64_t i = int64_t{blockIdx.x} * kRemnantStoreRows + threadIdx.x / 32;
+  if (i >= rows) return;
   // Slot 0 pads several rows of a batch at once, so no row may write it.
-  const int64_t slot = indices[blockIdx.x];
+  const int64_t slot = indices[i];
   if (slot <= 0) return;
 
-  const bf16_t* x = input + int64_t{blockIdx.x} * 512;
-  uint32_t key[2];
-  float v[2];
+  const uint16_t* x = reinterpret_cast<const uint16_t*>(input) + i * 512 + lane;
+  uint32_t bits[16], magnitude[16], masks[16];
 #pragma unroll
-  for (int half = 0; half < 2; ++half) {
-    const int c = threadIdx.x + half * 256;
-    // The lower coordinate wins a tie.
-    key[half] = (uint32_t(__bfloat16_as_ushort(x[c]) & 0x7fff) << 9) | (511 - c);
-    keys[c] = key[half];
-    v[half] = __bfloat162float(x[c]);
+  for (int g = 0; g < 16; ++g) {
+    bits[g] = x[32 * g];
+    magnitude[g] = bits[g] & 0x7fff;
   }
-  const uint32_t cutoff = remnant_cutoff<kKeep>(keys);
-  // Like the V4 store, a scale covers every coordinate of its tile, kept or not.
-  const bool kept[2] = {key[0] >= cutoff, key[1] >= cutoff};
-  remnant_store_row<kKeep, kPageBits>(cache, slot, v, kept, masks, amax);
+  remnant_select<kKeep, 15, true>(magnitude, masks);
+
+  uint8_t* row = cache + Page::row_offset(slot);
+  int before = 0;  // Kept coordinates in the tiles before this one.
+#pragma unroll
+  for (int tile = 0; tile < 8; ++tile) {
+    // Like the V4 store, a scale covers every coordinate of its tile, kept or not.
+    const uint32_t peak = __reduce_max_sync(0xffffffffu, max(magnitude[2 * tile], magnitude[2 * tile + 1]));
+    const float scale = fmaxf(1e-4f, __uint_as_float(peak << 16)) / kFP8E4M3Max;
+    const int32_t exponent = deepseek_v4::fp8::cast_to_ue8m0(scale);
+    if (lane == tile) {
+      reinterpret_cast<uint64_t*>(row + kKeep)[tile] = remnant_bitmap_word(masks, tile);
+      cache[Page::scale_offset(slot) + tile] = exponent;
+    }
+    const float inverse = deepseek_v4::fp8::inv_scale_ue8m0(exponent);
+#pragma unroll
+    for (int g = 2 * tile; g < 2 * tile + 2; ++g) {
+      if (masks[g] >> lane & 1) {
+        const float code = __uint_as_float(bits[g] << 16) * inverse;
+        row[before + __popc(masks[g] & ((uint32_t{1} << lane) - 1))] =
+            __nv_fp8_e4m3(deepseek_v4::fp8::fp8_e4m3_clip(code)).__x;
+      }
+      before += __popc(masks[g]);
+    }
+  }
 }
 
 /// \brief V4: prune raw fp32 latents, RMSNorm what is left and store it, one block per row.
@@ -162,10 +181,39 @@ __global__ void remnant_norm_store_kernel(
   remnant_store_row<kKeep, kPageBits>(cache, slot, v, kept, masks, scratch);
 }
 
-/// \brief Expand rows into pages of the 584-byte V4 layout, 32 rows per block.
-/// Thread 4 * row + part writes coordinate octets part, part + 4, ... of one row.
+/// \brief Eight E4M3 codes times the power of two of their ue8m0 scale, as bf16 with the low code first.
+/// Exact, since a stored scale is at least 2^-22 and so every product is a normal bf16 or zero.
+__device__ __forceinline__ uint4 remnant_bf16x8(uint2 codes, uint32_t scale) {
+  const uint32_t factor_bits = (scale << 7) * 0x10001u;  // The scale byte is a bf16's exponent field.
+  const __nv_bfloat162 factor = reinterpret_cast<const __nv_bfloat162&>(factor_bits);
+  const uint32_t pairs[4] = {codes.x, codes.x >> 16, codes.y, codes.y >> 16};
+  uint32_t out[4];
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const __half2 half{__nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(pairs[k]), __NV_E4M3)};
+    const float2 v = __half22float2(half);
+    reinterpret_cast<__nv_bfloat162&>(out[k]) = __hmul2(__floats2bfloat162_rn(v.x, v.y), factor);
+  }
+  return uint4{out[0], out[1], out[2], out[3]};
+}
+
+/// \brief Four (real, imaginary) bf16 pairs times four complex values, rounded to bf16 once.
+__device__ __forceinline__ uint4 remnant_rotate(uint4 values, const float2* freqs) {
+  const uint32_t pairs[4] = {values.x, values.y, values.z, values.w};
+  uint32_t out[4];
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const float2 v = {__uint_as_float(pairs[k] << 16), __uint_as_float(pairs[k] & 0xffff0000u)};
+    const float2 f = freqs[k];
+    reinterpret_cast<__nv_bfloat162&>(out[k]) = __floats2bfloat162_rn(v.x * f.x - v.y * f.y, v.x * f.y + v.y * f.x);
+  }
+  return uint4{out[0], out[1], out[2], out[3]};
+}
+
+/// \brief Expand rows into pages of the 584-byte V4 layout or, with kBf16, into consecutive bf16
+/// rows, 32 rows per block. Thread 4 * row + part writes octets part, part + 4, ... of one row.
 /// \param freqs With kRotate, the RoPE table: 32 interleaved complex values per position.
-template <int kKeep, uint32_t kPageBits, bool kRotate, typename IndicesT>
+template <int kKeep, uint32_t kPageBits, bool kBf16, bool kRotate, typename IndicesT>
 __global__ void remnant_expand_kernel(
     const uint8_t* __restrict__ cache,
     const IndicesT* __restrict__ indices,
@@ -190,7 +238,7 @@ __global__ void remnant_expand_kernel(
   __syncwarp();
   if (i >= rows) return;
 
-  uint8_t* data = out + Dense::data_offset(i);
+  uint8_t* data = out + (kBf16 ? i * 1024 : Dense::data_offset(i));
   int before = 0;
 #pragma unroll
   for (int j = 0; j < 16; ++j) {
@@ -200,29 +248,18 @@ __global__ void remnant_expand_kernel(
     const uint2 codes = remnant_expand8<kKeep>(row, rank, uint32_t(word >> (56 - 8 * octet)) & 0xff);
     if (j % 2 == 1) before += __popcll(word);
     const int c = 32 * j + 8 * part;
-    if (c >= 448) {
-      const float scale = __uint_as_float((scales.y >> 24) << 23);
-      const uint32_t code[2] = {codes.x, codes.y};
-      uint32_t pairs[4];
-#pragma unroll
-      for (int k = 0; k < 4; ++k) {
-        __nv_fp8_e4m3 real, imag;
-        real.__x = code[k / 2] >> (16 * (k % 2));
-        imag.__x = code[k / 2] >> (16 * (k % 2) + 8);
-        float2 v = {float(real) * scale, float(imag) * scale};
-        if constexpr (kRotate) {
-          const float2 f = reinterpret_cast<const float2*>(freqs)[int64_t{positions[slot]} * 32 + (c - 448) / 2 + k];
-          v = {v.x * f.x - v.y * f.y, v.x * f.y + v.y * f.x};
-        }
-        pairs[k] = uint32_t{__bfloat16_as_ushort(__float2bfloat16_rn(v.x))} |
-                   uint32_t{__bfloat16_as_ushort(__float2bfloat16_rn(v.y))} << 16;
-      }
-      *reinterpret_cast<uint4*>(data + 2 * c - 448) = uint4{pairs[0], pairs[1], pairs[2], pairs[3]};
+    if (kBf16 || c >= 448) {
+      const uint32_t scale = (j < 8 ? scales.x : scales.y) >> (8 * (j / 2 % 4)) & 0xff;
+      uint4 values = remnant_bf16x8(codes, scale);
+      if (kRotate && c >= 448)
+        values = remnant_rotate(
+            values, reinterpret_cast<const float2*>(freqs) + int64_t{positions[slot]} * 32 + (c - 448) / 2);
+      *reinterpret_cast<uint4*>(data + (kBf16 ? 2 * c : 2 * c - 448)) = values;
     } else {
       *reinterpret_cast<uint2*>(data + c) = codes;
     }
   }
-  if (part == 0) *reinterpret_cast<uint2*>(out + Dense::scale_offset(i)) = scales;
+  if (!kBf16 && part == 0) *reinterpret_cast<uint2*>(out + Dense::scale_offset(i)) = scales;
 }
 
 template <int kKeep, uint32_t kPageSize, typename IndicesT>
@@ -242,11 +279,14 @@ struct RemnantRowsKernel {
     TensorMatcher({N}).with_dtype<IndicesT>().with_device(device).verify(indices);
     match_cache(cache, device);
     if (N.unwrap() == 0) return;
-    LaunchKernel(static_cast<uint32_t>(N.unwrap()), 256, device.unwrap())(
+    const int64_t rows = N.unwrap();
+    LaunchKernel(
+        static_cast<uint32_t>(div_ceil(rows, int64_t{kRemnantStoreRows})), 32 * kRemnantStoreRows, device.unwrap())(
         remnant_store_kernel<kKeep, kPageBits, IndicesT>,
         static_cast<const bf16_t*>(input.data_ptr()),
         static_cast<uint8_t*>(cache.data_ptr()),
-        static_cast<const IndicesT*>(indices.data_ptr()));
+        static_cast<const IndicesT*>(indices.data_ptr()),
+        rows);
   }
 
   /// Prune, normalize and quantize raw fp32 latents into `cache`; see remnant_norm_store_kernel.
@@ -289,55 +329,62 @@ struct RemnantRowsKernel {
         compress_ratio);
   }
 
-  /// Expand the rows at `indices` into consecutive slots of V4 pages.
-  static void to_pages(tvm::ffi::TensorView cache, tvm::ffi::TensorView indices, tvm::ffi::TensorView out) {
-    expand<false>(cache, indices, out, nullptr, nullptr);
-  }
-
-  /// `to_pages`, rotating the last 64 coordinates by `freqs[positions[slot]]`.
-  static void to_rotated_pages(
+  /// Expand the rows at `indices` into consecutive slots of V4 pages. With a RoPE table, rotate the
+  /// last 64 coordinates by `freqs[positions[slot]]`.
+  static void to_pages(
       tvm::ffi::TensorView cache,
       tvm::ffi::TensorView indices,
       tvm::ffi::TensorView out,
-      tvm::ffi::TensorView freqs,
-      tvm::ffi::TensorView positions) {
-    using namespace host;
-    auto device = SymbolicDevice{};
-    device.set_options<kDLCUDA>();
-    TensorMatcher({-1, 64}).with_dtype<float>().with_device(device).verify(freqs);
-    TensorMatcher({cache.size(0) * int64_t{kPageSize}}).with_dtype<int32_t>().with_device(device).verify(positions);
-    expand<true>(
-        cache,
-        indices,
-        out,
-        static_cast<const float*>(freqs.data_ptr()),
-        static_cast<const int32_t*>(positions.data_ptr()));
+      tvm::ffi::Optional<tvm::ffi::TensorView> freqs,
+      tvm::ffi::Optional<tvm::ffi::TensorView> positions) {
+    host::TensorMatcher({-1, -1}).with_strides({kDensePageBytes, 1}).with_dtype<uint8_t>().verify(out);
+    expand<false>(cache, indices, out, freqs, positions);
+  }
+
+  /// `to_pages` into consecutive bf16 rows.
+  static void to_rows(
+      tvm::ffi::TensorView cache,
+      tvm::ffi::TensorView indices,
+      tvm::ffi::TensorView out,
+      tvm::ffi::Optional<tvm::ffi::TensorView> freqs,
+      tvm::ffi::Optional<tvm::ffi::TensorView> positions) {
+    host::TensorMatcher({indices.size(0), 512}).with_dtype<bf16_t>().ensure_alignment(16).verify(out);
+    expand<true>(cache, indices, out, freqs, positions);
   }
 
  private:
-  template <bool kRotate>
+  template <bool kBf16>
   static void expand(
       tvm::ffi::TensorView cache,
       tvm::ffi::TensorView indices,
       tvm::ffi::TensorView out,
-      const float* freqs,
-      const int32_t* positions) {
+      tvm::ffi::Optional<tvm::ffi::TensorView> freqs,
+      tvm::ffi::Optional<tvm::ffi::TensorView> positions) {
     using namespace host;
     auto N = SymbolicSize{"num_tokens"};
     auto device = SymbolicDevice{};
     device.set_options<kDLCUDA>();
-    TensorMatcher({-1, -1}).with_strides({kDensePageBytes, 1}).with_dtype<uint8_t>().with_device(device).verify(out);
     TensorMatcher({N}).with_dtype<IndicesT>().with_device(device).verify(indices);
     match_cache(cache, device);
+    const bool rotate = freqs.has_value();
+    if (rotate) {
+      TensorMatcher({-1, 64}).with_dtype<float>().with_device(device).verify(freqs.value());
+      TensorMatcher({cache.size(0) * int64_t{kPageSize}})
+          .with_dtype<int32_t>()
+          .with_device(device)
+          .verify(positions.value());
+    }
     const int64_t rows = N.unwrap();
     if (rows == 0) return;
+    const auto kernel = rotate ? remnant_expand_kernel<kKeep, kPageBits, kBf16, true, IndicesT>
+                               : remnant_expand_kernel<kKeep, kPageBits, kBf16, false, IndicesT>;
     LaunchKernel(static_cast<uint32_t>(div_ceil(rows, int64_t{32})), 128, device.unwrap())(
-        remnant_expand_kernel<kKeep, kPageBits, kRotate, IndicesT>,
+        kernel,
         static_cast<const uint8_t*>(cache.data_ptr()),
         static_cast<const IndicesT*>(indices.data_ptr()),
         static_cast<uint8_t*>(out.data_ptr()),
-        freqs,
-        positions,
+        rotate ? static_cast<const float*>(freqs.value().data_ptr()) : nullptr,
+        rotate ? static_cast<const int32_t*>(positions.value().data_ptr()) : nullptr,
         rows);
   }
 

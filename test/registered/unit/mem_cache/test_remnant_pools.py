@@ -87,6 +87,7 @@ def launch_args(**changes):
         enable_lora=None,
         lora_paths=None,
         kv_cache_survivors=256,
+        kv_cache_layer_survivors=None,
         speculative_algorithm=None,
         disaggregation_mode="null",
         dcp_size=1,
@@ -118,6 +119,26 @@ class TestRemnantLaunchChecks(CustomTestCase):
         for hf_config in (GLM, DSV4, DSV41):
             for keep in (64, 256, 448):
                 self.validate(hf_config, kv_cache_survivors=keep)
+
+    def test_layers_can_keep_their_own_counts(self):
+        for hf_config, pairs in (
+            (DSV41, "2=192,3=320"),
+            (GLM, "3=64"),
+            (DSV4, "1=448"),
+        ):
+            self.validate(hf_config, kv_cache_layer_survivors=pairs)
+        for changes in (
+            dict(kv_cache_layer_survivors="4=128"),  # layer 4 reads the rows of layer 3
+            dict(kv_cache_layer_survivors="2=100"),
+            dict(kv_cache_layer_survivors="2"),
+            dict(kv_cache_layer_survivors="2=64,2=128"),
+            dict(kv_cache_layer_survivors="2=64", kv_cache_format="attune"),
+        ):
+            with (
+                self.subTest(changes=changes),
+                self.assertRaisesRegex(ValueError, "--kv-cache-layer-survivors"),
+            ):
+                self.validate(DSV41, **changes)
 
     def test_rejects_paths_that_cannot_read_pruned_rows(self):
         for hf_config, changes in (
@@ -470,6 +491,47 @@ class TestRemnantPools(CustomTestCase):
         planner.c4_shrink_factor, planner.indexer_bytes_per_token = 1, 68
         planner.stage_owner_layers = pool.sources_by_ratio
         self.assertEqual(2 * planner._compressed_bytes_per_full_token(4), total)
+
+    def test_each_v41_owner_can_keep_its_own_count(self):
+        self.publish("mustafar", kv_cache_layer_survivors="2=128,3=320")
+        pool = self.make_v41_pool()
+        planner = object.__new__(DSV4PoolConfigurator)
+        planner.kv_bytes, planner.low_ratio_index_bytes = 584, 68
+        planner.stage_owner_layers = pool.sources_by_ratio
+        for layer_id, ratio, keep_count in ((2, 2, 128), (3, 1, 320), (4, 1, 320)):
+            row_bytes = keep_count + 72
+            self.assertEqual(pool.get_extra_key_bytes_per_token(layer_id), row_bytes)
+            page_bytes = pool.get_extra_key_buffer(layer_id).shape[1]
+            self.assertEqual(page_bytes, 256 // ratio * row_bytes)
+            planned = planner._compressed_bytes_per_full_token(ratio)
+            self.assertEqual(planned, (row_bytes + 68) / ratio)
+        self.publish("mustafar", kv_cache_layer_survivors="3=128")
+        self.assertEqual(row_widths([1, 3], 256), [320, 192])
+
+    def test_layers_with_one_selection_share_one_unpack(self):
+        """V4.1 Flash unpacks once at each index source, V4 at every layer."""
+        sources = [2, 8, 14, 20, 24, 28, 32, 36]
+        config = SimpleNamespace(index_source_layer_ids=sources, num_hidden_layers=40)
+        shared, pool, slots = dsv4.SharedPages(config), Mock(), object()
+        for _ in range(2):  # two steps
+            pool.expand_pages.side_effect = lambda source, _: (source, object())
+            pool.expand_pages.reset_mock()
+            seen = {}
+            for layer_id in range(2, 40):
+                owner = max(i for i in (2, 8, 14, 20) if i <= layer_id)
+                pages = shared.expand(layer_id, pool, owner, slots)
+                self.assertEqual(pages[0], owner)
+                selection = max(i for i in sources if i <= layer_id)
+                self.assertIs(seen.setdefault(selection, pages), pages)
+            self.assertEqual(pool.expand_pages.call_count, len(sources))
+            self.assertIsNone(shared.pages)
+
+        config = SimpleNamespace(index_source_layer_ids=[], num_hidden_layers=4)
+        shared = dsv4.SharedPages(config)
+        pool.expand_pages.reset_mock()
+        for layer_id in (1, 3):
+            shared.expand(layer_id, pool, layer_id, slots)
+        self.assertEqual(pool.expand_pages.call_count, 2)
 
     def test_only_masked_layers_rotate_their_window_rows(self):
         masks = self.publish_masks()

@@ -88,10 +88,22 @@ def layer_masks() -> dict[int, LayerMask]:
     return load_masks(args.kv_cache_mask_profile, args.kv_cache_mask_profile_sha256)
 
 
+def layer_survivors(pairs: str | None) -> dict[int, int]:
+    """``--kv-cache-layer-survivors`` by layer. Raises ValueError if it is malformed."""
+    counts = {}
+    for pair in pairs.split(",") if pairs else ():
+        layer, _, count = pair.partition("=")
+        if int(layer) in counts:
+            raise ValueError(f"layer {int(layer)} is given twice")
+        counts[int(layer)] = int(count)
+    return counts
+
+
 def keep_counts(layers: Sequence[int], keep_count: int) -> list[int]:
-    """What each of `layers` keeps: its trained mask's count, or `keep_count` without one."""
-    masks = layer_masks()
-    return [masks[i].keep_count if i in masks else keep_count for i in layers]
+    """What each of `layers` keeps: its own count from the launch, or `keep_count`."""
+    counts = layer_survivors(get_model().kv_cache_layer_survivors)
+    counts |= {layer: mask.keep_count for layer, mask in layer_masks().items()}
+    return [counts.get(layer, keep_count) for layer in layers]
 
 
 def rotated_dim(config: Any) -> int:
