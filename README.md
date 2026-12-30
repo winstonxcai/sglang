@@ -58,7 +58,7 @@ The same flags cover Inkling 2 Mini on SM90 GPUs. A looped layer keeps separate 
 | 256 of 512 values kept | 10,240 |
 | 128 of 512 values kept | 6,144 |
 
-MXFP8 and both pruned formats also share a BF16 workspace of 4,096 bytes per token, which prefill unpacks into. The sliding-window layers are not pruned and stay native MXFP8, so use both formats with `--kv-cache-dtype mxfp8`. Decode reads the pruned rows in place. Speculative decoding, disaggregation and HiCache are not supported.
+MXFP8 and both pruned formats also share a BF16 workspace of 4,096 bytes per token, which prefill unpacks into. The sliding-window layers are not pruned and stay native MXFP8, so use both formats with `--kv-cache-dtype mxfp8`. Decode reads the pruned rows in place. HiCache works as for Qwen4. Speculative decoding and disaggregation are not supported.
 
 Tests: `python -m pytest test/registered/kernels/ops/kvcache/test_inkling2_pruned_rows.py`. They run on an SM90 GPU, or without a GPU in Triton's interpreter. No model weights have been loaded with these formats yet.
 
