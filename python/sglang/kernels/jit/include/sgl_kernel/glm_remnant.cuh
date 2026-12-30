@@ -19,70 +19,50 @@ __device__ __forceinline__ void glm_remnant_store_value(
   }
 }
 
-/// \brief One block per row: prune the raw latent, RMSNorm what is left, store it as E4M3.
+/// \brief One warp per row: prune the raw latent, RMSNorm what is left, store it as E4M3.
 /// `cache` holds rows of Keep + 64 bytes. `normalized` receives the pruned BF16 row.
 template <int Keep>
 __device__ __forceinline__ int glm_remnant_store(
     const void* raw, const void* norm_weight, const int64_t* locations, uint8_t* cache, void* normalized,
-    uint32_t* keys, float* sums, uint32_t* masks,
     int64_t row, int64_t row_stride, float epsilon) {
-  const auto* input = static_cast<const __nv_bfloat16*>(raw) + row * row_stride;
-  const auto* weight = static_cast<const __nv_bfloat16*>(norm_weight);
-  auto* output = static_cast<__nv_bfloat16*>(normalized) + row * 512;
-  const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
-  uint32_t key[2];
-  float x[2];
+  const int lane = threadIdx.x;  // has coordinates 32 * g + lane
+  const auto* input = static_cast<const __nv_bfloat16*>(raw) + row * row_stride + lane;
+  const auto* weight = static_cast<const __nv_bfloat16*>(norm_weight) + lane;
+  auto* output = static_cast<__nv_bfloat16*>(normalized) + row * 512 + lane;
+  uint32_t bits[16], magnitude[16], masks[16];
 #pragma unroll
-  for (int half = 0; half < 2; ++half) {
-    const int c = tid + half * 256;
-    const auto v = input[c];
-    // The higher coordinate wins a tie.
-    key[half] = (uint32_t(__bfloat16_as_ushort(v) & 0x7fff) << 9) | c;
-    keys[c] = key[half];
-    x[half] = __bfloat162float(v);
+  for (int g = 0; g < 16; ++g) {
+    bits[g] = __bfloat16_as_ushort(input[32 * g]);
+    magnitude[g] = bits[g] & 0x7fff;
   }
-  const uint32_t cutoff = remnant_cutoff<Keep>(keys);
-  bool selected[2];
+  // The higher coordinate wins a tie.
+  remnant_select<Keep, 15, false>(magnitude, masks);
+
+  float x[16], sum = 0.0f;
 #pragma unroll
-  for (int half = 0; half < 2; ++half) {
-    selected[half] = key[half] >= cutoff;
-    if (!selected[half]) x[half] = 0.0f;
-    keys[tid + half * 256] = __float_as_uint(x[half]);
-    const uint32_t bits = __ballot_sync(0xffffffffu, selected[half]);
-    if (lane == 0) masks[warp + 8 * half] = bits;
+  for (int g = 0; g < 16; ++g) {
+    x[g] = masks[g] >> lane & 1 ? __uint_as_float(bits[g] << 16) : 0.0f;
+    sum = fmaf(x[g], x[g], sum);
   }
-  __syncthreads();
-  // Stock sgl-kernel calls FlashInfer RMSNorm. A 512-wide BF16 row uses
-  // 64 threads, eight contiguous coordinates per lane, then XOR reductions.
-  // Keeping this order also preserves exact BF16 rounding at FP8 boundaries.
-  if (tid < 64) {
-    float sum = 0.0f;
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      const float v = __uint_as_float(keys[tid * 8 + j]);
-      sum = fmaf(v, v, sum);
-    }
-#pragma unroll
-    for (int step = 16; step > 0; step /= 2)
-      sum += __shfl_xor_sync(0xffffffffu, sum, step);
-    if (lane == 0) sums[warp] = sum;
-  }
-  __syncthreads();
-  if (tid == 0) {
-    float variance = (sums[0] + sums[1]) * (1.0f / 512.0f) + epsilon;
-    asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(sums[0]) : "f"(variance));
-  }
-  __syncthreads();
+  for (int step = 16; step > 0; step /= 2)
+    sum += __shfl_xor_sync(0xffffffffu, sum, step);
+  float inverse_rms;
+  asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(inverse_rms) : "f"(sum * (1.0f / 512.0f) + epsilon));
 
   // Slot 0 pads several rows of a batch at once, so no row may write it.
   const int64_t loc = locations[row];
   uint8_t* packed = cache + loc * (Keep + 64);
+  if (loc > 0 && lane < 8) reinterpret_cast<uint64_t*>(packed + Keep)[lane] = remnant_bitmap_word(masks, lane);
+  int before = 0;  // Kept coordinates in the groups before this one.
 #pragma unroll
-  for (int half = 0; half < 2; ++half) {
-    const int c = tid + half * 256;
-    const auto y = __float2bfloat16_rn((x[half] * sums[0]) * (0.0f + __bfloat162float(weight[c])));
-    output[c] = y;
-    if (loc > 0) glm_remnant_store_value<Keep>(packed, half, y, selected[half], masks);
+  for (int g = 0; g < 16; ++g) {
+    const auto y = __float2bfloat16_rn((x[g] * inverse_rms) * (0.0f + __bfloat162float(weight[32 * g])));
+    output[32 * g] = y;
+    if (loc > 0 && (masks[g] >> lane & 1))
+      packed[before + __popc(masks[g] & ((uint32_t(1) << lane) - 1))] =
+          __nv_cvt_float_to_fp8(__bfloat162float(y), __NV_NOSAT, __NV_E4M3);
+    before += __popc(masks[g]);
   }
   return 0;
 }

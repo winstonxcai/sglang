@@ -46,11 +46,8 @@ def remnant_store_kernel(keep_count: int):
         normed: T.Tensor([rows, 512], T.bfloat16),
         epsilon: T.float32,
     ):
-        with T.Kernel(rows, threads=256) as row:
+        with T.Kernel(rows, threads=32) as row:
             T.import_source(source)
-            keys = T.alloc_shared([512], T.uint32)
-            sums = T.alloc_shared([2], T.float32)
-            masks = T.alloc_shared([16], T.uint32)
             T.evaluate(
                 T.call_extern(
                     "int32",
@@ -60,9 +57,6 @@ def remnant_store_kernel(keep_count: int):
                     T.access_ptr(loc, "r"),
                     T.access_ptr(cache, "w"),
                     T.access_ptr(normed, "w"),
-                    T.access_ptr(keys, "rw"),
-                    T.access_ptr(sums, "rw"),
-                    T.access_ptr(masks, "rw"),
                     T.Cast("int64", row),
                     T.Cast("int64", row_stride),
                     epsilon,

@@ -10,7 +10,9 @@
 - ``prefill_unpack``: selected rows to the BF16 workspace, for one chunk.
 - ``decode_unpack``: selected rows to V4 pages. Native reads its cache in place, so this
   whole step is extra; ``bs`` requests select 512 rows each.
-- ``glm_decode``: TileLang attention over ``bs`` queries of 16 heads (TP4).
+- ``glm_attention``: attention of ``queries`` queries of 16 heads (TP4) over 2,048 rows each, in
+  runs of four as the index pools them. Native is TileLang's kernel. Up to 64 queries are decode
+  steps, and more are a prefill chunk.
 
 ``pruned`` keeps 256 values and ``pruned128`` keeps 128, as rotated rows do; the same kernels
 read both.
@@ -263,24 +265,28 @@ def decode_unpack(model: str, bs: int, rows: str):
     )
 
 
-@marker.parametrize("bs", [1, 16, 32, 64], [16])
-@marker.benchmark("rows", ["native", "pruned"])
-def glm_decode(bs: int, rows: str):
-    width = 512 if rows == "native" else KEEP + 64
+@marker.parametrize("queries", [1, 16, 64, 512, 2048], [16])
+@marker.benchmark("rows", ["native", "pruned", "pruned128"])
+def glm_attention(queries: int, rows: str):
+    slots = 1 << 20  # many times L2
+    width = 512 if rows == "native" else kept(rows) + 64
     cache = torch.randint(
-        0, 100, (NUM_SLOTS, 1, width), dtype=torch.uint8, device=DEFAULT_DEVICE
+        0, 100, (slots, 1, width), dtype=torch.uint8, device=DEFAULT_DEVICE
     )
-    if rows == "pruned":
-        cache[:, :, KEEP:] = 0x55  # every other coordinate is kept
-    indices = torch.randint(
-        1, NUM_SLOTS, (bs, 1, 2112), device=DEFAULT_DEVICE, dtype=torch.int32
+    if rows != "native":  # every other or every fourth coordinate is kept
+        cache[:, :, kept(rows) :] = 0x55 if kept(rows) == 256 else 0x11
+    runs = torch.randint(
+        1, slots // 4, (queries, 512, 1), device=DEFAULT_DEVICE, dtype=torch.int32
     )
+    selected = runs * 4 + torch.arange(4, device=DEFAULT_DEVICE, dtype=torch.int32)
+    # The backend pads the pool's unfinished tail to a multiple of 64.
+    indices = torch.nn.functional.pad(selected.flatten(1), (0, 64), value=-1)
     return bench(
-        tilelang_sparse_fwd,
+        partial(tilelang_sparse_fwd, pruned=rows != "native"),
         input_args=(
-            create_random(bs, 16, 512),
+            create_random(queries, 16, 512),
             cache.view(torch.float8_e4m3fn),
-            indices,
+            indices[:, None],
             512**-0.5,
         ),
     )
@@ -294,6 +300,6 @@ if __name__ == "__main__":
         glm_store,
         prefill_unpack,
         decode_unpack,
-        glm_decode,
+        glm_attention,
     ):
         benchmark.run()
