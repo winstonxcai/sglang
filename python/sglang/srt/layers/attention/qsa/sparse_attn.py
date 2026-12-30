@@ -422,18 +422,8 @@ def pack_qsa_prefill_kv(
 
 
 def sparse_gqa_fwd_interface_triton_ck(
-    q,
-    k,
-    v,
-    indices,
-    cu_q,
-    cu_k,
-    kv_lens,
-    scale,
-    max_q: Optional[int] = None,
-    config: Optional[tuple[int, int, int]] = None,
+    q, k, v, indices, cu_q, cu_k, kv_lens, scale, max_q: Optional[int] = None
 ):
-    """``config`` is (BLOCK_N, warps, stages); by default it follows the query count."""
     k, v = k.contiguous(), v.contiguous()
     total_q, num_q_heads, head_dim = q.shape
     num_kv_heads = k.shape[1]
@@ -442,7 +432,7 @@ def sparse_gqa_fwd_interface_triton_ck(
         # Host sync; callers that know the longest entry pass it instead.
         max_q = int((cu_q[1:] - cu_q[:-1]).max().item())
     block_m = max(16, triton.next_power_of_2(group_size))
-    block_n, warps, stages = config or _get_best_config(total_q)
+    block_n, warps, stages = _get_best_config(total_q)
     out = torch.empty_like(q)
     _sparse_gqa_chunk_prefill[(max_q, (cu_q.shape[0] - 1) * num_kv_heads)](
         q,
