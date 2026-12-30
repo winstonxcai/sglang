@@ -30,6 +30,7 @@ from sglang.srt.mem_cache.memory_pool import (
     MHATokenToKVPool,
     unwrap_write_loc,
 )
+from sglang.srt.remnant.host import pruned_buffer_info
 from sglang.srt.remnant.rotation import KVBasis, LayerMask, layer_masks
 from sglang.srt.runtime_context import get_model, get_parallel
 from sglang.srt.utils.async_probe import maybe_detect_oob
@@ -113,6 +114,9 @@ class PrunedMHATokenToKVPool(MHATokenToKVPool):
             for part in "kv"
             for layer, shape in enumerate(self._layer_shapes())
         ]
+
+    def _mha_buffer_info(self):
+        return pruned_buffer_info(super()._mha_buffer_info(), self.head_num)
 
     def set_kv_buffer(
         self,

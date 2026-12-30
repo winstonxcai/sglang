@@ -38,7 +38,7 @@ This fork adds `--kv-cache-format mustafar` to SGLang v1.0.1 for Qwen4-35B-A3B o
 | Pruned, 256 survivors | 640 |
 | Pruned, 128 survivors | 384 |
 
-Only the 10 sparse-attention layers have such rows. The other 30 layers keep a fixed-size state per request, which is unchanged. Prefill and decode unpack the rows they need and then run native's attention kernels. Use it with `--kv-cache-dtype fp8_e4m3` and without speculative decoding, disaggregation or HiCache. The launch checks are in `python/sglang/srt/remnant/config.py`.
+Only the 10 sparse-attention layers have such rows. The other 30 layers keep a fixed-size state per request, which is unchanged. Prefill and decode unpack the rows they need and then run native's attention kernels. Use it with `--kv-cache-dtype fp8_e4m3` and without speculative decoding or disaggregation. HiCache's host memory (`--enable-hierarchical-cache`) holds the pruned rows as they are, so a fixed `--hicache-size` keeps more tokens; its storage backends are not supported. The launch checks are in `python/sglang/srt/remnant/config.py`.
 
 `--kv-cache-format attune` stores each key and value in a trained basis first, one per layer, KV head, and key or value, so fewer survivors are needed. Queries are rotated to meet the stored keys, and the output is rotated back before the model's gate. It needs `--kv-cache-mask-profile` and `--kv-cache-mask-profile-sha256`. The profile sets how many values each layer keeps. No profile has been trained for this model yet.
 

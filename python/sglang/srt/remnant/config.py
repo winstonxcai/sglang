@@ -76,6 +76,18 @@ def _mask_profile_problems(
     return problems
 
 
+def _hicache_problems(args: Any) -> list[str]:
+    """Host memory holds the pruned rows as they are, in the one layout that is tested."""
+    problems = []
+    if args.hicache_storage_backend is not None:
+        problems.append("--hicache-storage-backend is not supported")
+    if args.hicache_mem_layout != "page_first":
+        problems.append("--hicache-mem-layout must be page_first")
+    if args.hicache_io_backend != "kernel":
+        problems.append("--hicache-io-backend must be kernel")
+    return problems
+
+
 def validate(args: Any, model_config: Any) -> None:
     """Check the resolved arguments; `args` is the resolving view."""
     problems = []
@@ -94,11 +106,12 @@ def validate(args: Any, model_config: Any) -> None:
         problems.append("disaggregation is not supported")
     if args.dcp_size != 1:
         problems.append("--dcp-size is not supported")
+    if args.enable_hierarchical_cache:
+        problems += _hicache_problems(args)
     problems += [
         f"--{name.replace('_', '-')} is not supported"
         for name in (
             "enable_flexkv",
-            "enable_hierarchical_cache",
             "enable_hisparse",
             "enable_kv_cache_sharding",
             "enable_lmcache",
