@@ -29,6 +29,43 @@ __device__ __forceinline__ Key remnant_cutoff(Key* keys) {
   return cutoff;
 }
 
+/// \brief Bitmap of the largest `Keep` of 512 magnitudes, found by one warp without a block barrier.
+/// Lane b holds coordinates 32 * g + b, and masks[g] has them at bit b, as remnant_rank wants.
+/// \param magnitude Unsigned keys below 2^Bits, such as a float's bits without its sign.
+/// \tparam LowerWins Whether the lower or the higher coordinate wins a tie.
+template <int Keep, int Bits, bool LowerWins>
+__device__ __forceinline__ void remnant_select(const uint32_t (&magnitude)[16], uint32_t (&masks)[16]) {
+  constexpr uint32_t kWarp = 0xffffffffu;
+  const int lane = threadIdx.x % 32;
+  // The Keep-th largest magnitude, one bit at a time from the top.
+  uint32_t cutoff = 0;
+  for (int bit = Bits - 1; bit >= 0; --bit) {
+    const uint32_t candidate = cutoff | (uint32_t(1) << bit);
+    int count = 0;
+#pragma unroll
+    for (int g = 0; g < 16; ++g)
+      count += magnitude[g] >= candidate;
+    count = __reduce_add_sync(kWarp, count);
+    if (count >= Keep) cutoff = candidate;
+    if (count == Keep) break;
+  }
+  int spare = Keep;
+#pragma unroll
+  for (int g = 0; g < 16; ++g) {
+    masks[g] = __ballot_sync(kWarp, magnitude[g] > cutoff);
+    spare -= __popc(masks[g]);
+  }
+  // What is left goes to the first or the last coordinates at the cutoff.
+#pragma unroll
+  for (int i = 0; i < 16; ++i) {
+    const int g = LowerWins ? i : 15 - i;
+    const uint32_t ties = __ballot_sync(kWarp, magnitude[g] == cutoff);
+    const int before = __popc(LowerWins ? ties & ((uint32_t(1) << lane) - 1) : ties >> lane >> 1);
+    masks[g] |= __ballot_sync(kWarp, magnitude[g] == cutoff && before < spare);
+    spare = max(spare - __popc(ties), 0);
+  }
+}
+
 /// \brief What the kept values are multiplied by so that the row keeps its energy.
 __device__ __forceinline__ float remnant_energy_gain(float total, float retained) {
   constexpr float kEps = 1e-12f;
@@ -38,7 +75,8 @@ __device__ __forceinline__ float remnant_energy_gain(float total, float retained
 /// \brief Kept coordinates before `c`. masks[g] holds coordinates 32 * g + b at bit b.
 __device__ __forceinline__ int remnant_rank(const uint32_t* masks, int c) {
   int rank = __popc(masks[c / 32] & ((uint32_t(1) << (c % 32)) - 1));
-  for (int g = 0; g < c / 32; ++g) rank += __popc(masks[g]);
+  for (int g = 0; g < c / 32; ++g)
+    rank += __popc(masks[g]);
   return rank;
 }
 

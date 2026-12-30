@@ -106,7 +106,7 @@ from sglang.srt.layers.dp_attention import (
 from sglang.srt.mem_cache.deepseek_v4_compress_state import KVAndScore
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
-from sglang.srt.remnant.dsv4 import RemnantKVPool
+from sglang.srt.remnant.dsv4 import RemnantKVPool, SharedPages
 from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
@@ -1238,6 +1238,7 @@ class DeepseekV4AttnBackend(
         ] = None
         self.online_c128_mtp = OnlineC128MTPController(self)
         self.sparse_prefill_workspace = SparsePrefillWorkspace(self.device)
+        self.shared_pages = SharedPages(cfg)
         spec_alg = model_runner.spec_algorithm
         self.needs_cpu_seq_lens = not spec_alg.is_dspark() and (
             not _is_cuda or self.online_c128_mtp.enabled()
@@ -3817,8 +3818,8 @@ class DeepseekV4AttnBackend(
 
                 _, source, pool = token_to_kv_pool.layer_mapping[layer_id]
                 if isinstance(pool, RemnantKVPool):
-                    extra_k_cache, extra_indices = pool.expand_pages(
-                        source, extra_indices
+                    extra_k_cache, extra_indices = self.shared_pages.expand(
+                        layer_id, pool, source, extra_indices
                     )
                 if self.is_dsv41:
                     _maybe_precompute_flashmla_sched_meta(

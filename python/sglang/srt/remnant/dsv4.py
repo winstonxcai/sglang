@@ -4,7 +4,7 @@ Author: Winston Cai.
 """
 
 from functools import partial
-from typing import Callable, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 
 import torch
 
@@ -153,6 +153,33 @@ class RemnantC4KVPool(RemnantKVPool):
             page_size=self.page_size,
             keep_count=self.keep_counts[layer_id],
         )
+
+
+class SharedPages:
+    """Unpacks a decode step's rows once for all the layers that read them.
+
+    Between two V4.1 index sources, every layer reads the same rows of the same owner. Native
+    reads its cache in place, so only pruned rows have a copy to share.
+    """
+
+    def __init__(self, config: Any) -> None:
+        self.sources = set(getattr(config, "index_source_layer_ids", ()))
+        self.num_layers = config.num_hidden_layers
+        self.pages: Optional[tuple[torch.Tensor, torch.Tensor]] = None
+
+    def expand(
+        self, layer_id: int, pool: RemnantKVPool, source: int, slots: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """`pool.expand_pages` of the rows that `layer_id` reads. Layers come in order."""
+        if not self.sources:  # each V4 layer selects from its own rows
+            return pool.expand_pages(source, slots)
+        if layer_id in self.sources or self.pages is None:
+            self.pages = pool.expand_pages(source, slots)
+        pages = self.pages
+        # The last reader lets go, so a CUDA graph can reuse the memory for the next copy.
+        if layer_id + 1 in self.sources or layer_id + 1 == self.num_layers:
+            self.pages = None
+        return pages
 
 
 def pool_classes(

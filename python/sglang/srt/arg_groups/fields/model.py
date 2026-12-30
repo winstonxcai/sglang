@@ -66,6 +66,14 @@ class Model(msgspec.Struct):
             "of 64. At 448 a GLM-5.3-Flash row is as large as a baseline one."
         ),
     ] = 256
+    kv_cache_layer_survivors: A[
+        Optional[str],
+        Arg(
+            help="Layers whose Mustafar rows keep another number than "
+            "--kv-cache-survivors, as LAYER=COUNT pairs: 2=192,20=320. A layer must own "
+            "pruned rows. On DeepSeek-V4.1 Flash the layers after an owner read its rows."
+        ),
+    ] = None
     kv_cache_mask_profile: A[
         Optional[str],
         Arg(
