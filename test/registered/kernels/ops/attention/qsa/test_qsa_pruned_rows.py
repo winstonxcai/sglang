@@ -33,7 +33,7 @@ from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.remnant import qwen4 as remnant_qwen4
 from sglang.srt.remnant.qwen4 import PrunedMHATokenToKVPool, context_groups
-from sglang.srt.remnant.rotation import LayerMask
+from sglang.srt.remnant.rotation import KVBasis, LayerMask
 from sglang.srt.utils import is_sm90_supported
 from sglang.test.ci.ci_register import register_cuda_ci
 
@@ -89,6 +89,21 @@ def _store_rotated(rows, mask, part):
     kept = torch.zeros_like(x).scatter(-1, chosen, x.gather(-1, chosen))
     kept *= x.norm(dim=-1, keepdim=True) / kept.norm(dim=-1, keepdim=True)
     return kept.to(torch.float8_e4m3fn).float()
+
+
+def test_rotations_match_exact_ones():
+    mask = _mask(128, 8)
+    basis = KVBasis.from_mask(mask, slice(None), DEVICE)
+    q = _rows(33 * Q_HEADS // KV_HEADS, 5).view(33, Q_HEADS, HEAD_DIM)
+    group = Q_HEADS // KV_HEADS
+    k, v = (d.double().to(DEVICE).repeat_interleave(group, dim=0) for d in mask.decoder)
+    for got, want in (
+        (basis.rotate_query(q), torch.einsum("nhd,hde->nhe", q.double(), k)),
+        (basis.restore_output(q), torch.einsum("nhd,hed->nhe", q.double(), v)),
+    ):
+        assert got.dtype == torch.bfloat16
+        # Rounding to BF16 alone gives 1.7e-3.
+        assert (got.double() - want).norm() / want.norm() < 3e-3
 
 
 def test_rotated_rows_round_trip():
@@ -337,16 +352,33 @@ class _Case:
         decoder = self.masks[0].decoder[part].to(DEVICE)
         return torch.einsum("nhd,hed->nhe", stored, decoder)
 
-    def expected(self, q, selection, requests):
+    def stored(self, rows, part):
+        """Rows as the cache holds them, dense."""
+        if not self.masks:
+            return _prune(rows, self.keep)[0]
+        return _store_rotated(rows, self.masks[0], part)
+
+    @property
+    def basis(self):
+        return remnant_qwen4.layer_basis(self.pool, LAYER.layer_id)
+
+    def expected(self, q, selection, requests, stored=False):
+        """With `stored`, attention runs over the stored rows and the backend's own rotations go
+        around it, so that only the attention kernel's rounding is left out. BF16 rotations have
+        a test of their own."""
         out = []
+        read = self.stored if stored else self.as_read
+        if stored:
+            q = self.basis.rotate_query(q)
         for row, request in enumerate(requests):
             chosen = selection[row][selection[row] >= 0].long()
             k, v = (
-                self.as_read(x[request][chosen], part)
+                read(x[request][chosen], part)
                 for part, x in enumerate((self.k, self.v))
             )
             out.append(_attend(q[row], k, v, LAYER.scaling))
-        return torch.stack(out)
+        out = torch.stack(out)
+        return self.basis.restore_output(out) if stored else out
 
 
 def _select(lengths):
@@ -372,17 +404,20 @@ def _check(out, want, rotated=False):
 
 
 def _native_prefill(case, q, selection, spans):
-    """Native's chunk kernel on every request's rows up to its span's end: the FP8 values in BF16."""
+    """Native's chunk kernel on every request's rows up to its span's end: the FP8 values in BF16.
+
+    Rotated rows are read with the rotated query, and the output is rotated back.
+    """
     lengths = torch.tensor([b for _, b in spans], dtype=torch.int32, device=DEVICE)
     new = torch.tensor([b - a for a, b in spans], dtype=torch.int32, device=DEVICE)
     k, v = (
-        torch.cat([_prune(r[:b], case.keep)[0] for r, (_, b) in zip(rows, spans)])
-        for rows in (case.k, case.v)
+        torch.cat([case.stored(r[:b], part) for r, (_, b) in zip(rows, spans)])
+        for part, rows in enumerate((case.k, case.v))
     )
     cu_q, cu_k = (F.pad(x.cumsum(0), (1, 0)).int() for x in (new, lengths))
     wide = q.shape[0] <= remnant_qwen4.MAX_WIDE_QUERIES
-    return qsa_backend_module.sparse_gqa_fwd_interface_triton_ck(
-        q,
+    out = qsa_backend_module.sparse_gqa_fwd_interface_triton_ck(
+        case.basis.rotate_query(q),
         k.bfloat16(),
         v.bfloat16(),
         selection,
@@ -392,6 +427,7 @@ def _native_prefill(case, q, selection, spans):
         LAYER.scaling,
         config=(64, 4, 2) if wide else None,
     )
+    return case.basis.restore_output(out.view_as(q))
 
 
 @pytest.mark.parametrize(
@@ -435,11 +471,11 @@ def test_prefill_reads_pruned_context(monkeypatch, survivors, grouped, rotated):
             q.as_subclass(torch.Tensor)[picked],
             selection[picked],
             [queries[i][0] for i in picked],
+            stored=GPU and rotated,
         )
         if GPU:
-            if not rotated:
-                native = _native_prefill(case, q, selection, spans)
-                assert grouped or torch.equal(out.view_as(native), native)
+            native = _native_prefill(case, q, selection, spans)
+            assert grouped or torch.equal(out.view_as(native), native)
             error = (out[picked].float().view_as(want) - want).norm() / want.norm()
             assert error < 1e-2  # measured on an H200: 4e-3
         else:
