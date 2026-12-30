@@ -1,4 +1,4 @@
-"""Pruned Qwen4 cache rows (`--kv-cache-format mustafar`): the kernels, and QSA over them.
+"""Pruned Qwen4 cache rows (`--kv-cache-format mustafar` and `attune`): the kernels, and QSA over them.
 
 Every check compares with the same computation on dense tensors whose pruned coordinates are
 zero. Without a GPU our kernels run in Triton's interpreter on smaller inputs, and native's
@@ -33,6 +33,7 @@ from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.remnant import qwen4 as remnant_qwen4
 from sglang.srt.remnant.qwen4 import PrunedMHATokenToKVPool, context_groups
+from sglang.srt.remnant.rotation import LayerMask
 from sglang.srt.utils import is_sm90_supported
 from sglang.test.ci.ci_register import register_cuda_ci
 
@@ -68,6 +69,62 @@ def _prune(rows, keep):
     order = rows.float().abs().sort(dim=-1, descending=True, stable=True).indices
     mask = torch.zeros_like(rows, dtype=torch.bool).scatter(-1, order[..., :keep], True)
     return torch.where(mask, rows.to(torch.float8_e4m3fn).float(), 0.0), mask
+
+
+def _mask(keep_count, seed):
+    """A trained mask whose encoder, unlike its orthogonal decoder, is any matrix."""
+    gen = torch.Generator().manual_seed(seed)
+    shape = (2, KV_HEADS, HEAD_DIM, HEAD_DIM)
+    decoder = torch.linalg.qr(torch.randn(shape, generator=gen)).Q.contiguous()
+    encoder = decoder.mT + 0.01 * torch.randn(shape, generator=gen)
+    bias = 0.3 * torch.randn(shape[:-1], generator=gen)
+    return LayerMask(keep_count, encoder.contiguous(), decoder, bias)
+
+
+def _store_rotated(rows, mask, part):
+    """What an Attune row of a [rows, KV heads, 256] key (part 0) or value (1) must hold."""
+    encoder, bias = mask.encoder[part].to(DEVICE), mask.bias[part].to(DEVICE)
+    x = torch.einsum("nhd,hed->nhe", rows.float(), encoder)
+    chosen = (x.abs() * bias.exp()).topk(mask.keep_count // 2, dim=-1).indices
+    kept = torch.zeros_like(x).scatter(-1, chosen, x.gather(-1, chosen))
+    kept *= x.norm(dim=-1, keepdim=True) / kept.norm(dim=-1, keepdim=True)
+    return kept.to(torch.float8_e4m3fn).float()
+
+
+def test_rotated_rows_round_trip():
+    count, keep_count = 5000 if GPU else 37, 128
+    mask, rows = _mask(keep_count, 8), _rows(count, 1)
+    cache = torch.zeros(
+        count + 1,
+        KV_HEADS,
+        row_bytes(keep_count // 2),
+        dtype=torch.float8_e4m3fn,
+        device=DEVICE,
+    )
+    slots = torch.randperm(count, device=DEVICE) + 1
+    store_pruned_rows(
+        rows,
+        slots,
+        cache,
+        encoder=mask.encoder[0].mT.to(DEVICE),
+        selection=mask.bias[0].exp().to(DEVICE),
+    )
+    lengths = torch.tensor([count], dtype=torch.int32, device=DEVICE)
+    out = [torch.zeros_like(rows) for _ in range(2)]
+    unpack_pruned_rows(
+        cache,
+        cache,
+        slots[None].int(),
+        torch.zeros(1, dtype=torch.int64, device=DEVICE),
+        lengths,
+        F.pad(lengths, (1, 0)),
+        *out,
+        max_count=count,
+    )
+    want = _store_rotated(rows, mask, 0)
+    assert ((out[0] != 0).sum(-1) <= keep_count // 2).all()
+    # Products round differently here and there, which can flip a near tie or a code.
+    assert (out[0].float() == want).float().mean() > 0.999
 
 
 @pytest.mark.parametrize("keep", [32, 128, 224])
@@ -201,7 +258,7 @@ def _attend(q, k, v, scale):
 class _Case:
     """A backend on a pruned pool, and dense copies of what each request should read."""
 
-    def __init__(self, monkeypatch, survivors, graph_rows=0):
+    def __init__(self, monkeypatch, survivors, graph_rows=0, rotated=False):
         if not GPU:
             monkeypatch.setattr(
                 qsa_backend_module,
@@ -212,6 +269,10 @@ class _Case:
                 qsa_backend_module, "sparse_gqa_fwd_interface_triton_ck", _fake_prefill
             )
         self.keep = survivors // 2
+        self.masks = [_mask(survivors, seed) for seed in (8, 9)] if rotated else []
+        monkeypatch.setattr(
+            remnant_qwen4, "get_parallel", lambda: SimpleNamespace(attn_tp_rank=0)
+        )
         self.pool = HybridLinearKVPool(
             size=POOL_SLOTS - 64,
             dtype=torch.float8_e4m3fn,
@@ -221,7 +282,9 @@ class _Case:
             full_attention_layer_ids=[LAYER.layer_id, 7],
             device=DEVICE,
             mamba_pool=SimpleNamespace(),
-            full_kv_pool_class=partial(PrunedMHATokenToKVPool, survivors=survivors),
+            full_kv_pool_class=partial(
+                PrunedMHATokenToKVPool, survivors=survivors, masks=self.masks
+            ),
         )
         slots = torch.randperm(POOL_SLOTS - 64) + 64
         self.table = torch.zeros(9, max(CONTEXTS), dtype=torch.int32, device=DEVICE)
@@ -262,11 +325,22 @@ class _Case:
             for x in (self.k, self.v)
         )
 
+    def as_read(self, rows, part):
+        """Rows as attention must see them: pruned, and back in the model's basis."""
+        if not self.masks:
+            return _prune(rows, self.keep)[0]
+        stored = _store_rotated(rows, self.masks[0], part)
+        decoder = self.masks[0].decoder[part].to(DEVICE)
+        return torch.einsum("nhd,hed->nhe", stored, decoder)
+
     def expected(self, q, selection, requests):
         out = []
         for row, request in enumerate(requests):
             chosen = selection[row][selection[row] >= 0].long()
-            k, v = (_prune(x[request][chosen], self.keep)[0] for x in (self.k, self.v))
+            k, v = (
+                self.as_read(x[request][chosen], part)
+                for part, x in enumerate((self.k, self.v))
+            )
             out.append(_attend(q[row], k, v, LAYER.scaling))
         return torch.stack(out)
 
@@ -281,7 +355,13 @@ def _select(lengths):
     return rows.to(DEVICE)
 
 
-def _check(out, want):
+def _check(out, want, rotated=False):
+    if (
+        rotated
+    ):  # BF16 products with the basis round every value of the query and the output
+        out = out.as_subclass(torch.Tensor).float().view_as(want)
+        assert (out - want).norm() / want.norm() < 1e-2
+        return
     torch.testing.assert_close(
         out.as_subclass(torch.Tensor).float().view_as(want), want, atol=5e-3, rtol=2e-2
     )
@@ -311,9 +391,16 @@ def _native_prefill(case, q, selection, spans):
 
 
 @pytest.mark.parametrize(
-    "survivors, grouped", [(64, False), (256, False), (448, False), (256, True)]
+    "survivors, grouped, rotated",
+    [
+        (64, False, False),
+        (256, False, False),
+        (448, False, False),
+        (256, True, False),
+        (128, False, True),
+    ],
 )
-def test_prefill_reads_pruned_context(monkeypatch, survivors, grouped):
+def test_prefill_reads_pruned_context(monkeypatch, survivors, grouped, rotated):
     """A first chunk attends to its own pruned rows, later ones to the prefix's too.
 
     On a GPU the output must equal, bit for bit, native's kernel on the dense rows: it
@@ -322,7 +409,7 @@ def test_prefill_reads_pruned_context(monkeypatch, survivors, grouped):
     """
     if grouped:
         monkeypatch.setattr(remnant_qwen4, "MAX_UNPACKED_TOKENS", sum(CONTEXTS[:2]))
-    case = _Case(monkeypatch, survivors)
+    case = _Case(monkeypatch, survivors, rotated=rotated)
     ends = [(0, c * 2 // 3, c) for c in CONTEXTS]
     # Few enough queries that only the blocks they select are unpacked.
     small = [(c - max(1, c // 20), c) for c in CONTEXTS]
@@ -346,12 +433,13 @@ def test_prefill_reads_pruned_context(monkeypatch, survivors, grouped):
             [queries[i][0] for i in picked],
         )
         if GPU:
-            native = _native_prefill(case, q, selection, spans)
-            assert grouped or torch.equal(out.view_as(native), native)
+            if not rotated:
+                native = _native_prefill(case, q, selection, spans)
+                assert grouped or torch.equal(out.view_as(native), native)
             error = (out[picked].float().view_as(want) - want).norm() / want.norm()
             assert error < 1e-2  # measured on an H200: 4e-3
         else:
-            _check(out[picked], want)
+            _check(out[picked], want, rotated)
 
 
 def test_context_groups_bound_the_unpacked_tokens(monkeypatch):
@@ -378,9 +466,11 @@ def _fill(case, layer_id=LAYER.layer_id):
     case.pool.set_kv_buffer(layer, case.slots(spans), *case.new_kv(spans))
 
 
-@pytest.mark.parametrize("survivors", [64, 256, 448])
-def test_decode_reads_pruned_context(monkeypatch, survivors):
-    case = _Case(monkeypatch, survivors)
+@pytest.mark.parametrize(
+    "survivors, rotated", [(64, False), (256, False), (448, False), (128, True)]
+)
+def test_decode_reads_pruned_context(monkeypatch, survivors, rotated):
+    case = _Case(monkeypatch, survivors, rotated=rotated)
     _fill(case)
     rows = len(CONTEXTS)
     spans = [(c - 1, c) for c in CONTEXTS]
@@ -396,7 +486,8 @@ def test_decode_reads_pruned_context(monkeypatch, survivors):
         case.batch(spans, forward_mode=ForwardMode.DECODE),
         topk_indices=selection,
     )
-    _check(out, case.expected(q.as_subclass(torch.Tensor), selection, range(rows)))
+    want = case.expected(q.as_subclass(torch.Tensor), selection, range(rows))
+    _check(out, want, rotated)
 
 
 @pytest.mark.skipif(not GPU, reason="needs CUDA graphs")

@@ -5,6 +5,8 @@ Author: Winston Cai.
 """
 
 import torch
+import triton
+import triton.language as tl
 
 from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once, load_jit
@@ -74,5 +76,83 @@ def pruned_decode_partials(
     l = torch.empty_like(m)
     _module(row_bytes - BITMAP_BYTES, kv_heads, group).run(
         q, k_cache, v_cache, page_table, lengths, rel_bias, o, m, l, softmax_scale
+    )
+    return o, m, l
+
+
+@triton.jit
+def _restore_partials(
+    o_partial,
+    m_partial,
+    l_partial,
+    decoder,
+    o_out,
+    m_out,
+    l_out,
+    splits,
+    rows,
+    HEADS: tl.constexpr,
+    GROUP: tl.constexpr,
+    DIM: tl.constexpr,
+    SPLITS_P: tl.constexpr,
+):
+    head = tl.program_id(1)
+    stat = tl.program_id(0) * HEADS + head
+    dims = tl.arange(0, DIM)
+    split_ids = tl.arange(0, SPLITS_P)
+    at = tl.arange(0, SPLITS_P) * rows * HEADS + stat
+    real = tl.arange(0, SPLITS_P) < splits
+    largest = tl.load(m_partial + at, mask=real, other=float("-inf"))
+    top = tl.max(largest, axis=0)
+    # A split without keys holds -inf, and its sums are not read.
+    active = largest > float("-inf")
+    weight = tl.where(active, tl.exp(largest - top), 0.0)
+    total = tl.sum(weight * tl.load(l_partial + at, mask=active, other=0), axis=0)
+    values = tl.load(
+        o_partial + at[:, None] * DIM + dims[None, :], mask=active[:, None], other=0
+    )
+    stored = tl.sum(weight[:, None] * values, axis=0)
+    # out[i] = sum over j of decoder[i, j] * stored[j]
+    basis = tl.load(
+        decoder + head // GROUP * DIM * DIM + dims[:, None] * DIM + dims[None, :]
+    )
+    tl.store(o_out + stat * DIM + dims, tl.sum(basis * stored[None, :], axis=1))
+    tl.store(m_out + stat, top)
+    tl.store(l_out + stat, total)
+
+
+def restore_partials(
+    o_partial: torch.Tensor,
+    m_partial: torch.Tensor,
+    l_partial: torch.Tensor,
+    decoder: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """`pruned_decode_partials` over values stored in a trained basis, as one split in the model's.
+
+    `decoder` is FP32 [KV heads, 128, 128] with ``value = decoder @ stored``. Rotating every
+    split's partial instead would repeat the product as many times as there are splits.
+    """
+    splits, rows, _, heads, dim = o_partial.shape
+    kv_heads = decoder.shape[0]
+    assert o_partial.is_contiguous() and decoder.is_contiguous()
+    assert m_partial.is_contiguous() and l_partial.is_contiguous()
+    assert decoder.dtype == torch.float32 and decoder.shape[1:] == (dim, dim)
+    assert heads % kv_heads == 0
+    o, m, l = (torch.empty_like(x[:1]) for x in (o_partial, m_partial, l_partial))
+    _restore_partials[(rows, heads)](
+        o_partial,
+        m_partial,
+        l_partial,
+        decoder,
+        o,
+        m,
+        l,
+        splits,
+        rows,
+        HEADS=heads,
+        GROUP=heads // kv_heads,
+        DIM=dim,
+        SPLITS_P=triton.next_power_of_2(splits),
+        num_warps=4,
     )
     return o, m, l

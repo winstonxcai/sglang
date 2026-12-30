@@ -13,8 +13,6 @@ import triton.language as tl
 
 HEAD_DIM = 256
 BITMAP_BYTES = HEAD_DIM // 8
-# A selection key is a BF16 magnitude (15 bits), then the coordinate (8 bits).
-_KEY_BITS = 23
 
 
 def row_bytes(keep_count: int) -> int:
@@ -58,9 +56,25 @@ def store_vectors(
 
 
 @triton.jit
+def e4m3_codes(x):
+    """E4M3 bytes of finite FP32 `x`, rounded to nearest even and saturated."""
+    bits = x.to(tl.int32, bitcast=True)
+    magnitude = bits & 0x7FFFFFFF
+    # Three mantissa bits stay; the exponent bias goes from 127 to 7.
+    normal = (magnitude + 0x7FFFF + ((magnitude >> 20) & 1)) >> 20
+    normal = tl.minimum(normal - (120 << 3), 0x7E)
+    # Below 2 ** -6 codes count steps of 2 ** -9; adding 2 ** 23 rounds to an integer.
+    steps = magnitude.to(tl.float32, bitcast=True) * 512.0 + 8388608.0
+    subnormal = steps.to(tl.int32, bitcast=True) & 0xF
+    code = tl.where(magnitude < 0x3C800000, subnormal, normal)
+    return (code | ((bits >> 24) & 0x80)).to(tl.uint8)
+
+
+@triton.jit
 def _store_pruned_rows(
     values,
     codes,
+    selection,
     loc,
     cache,
     rows,
@@ -71,7 +85,7 @@ def _store_pruned_rows(
     HEADS: tl.constexpr,
     KEEP: tl.constexpr,
     DIM: tl.constexpr,
-    KEY_BITS: tl.constexpr,
+    ROTATED: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
     row = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -79,48 +93,80 @@ def _store_pruned_rows(
     dims = tl.arange(0, DIM)
     row_mask = row < rows
     row = row.to(tl.int64)
-    bits = tl.load(
+    x = tl.load(
         values + row[:, None] * stride_n + head * stride_h + dims[None, :],
         mask=row_mask[:, None],
         other=0,
     )
+    # A key is a magnitude, then the coordinate (8 bits): all 15 bits of a BF16 value, or the
+    # leading 23 of an FP32 score.
+    magnitude_bits: tl.constexpr = 23 if ROTATED else 15
+    if ROTATED:
+        score = tl.abs(x) * tl.load(selection + head * DIM + dims)[None, :]
+        magnitudes = score.to(tl.int32, bitcast=True) >> 8
+    else:
+        magnitudes = x.to(tl.int32) & 0x7FFF
     # Unique keys, so exactly KEEP survive; the lowest coordinate wins a tie.
-    keys = (bits.to(tl.int32) & 0x7FFF) * DIM + (DIM - 1 - dims[None, :])
-    kept = keep_largest(keys, KEEP, KEY_BITS, BLOCK_N)
+    keys = magnitudes * DIM + (DIM - 1 - dims[None, :])
+    kept = keep_largest(keys, KEEP, magnitude_bits + 8, BLOCK_N)
 
     slot = tl.load(loc + row, mask=row_mask, other=0).to(tl.int64)
     # CUDA-graph padding rows all carry the reserved slot 0. Written at once they would mix two
     # rows' bitmaps, and one with more than KEEP bits makes the reader run into the next vector.
     row_mask = row_mask & (slot != 0)
     base = (slot * HEADS + head) * (DIM // 8 + KEEP)
-    code = tl.load(
-        codes + row[:, None] * code_stride_n + head * code_stride_h + dims[None, :],
-        mask=row_mask[:, None],
-        other=0,
-    )
+    if ROTATED:
+        # What is kept takes on the whole vector's energy, as in training.
+        energy = tl.sum(x * x, axis=1)
+        kept_energy = tl.sum(tl.where(kept != 0, x * x, 0.0), axis=1)
+        code = e4m3_codes(
+            x * tl.sqrt((energy + 1e-12) / (kept_energy + 1e-12))[:, None]
+        )
+    else:
+        code = tl.load(
+            codes + row[:, None] * code_stride_n + head * code_stride_h + dims[None, :],
+            mask=row_mask[:, None],
+            other=0,
+        )
     store_vectors(cache, base, code, kept, row_mask, DIM, BLOCK_N)
 
 
 def store_pruned_rows(
-    values: torch.Tensor, loc: torch.Tensor, cache: torch.Tensor
+    values: torch.Tensor,
+    loc: torch.Tensor,
+    cache: torch.Tensor,
+    *,
+    encoder: torch.Tensor | None = None,
+    selection: torch.Tensor | None = None,
 ) -> None:
     """Keep the largest magnitudes of BF16 `values` [rows, heads, 256] and write them at `loc`.
 
     `cache` is [slots, heads, `row_bytes`]. Rows for slot 0, the reserved padding slot, are
-    dropped. Codes are native's: a plain cast to E4M3.
+    dropped. Codes are native's: a plain cast to E4M3. With a trained rotation, each head's
+    vectors are multiplied by its FP32 `encoder` [heads, 256, 256] first, the largest
+    ``|feature| * selection`` [heads, 256] are kept, and they are scaled up to the whole
+    vector's energy.
     """
     rows, heads, dim = values.shape
     assert values.dtype == torch.bfloat16 and dim == HEAD_DIM
     assert cache.is_contiguous() and cache.shape[1] == heads
+    assert (encoder is None) == (selection is None)
     if rows == 0:
         return
-    if values.stride(-1) != 1:
-        values = values.contiguous()
-    codes = values.to(torch.float8_e4m3fn).view(torch.uint8)
+    rotated = encoder is not None
+    if rotated:
+        assert selection.is_contiguous() and selection.shape == (heads, dim)
+        values = (values.float().transpose(0, 1) @ encoder).transpose(0, 1)
+        codes = selection  # the kernel rounds the features itself
+    else:
+        if values.stride(-1) != 1:
+            values = values.contiguous()
+        codes = values.to(torch.float8_e4m3fn).view(torch.uint8)
     block_n = 16
     _store_pruned_rows[(triton.cdiv(rows, block_n), heads)](
-        values.view(torch.int16),
+        values if rotated else values.view(torch.int16),
         codes,
+        selection if rotated else codes,
         loc,
         cache.view(torch.uint8),
         rows,
@@ -131,7 +177,7 @@ def store_pruned_rows(
         HEADS=heads,
         KEEP=cache.shape[2] - BITMAP_BYTES,
         DIM=dim,
-        KEY_BITS=_KEY_BITS,
+        ROTATED=rotated,
         BLOCK_N=block_n,
         num_warps=8,
     )

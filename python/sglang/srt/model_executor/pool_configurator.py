@@ -731,13 +731,16 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 * kv_size
             )
             if get_model().kv_cache_format != "baseline":
-                from sglang.srt.remnant.qwen4 import vector_bytes
+                from sglang.srt.remnant.qwen4 import (
+                    row_survivors,
+                    server_masks,
+                    vector_bytes,
+                )
+
+                masks = server_masks(model_config.get_total_num_kv_heads())
 
                 cell_size = (
-                    2
-                    * n
-                    * vector_bytes(get_model().kv_cache_survivors)
-                    * effective_num_layers
+                    2 * n * vector_bytes(row_survivors(masks)) * effective_num_layers
                 )
 
             if is_float4_e2m1fn_x2(kv_cache_dtype):

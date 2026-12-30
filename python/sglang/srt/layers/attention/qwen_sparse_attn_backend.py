@@ -66,7 +66,7 @@ from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MHATokenToKVPoo
 from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.remnant.qwen4 import is_pruned, prefill_from_pruned
+from sglang.srt.remnant.qwen4 import is_pruned, layer_basis, prefill_from_pruned
 from sglang.srt.runtime_context import get_parallel, get_spec, get_stream
 from sglang.srt.utils import (
     is_gfx95_supported,
@@ -1788,9 +1788,16 @@ class QwenSparseAttnBackend(AttentionBackend):
         output_gate: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> torch.Tensor:
+        basis = layer_basis(self.token_to_kv_pool, layer.layer_id)
+        if basis.decoder is not None:
+            q = basis.rotate_query(q.reshape(-1, layer.tp_q_head_num, layer.head_dim))
         output = self._forward_extend(
             q, k, v, layer, forward_batch, save_kv_cache, topk_indices, **kwargs
         )
+        if basis.decoder is not None:
+            output = basis.restore_output(
+                output.to(q.dtype).reshape(-1, layer.tp_q_head_num, layer.head_dim)
+            ).flatten(1)
         return self._finish_output(output, q.dtype, output_gate)
 
     def _forward_extend(
@@ -2495,9 +2502,16 @@ class QwenSparseAttnBackend(AttentionBackend):
         output_gate: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> torch.Tensor:
+        basis = layer_basis(self.token_to_kv_pool, layer.layer_id)
+        if basis.decoder is not None:
+            q = basis.rotate_query(q.reshape(-1, layer.tp_q_head_num, layer.head_dim))
         output = self._forward_decode(
             q, k, v, layer, forward_batch, save_kv_cache, topk_indices, **kwargs
         )
+        if basis.decoder is not None:
+            output = basis.restore_output(
+                output.to(q.dtype).reshape(-1, layer.tp_q_head_num, layer.head_dim)
+            ).flatten(1)
         return self._finish_output(output, q.dtype, output_gate)
 
     def _forward_decode(

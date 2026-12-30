@@ -747,6 +747,14 @@ register_kernel(
         capabilities=CUDA_SM90_ONLY,
     )
 )
+register_kernel(
+    KernelSpec(
+        op="attention.inkling2_restore_partials",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.attention.inkling2_pruned_decode_sm90:restore_partials",
+        capabilities=CUDA_ONLY,
+    )
+)
 
 
 for _name in ("video_rotary", "temporal_rotary", "apply_rotary"):

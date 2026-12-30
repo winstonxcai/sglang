@@ -34,17 +34,20 @@ KV_HEADS, FULL_LAYERS = 2, [5, 11, 29]
 
 
 def _write_profile(
-    path, *, layers=FULL_LAYERS, keep_count=128, heads=KV_HEADS, stretch=1.0
+    path, *, layers=FULL_LAYERS, keep_count=128, heads=KV_HEADS, stretch=1.0, dim=128
 ):
     """A profile of identity rotations; returns the launch arguments that name it."""
-    basis = torch.eye(128).expand(2, heads, 128, 128).clone()
+    basis = torch.eye(dim).expand(2, heads, dim, dim).clone()
     mask = dict(
         keep_count=keep_count,
         encoder=basis,
         decoder=basis * stretch,
-        bias=torch.zeros(2, heads, 128),
+        bias=torch.zeros(2, heads, dim),
     )
-    torch.save(dict(format=FORMAT, layers={layer: mask for layer in layers}), path)
+    masks = {layer: mask for layer in layers}
+    if keep_count == "mixed":
+        masks = {n: mask | dict(keep_count=64 * (i + 1)) for i, n in enumerate(layers)}
+    torch.save(dict(format=FORMAT, layers=masks), path)
     return dict(
         kv_cache_format="attune",
         kv_cache_mask_profile=str(path),
@@ -60,6 +63,7 @@ class TestKVCacheFormat(CustomTestCase):
         args = ServerArgs(**(LAUNCH | changes))
         model_config = SimpleNamespace(
             hf_config=SimpleNamespace(**model),
+            hf_text_config=SimpleNamespace(full_attention_layer_ids=FULL_LAYERS),
             head_dim=head_dim,
             is_hybrid_swa=is_hybrid_swa,
             full_attention_layer_ids=FULL_LAYERS,
@@ -76,6 +80,10 @@ class TestKVCacheFormat(CustomTestCase):
         with tempfile.TemporaryDirectory() as folder:
             profile = _write_profile(Path(folder) / "profile.pt")
             self.validate(**INKLING2_LAUNCH, **profile)
+            # Inkling 2's layers can keep different counts.
+            profile = _write_profile(Path(folder) / "mixed.pt", keep_count="mixed")
+            self.validate(**INKLING2_LAUNCH, **profile)
+            self.validate(**_write_profile(Path(folder) / "qwen4.pt", dim=256))
 
     def test_paths_that_would_misread_a_row_are_rejected(self):
         for changes, message in (
@@ -85,7 +93,7 @@ class TestKVCacheFormat(CustomTestCase):
             (dict(model={}), "no QSA indexer"),
             (dict(head_dim=128), "256 values"),
             (dict(kv_cache_dtype="auto"), "fp8_e4m3"),
-            (dict(kv_cache_format="attune"), "only Inkling 2"),
+            (dict(kv_cache_format="attune"), "kv-cache-mask-profile"),
             (INKLING2_LAUNCH | dict(kv_cache_dtype="auto"), "mxfp8"),
             (INKLING2_LAUNCH | dict(head_dim=64), "128 values"),
             (INKLING2_LAUNCH | dict(is_hybrid_swa=False), "own pool"),
@@ -122,6 +130,17 @@ class TestKVCacheFormat(CustomTestCase):
                 launch = INKLING2_LAUNCH | _write_profile(path, **profile) | changes
                 with (
                     self.subTest(profile=profile, changes=changes),
+                    self.assertRaisesRegex(ValueError, message),
+                ):
+                    self.validate(**launch)
+            for profile, message in (
+                (dict(layers=[5, 11]), "covers cache layers"),
+                (dict(dim=128), "encoder is not FP32"),
+                (dict(keep_count="mixed"), "same count"),
+            ):
+                launch = _write_profile(path, **(dict(dim=256) | profile))
+                with (
+                    self.subTest(profile=profile),
                     self.assertRaisesRegex(ValueError, message),
                 ):
                     self.validate(**launch)

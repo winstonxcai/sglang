@@ -270,6 +270,30 @@ def test_decode_reads_rows_in_place(keep, spread):
         torch.testing.assert_close(got[row], want, rtol=2e-3, atol=2e-3)
 
 
+@pytest.mark.parametrize("splits", [1, 5, 8])
+def test_restore_partials_combines_the_splits_and_rotates_once(splits):
+    rows, heads = 3, KV_HEADS * GROUP
+    gen = torch.Generator().manual_seed(splits)
+    m = torch.randn(splits, rows, 1, heads, generator=gen)
+    m += 200  # exp of it overflows FP32
+    l = torch.rand(splits, rows, 1, heads, generator=gen) + 1
+    o = torch.randn(splits, rows, 1, heads, HEAD_DIM, generator=gen)
+    if splits > 1:  # a short sequence has no keys in some splits
+        m[-1, 0], l[-1, 0], o[-1, 0] = float("-inf"), 0, float("nan")
+    o, m, l = (x.to(DEVICE) for x in (o, m, l))
+    decoder = _rotation(4)[0]
+    got = pruned_decode.restore_partials(o, m, l, decoder)
+
+    top = m.amax(0, keepdim=True)
+    weight = (m - top).exp()
+    stored = (o.nan_to_num() * weight[..., None]).sum(0, keepdim=True)
+    basis = decoder.repeat_interleave(GROUP, dim=0)
+    want = torch.einsum("hij,srqhj->srqhi", basis, stored)
+    torch.testing.assert_close(got[0], want, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(got[1], top)
+    torch.testing.assert_close(got[2], (l * weight).sum(0, keepdim=True))
+
+
 def _attend(q, k, v, bias, scale):
     """FP64 output and LSE of one query [heads, 128] that is the last of the keys' positions."""
     k, v = (x.double().repeat_interleave(GROUP, dim=1) for x in (k, v))

@@ -57,7 +57,8 @@ from sglang.srt.mem_cache.layout.paged_view import paged_kv_view, paged_view
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.remnant.inkling2 import PrunedKVLayer, PrunedVectorKVPool
+from sglang.srt.remnant.inkling2 import PrunedVectorKVPool
+from sglang.srt.remnant.rotation import KVBasis
 from sglang.srt.runtime_context import (
     get_exec,
     get_memory,
@@ -620,7 +621,7 @@ class FlashAttentionBackend(AttentionBackend):
         k_sf, v_sf = self.kv_layers.read(layer.layer_id).kv_scales()
         return {"sfq": q_descale, "sfk": k_sf, "sfv": v_sf}
 
-    def _pruned_kv_layer(self, layer) -> Optional[PrunedKVLayer]:
+    def _pruned_kv_layer(self, layer) -> Optional[KVBasis]:
         """The layer's pruned rows, with --kv-cache-format."""
         if not self.mxfp8_via_bf16:
             return None
@@ -3061,8 +3062,14 @@ class FlashAttentionBackend(AttentionBackend):
                         verify=False,
                         **self._rel_bias_decode_kwargs(layer),
                     )
-                    if pruned_layer is not None:
-                        o_partials = pruned_layer.restore_output(o_partials)
+                    if pruned_layer is not None and pruned_layer.decoder is not None:
+                        from sglang.kernels.ops.attention.inkling2_pruned_decode_sm90 import (
+                            restore_partials,
+                        )
+
+                        o_partials, *stats = restore_partials(
+                            o_partials, *stats, pruned_layer.decoder[1]
+                        )
                     result = rel_bias_decode_epilogue(o_partials, *stats)
                 else:
                     if self.mxfp8_via_bf16:

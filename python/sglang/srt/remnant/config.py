@@ -3,11 +3,11 @@
 Author: Winston Cai. Only paths that would misread or bypass a pruned row are rejected.
 """
 
-from typing import Any
+from typing import Any, Sequence
 
 from sglang.srt.configs.inkling2 import INKLING2_ARCHS
 from sglang.srt.layers.attention.qsa.config import parse_qsa_profile
-from sglang.srt.remnant.inkling2 import mask_shape
+from sglang.srt.remnant import inkling2, qwen4
 from sglang.srt.remnant.rotation import load_masks
 from sglang.srt.runtime_context import get_platform
 
@@ -22,8 +22,13 @@ def _qwen4_problems(args: Any, model_config: Any) -> list[str]:
         problems.append(f"QSA heads must have 256 values, not {model_config.head_dim}")
     if args.kv_cache_dtype != "fp8_e4m3":
         problems.append("--kv-cache-dtype must be fp8_e4m3")
-    if args.kv_cache_format == "attune":
-        problems.append("only Inkling 2 is supported")
+    if not problems:
+        problems += _mask_profile_problems(
+            args,
+            qwen4.mask_shape(model_config.get_total_num_kv_heads()),
+            model_config.hf_text_config.full_attention_layer_ids,
+            one_count=True,
+        )
     return problems
 
 
@@ -36,35 +41,44 @@ def _inkling2_problems(args: Any, model_config: Any) -> list[str]:
     # The window layers keep native's cache, which this format shares its kernels with.
     if args.kv_cache_dtype != "mxfp8":
         problems.append("--kv-cache-dtype must be mxfp8")
-    if args.kv_cache_format == "attune" and args.kv_cache_mask_profile is None:
-        problems.append("it needs --kv-cache-mask-profile")
-    if args.kv_cache_mask_profile is not None:
-        problems += _mask_profile_problems(args, model_config)
-    return problems
+    return problems + _mask_profile_problems(
+        args,
+        inkling2.mask_shape(model_config.get_total_num_kv_heads()),
+        model_config.full_attention_layer_ids or (),
+    )
 
 
-def _mask_profile_problems(args: Any, model_config: Any) -> list[str]:
-    """Why the trained rotations cannot serve this model; reads the profile."""
+def _mask_profile_problems(
+    args: Any, shape: tuple[int, int, int], layers: Sequence[int], one_count=False
+) -> list[str]:
+    """Why the trained rotations cannot serve this model; reads the profile.
+
+    `one_count`: the model's pool has one row width for all layers.
+    """
+    if args.kv_cache_mask_profile is None:
+        if args.kv_cache_format == "attune":
+            return ["it needs --kv-cache-mask-profile"]
+        return []
     if args.kv_cache_format != "attune":
         return ["--kv-cache-mask-profile needs --kv-cache-format attune"]
     if args.kv_cache_mask_profile_sha256 is None:
         return ["--kv-cache-mask-profile needs --kv-cache-mask-profile-sha256"]
     try:
         masks = load_masks(
-            args.kv_cache_mask_profile,
-            args.kv_cache_mask_profile_sha256,
-            mask_shape(model_config.get_total_num_kv_heads()),
+            args.kv_cache_mask_profile, args.kv_cache_mask_profile_sha256, shape
         )
     except (OSError, ValueError) as error:
         return [str(error)]
     problems = []
-    layers = sorted(model_config.full_attention_layer_ids or ())
-    if sorted(masks) != layers:
+    if sorted(masks) != sorted(layers):
         problems.append(
-            f"the mask profile covers cache layers {sorted(masks)}, not {layers}"
+            f"the mask profile covers cache layers {sorted(masks)}, not {sorted(layers)}"
         )
-    if any(mask.keep_count not in SURVIVORS for mask in masks.values()):
+    counts = {mask.keep_count for mask in masks.values()}
+    if not counts <= set(SURVIVORS):
         problems.append(f"the mask profile keeps a count outside {list(SURVIVORS)}")
+    if one_count and len(counts) > 1:
+        problems.append("the mask profile must keep the same count in every layer")
     return problems
 
 

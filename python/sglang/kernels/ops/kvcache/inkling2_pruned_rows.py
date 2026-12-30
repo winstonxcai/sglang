@@ -13,7 +13,11 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.ops.kvcache.qsa_pruned_rows import keep_largest, store_vectors
+from sglang.kernels.ops.kvcache.qsa_pruned_rows import (
+    e4m3_codes,
+    keep_largest,
+    store_vectors,
+)
 
 HEAD_DIM = 128
 BITMAP_BYTES = HEAD_DIM // 8
@@ -29,21 +33,6 @@ def vector_bytes(keep_count: int) -> int:
 def _vector_index(slot, head, HEADS: tl.constexpr, PAGE: tl.constexpr):
     """Where in a cache the vector of `slot` and `head` lies, in vectors."""
     return (slot // PAGE * HEADS + head) * PAGE + slot % PAGE
-
-
-@triton.jit
-def _e4m3_codes(x):
-    """E4M3 bytes of finite FP32 `x`, rounded to nearest even and saturated."""
-    bits = x.to(tl.int32, bitcast=True)
-    magnitude = bits & 0x7FFFFFFF
-    # Three mantissa bits stay; the exponent bias goes from 127 to 7.
-    normal = (magnitude + 0x7FFFF + ((magnitude >> 20) & 1)) >> 20
-    normal = tl.minimum(normal - (120 << 3), 0x7E)
-    # Below 2 ** -6 codes count steps of 2 ** -9; adding 2 ** 23 rounds to an integer.
-    steps = magnitude.to(tl.float32, bitcast=True) * 512.0 + 8388608.0
-    subnormal = steps.to(tl.int32, bitcast=True) & 0xF
-    code = tl.where(magnitude < 0x3C800000, subnormal, normal)
-    return (code | ((bits >> 24) & 0x80)).to(tl.uint8)
 
 
 @triton.jit
@@ -92,7 +81,7 @@ def _store_pruned_vectors(
     # Slot 0 pads several rows of a batch at once, so no row may write it.
     row_mask = row_mask & (slot != 0)
     base = _vector_index(slot, head, HEADS, PAGE) * (DIM // 8 + KEEP)
-    store_vectors(cache, base, _e4m3_codes(x), kept, row_mask, DIM, BLOCK_N)
+    store_vectors(cache, base, e4m3_codes(x), kept, row_mask, DIM, BLOCK_N)
 
 
 def store_pruned_vectors(

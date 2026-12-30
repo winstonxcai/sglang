@@ -3,11 +3,15 @@
 Decode unpacks the tokens it selects. Prefill unpacks contexts, of a small chunk only the blocks
 that its queries select, and a bounded number of tokens at a time. Both then run native's kernels.
 
+Attune stores keys and values in a trained basis, one per layer, KV head, and key or value. RoPE
+comes before the key is stored and the output gate is per value, so neither product with the
+basis folds into the model's weights: the backend rotates each query and output.
+
 Author: Winston Cai.
 """
 
 from itertools import accumulate
-from typing import Callable, Optional
+from typing import Callable, Optional, Sequence
 
 import torch
 
@@ -24,6 +28,8 @@ from sglang.srt.mem_cache.memory_pool import (
     MHATokenToKVPool,
     unwrap_write_loc,
 )
+from sglang.srt.remnant.rotation import KVBasis, LayerMask, layer_masks
+from sglang.srt.runtime_context import get_model, get_parallel
 from sglang.srt.utils.async_probe import maybe_detect_oob
 
 # 2 GiB of unpacked K and V at 2 KiB a token. The KV pool leaves about 11 GiB of an H200 free,
@@ -42,12 +48,36 @@ def vector_bytes(survivors: int) -> int:
     return row_bytes(survivors // 2)
 
 
+def mask_shape(kv_heads: int) -> tuple[int, int, int]:
+    """Shape of a mask's bias: key and value, all KV heads of the model, coordinates."""
+    return 2, kv_heads, HEAD_DIM
+
+
+def server_masks(kv_heads: int) -> list[LayerMask]:
+    """The trained mask of each full-attention layer in order; empty without a profile."""
+    masks = layer_masks(mask_shape(kv_heads))
+    return [masks[layer] for layer in sorted(masks)]
+
+
+def row_survivors(masks: Sequence[LayerMask]) -> int:
+    """Values of 512 that every row keeps; `validate` checks that a profile has one count."""
+    return masks[0].keep_count if masks else get_model().kv_cache_survivors
+
+
 class PrunedMHATokenToKVPool(MHATokenToKVPool):
     """Native pool whose key and value vectors are narrowed to a bitmap and the kept codes."""
 
-    def __init__(self, *args, survivors: int, **kwargs) -> None:
+    def __init__(
+        self, *args, survivors: int, masks: Sequence[LayerMask] = (), **kwargs
+    ) -> None:
         self.vector_bytes = vector_bytes(survivors)
         super().__init__(*args, **kwargs)
+        self.bases = [KVBasis()] * self.layer_num
+        if masks:
+            first = get_parallel().attn_tp_rank * self.head_num
+            heads = slice(first, first + self.head_num)
+            self.bases = [KVBasis.from_mask(m, heads, self.device) for m in masks]
+            assert len(self.bases) == self.layer_num
 
     def _kv_buffer_shapes(self):
         shape = (self.size + self.page_size, self.head_num, self.vector_bytes)
@@ -71,11 +101,17 @@ class PrunedMHATokenToKVPool(MHATokenToKVPool):
             loc, 0, self.size + self.page_size, "set_kv_buffer (pruned MHA)"
         )
         layer_id = layer.layer_id if layer_id_override is None else layer_id_override
-        for values, buffers in ((cache_k, self.k_buffer), (cache_v, self.v_buffer)):
+        index = layer_id - self.start_layer
+        basis = self.bases[index]
+        for part, (values, buffers) in enumerate(
+            ((cache_k, self.k_buffer), (cache_v, self.v_buffer))
+        ):
             store_pruned_rows(
                 values.view(-1, self.head_num, HEAD_DIM),
                 loc,
-                buffers[layer_id - self.start_layer],
+                buffers[index],
+                encoder=None if basis.encoder is None else basis.encoder[part],
+                selection=None if basis.selection is None else basis.selection[part],
             )
 
     def set_kv_buffer_prefix_valid(self, *args, **kwargs) -> None:
@@ -87,6 +123,13 @@ def is_pruned(pool) -> bool:
     return isinstance(pool, HybridLinearKVPool) and isinstance(
         pool.full_kv_pool, PrunedMHATokenToKVPool
     )
+
+
+def layer_basis(pool, layer_id: int) -> KVBasis:
+    """The trained basis of model layer `layer_id`; empty for Mustafar rows and native pools."""
+    if not is_pruned(pool):
+        return KVBasis()
+    return pool.full_kv_pool.bases[pool.full_attention_layer_id_mapping[layer_id]]
 
 
 def unpack_contexts(

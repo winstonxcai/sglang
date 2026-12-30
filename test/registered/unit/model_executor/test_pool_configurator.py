@@ -274,29 +274,44 @@ class TestDefaultConfigurator(CustomTestCase):
 
     def test_pruned_rows_are_budgeted_at_the_size_the_pool_allocates(self):
         from sglang.srt.model_executor.pool_configurator import DefaultPoolConfigurator
-        from sglang.srt.remnant.qwen4 import PrunedMHATokenToKVPool
+        from sglang.srt.remnant import qwen4, rotation
 
         shape = dict(num_kv_heads=2, head_dim=256, v_head_dim=256, num_layers=3)
+        basis = torch.eye(256).expand(2, 2, 256, 256)
+        mask = rotation.LayerMask(128, basis, basis, torch.zeros(2, 2, 256))
+        trained = dict.fromkeys((3, 7, 11), mask)
         # 2 heads x (key + value) x (32-byte bitmap + the values each keeps)
-        for survivors, token_bytes in ((64, 256), (256, 640), (448, 1024)):
-            with self.subTest(survivors=survivors):
+        for survivors, masks, token_bytes in (
+            (64, {}, 256),
+            (256, {}, 640),
+            (448, {}, 1024),
+            (256, trained, 384),  # the profile's count wins
+        ):
+            with (
+                self.subTest(survivors=survivors, trained=bool(masks)),
+                patch.object(qwen4, "layer_masks", return_value=masks),
+            ):
                 mr = _make_model_runner(self, **shape)
+                mr.model_config.get_total_num_kv_heads = lambda: 2
                 _publish_config(
                     self, kv_cache_format="mustafar", kv_cache_survivors=survivors
                 )
                 with mock_cpu_env(kv_size=1):
                     cell_size = DefaultPoolConfigurator(mr)._cell_size
-                pool = PrunedMHATokenToKVPool(
-                    size=64,
-                    page_size=64,
-                    dtype=torch.float8_e4m3fn,
-                    head_num=2,
-                    head_dim=256,
-                    layer_num=3,
-                    device="cpu",
-                    enable_memory_saver=False,
-                    survivors=survivors,
-                )
+                served = qwen4.server_masks(2)
+                with get_parallel().override(attn_tp_rank=0):
+                    pool = qwen4.PrunedMHATokenToKVPool(
+                        size=64,
+                        page_size=64,
+                        dtype=torch.float8_e4m3fn,
+                        head_num=2,
+                        head_dim=256,
+                        layer_num=3,
+                        device="cpu",
+                        enable_memory_saver=False,
+                        survivors=qwen4.row_survivors(served),
+                        masks=served,
+                    )
                 allocated = sum(b.nbytes for b in pool.k_buffer + pool.v_buffer)
                 self.assertEqual(cell_size, 3 * token_bytes)
                 self.assertEqual(allocated, 128 * cell_size)

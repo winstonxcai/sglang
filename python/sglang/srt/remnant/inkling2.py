@@ -13,7 +13,7 @@ Author: Winston Cai.
 """
 
 from contextlib import nullcontext
-from typing import NamedTuple, Optional, Sequence
+from typing import Optional, Sequence
 
 import torch
 
@@ -24,7 +24,7 @@ from sglang.kernels.ops.kvcache.inkling2_pruned_rows import (
 )
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, unwrap_write_loc
-from sglang.srt.remnant.rotation import LayerMask, layer_masks
+from sglang.srt.remnant.rotation import KVBasis, LayerMask, layer_masks
 from sglang.srt.runtime_context import get_model, get_parallel
 from sglang.srt.utils.async_probe import maybe_detect_oob
 
@@ -51,48 +51,6 @@ def vector_sizes(masks: Sequence[Optional[LayerMask]]) -> list[int]:
     ]
 
 
-def _rotate(x: torch.Tensor, rotation: torch.Tensor) -> torch.Tensor:
-    """``x @ rotation`` in FP32: x [..., query heads, 128], rotation [KV heads, 128, 128].
-
-    Consecutive query heads share a KV head.
-    """
-    kv_heads = rotation.shape[0]
-    grouped = x.reshape(-1, kv_heads, x.shape[-2] // kv_heads, HEAD_DIM).transpose(0, 1)
-    rotated = grouped.reshape(kv_heads, -1, HEAD_DIM).float() @ rotation
-    return rotated.view(grouped.shape).transpose(0, 1).reshape(x.shape)
-
-
-class PrunedKVLayer(NamedTuple):
-    """One layer's trained basis on this rank, each [2 (key, value), KV heads, ...]; or None."""
-
-    encoder: Optional[torch.Tensor] = None  # E.T: ``stored = vector @ encoder``
-    selection: Optional[torch.Tensor] = None  # factor on |feature| before pruning
-    decoder: Optional[torch.Tensor] = None  # D
-
-    @classmethod
-    def from_mask(
-        cls, mask: Optional[LayerMask], heads: slice, device
-    ) -> "PrunedKVLayer":
-        if mask is None:
-            return cls()
-        encoder, decoder, bias = (
-            x[:, heads].to(device) for x in (mask.encoder, mask.decoder, mask.bias)
-        )
-        return cls(encoder.mT.contiguous(), bias.exp().contiguous(), decoder)
-
-    def rotate_query(self, q: torch.Tensor) -> torch.Tensor:
-        """Queries [..., query heads, 128] in the basis of the stored keys."""
-        if self.decoder is None:
-            return q
-        return _rotate(q, self.decoder[0]).to(q.dtype)
-
-    def restore_output(self, output: torch.Tensor) -> torch.Tensor:
-        """Attention outputs [..., query heads, 128] from the basis of the stored values."""
-        if self.decoder is None:
-            return output
-        return _rotate(output, self.decoder[1].mT).to(output.dtype)
-
-
 class PrunedVectorKVPool(MHATokenToKVPool):
     """Native pool whose key and value vectors are a bitmap and the kept E4M3 codes.
 
@@ -108,7 +66,7 @@ class PrunedVectorKVPool(MHATokenToKVPool):
         first = get_parallel().attn_tp_rank * self.head_num
         heads = slice(first, first + self.head_num)
         self.pruned_layers = [
-            PrunedKVLayer.from_mask(mask, heads, self.device) for mask in self.masks
+            KVBasis.from_mask(mask, heads, self.device) for mask in self.masks
         ]
 
     def _create_buffers(self) -> None:
@@ -140,7 +98,7 @@ class PrunedVectorKVPool(MHATokenToKVPool):
                 )
         self._init_data_ptrs_and_strides()
 
-    def pruned_layer(self, layer_id: int) -> PrunedKVLayer:
+    def pruned_layer(self, layer_id: int) -> KVBasis:
         return self.pruned_layers[layer_id - self.start_layer]
 
     def set_kv_buffer(
