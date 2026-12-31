@@ -358,27 +358,57 @@ class _Case:
             return _prune(rows, self.keep)[0]
         return _store_rotated(rows, self.masks[0], part)
 
+    def held(self, ends):
+        """E4M3 keys and values that the cache holds, up to `ends[r]` for each request r.
+
+        They must be the rows of `stored`, but for the near ties and codes that a product with
+        the encoder rounds differently in a batch of another size.
+        """
+        lengths = torch.tensor(ends, dtype=torch.int32, device=DEVICE)
+        shape = (sum(ends), KV_HEADS, HEAD_DIM)
+        out = [
+            torch.zeros(shape, dtype=torch.float8_e4m3fn, device=DEVICE)
+            for _ in range(2)
+        ]
+        pool = self.pool.full_kv_pool
+        unpack_pruned_rows(
+            pool.k_buffer[0],
+            pool.v_buffer[0],
+            self.table,
+            torch.arange(1, len(ends) + 1, device=DEVICE),
+            lengths,
+            F.pad(lengths.cumsum(0), (1, 0)).int(),
+            *out,
+            max_count=max(ends),
+        )
+        for part, (got, rows) in enumerate(zip(out, (self.k, self.v))):
+            want = torch.cat([self.stored(r[:end], part) for r, end in zip(rows, ends)])
+            same = (got.float() == want).double().mean()
+            assert same >= (0.999 if self.masks else 1)
+        return out
+
     @property
     def basis(self):
         return remnant_qwen4.layer_basis(self.pool, LAYER.layer_id)
 
-    def expected(self, q, selection, requests, stored=False):
-        """With `stored`, attention runs over the stored rows and the backend's own rotations go
-        around it, so that only the attention kernel's rounding is left out. BF16 rotations have
-        a test of their own."""
+    def expected(self, q, selection, requests, held=None):
+        """With `held` rows, [key, value] of one tensor a request, attention runs over those and
+        the backend's own rotations go around it, so that only the attention kernel's rounding is
+        left out. BF16 rotations have a test of their own."""
         out = []
-        read = self.stored if stored else self.as_read
-        if stored:
+        if held:
             q = self.basis.rotate_query(q)
         for row, request in enumerate(requests):
             chosen = selection[row][selection[row] >= 0].long()
             k, v = (
-                read(x[request][chosen], part)
+                held[part][request][chosen].float()
+                if held
+                else self.as_read(x[request][chosen], part)
                 for part, x in enumerate((self.k, self.v))
             )
             out.append(_attend(q[row], k, v, LAYER.scaling))
         out = torch.stack(out)
-        return self.basis.restore_output(out) if stored else out
+        return self.basis.restore_output(out) if held else out
 
 
 def _select(lengths):
@@ -403,22 +433,18 @@ def _check(out, want, rotated=False):
     )
 
 
-def _native_prefill(case, q, selection, spans):
-    """Native's chunk kernel on every request's rows up to its span's end, dense in FP8.
+def _native_prefill(case, k, v, q, selection, spans):
+    """Native's chunk kernel on the cached rows of every request up to its span's end, dense in FP8.
 
     Rotated rows are read with the rotated query, and the output is rotated back.
     """
     lengths = torch.tensor([b for _, b in spans], dtype=torch.int32, device=DEVICE)
     new = torch.tensor([b - a for a, b in spans], dtype=torch.int32, device=DEVICE)
-    k, v = (
-        torch.cat([case.stored(r[:b], part) for r, (_, b) in zip(rows, spans)])
-        for part, rows in enumerate((case.k, case.v))
-    )
     cu_q, cu_k = (F.pad(x.cumsum(0), (1, 0)).int() for x in (new, lengths))
     out = qsa_backend_module.sparse_gqa_fwd_interface_triton_ck(
         case.basis.rotate_query(q),
-        k.to(torch.float8_e4m3fn),
-        v.to(torch.float8_e4m3fn),
+        k,
+        v,
         selection,
         cu_q,
         cu_k,
@@ -463,16 +489,18 @@ def test_prefill_reads_pruned_context(monkeypatch, survivors, grouped, rotated):
             case.batch(spans, forward_mode=ForwardMode.EXTEND),
             topk_indices=selection,
         )
+        filled = [b for _, b in spans]
+        rows = case.held(filled) if GPU else None
         # A few hundred queries at most: the reference is a loop.
         picked = torch.arange(0, len(queries), max(1, len(queries) // 200))
         want = case.expected(
             q.as_subclass(torch.Tensor)[picked],
             selection[picked],
             [queries[i][0] for i in picked],
-            stored=GPU and rotated,
+            held=[x.split(filled) for x in rows] if GPU and rotated else None,
         )
         if GPU:
-            native = _native_prefill(case, q, selection, spans)
+            native = _native_prefill(case, *rows, q, selection, spans)
             assert grouped or torch.equal(out.view_as(native), native)
             error = (out[picked].float().view_as(want) - want).norm() / want.norm()
             assert error < 1e-2  # measured on an H200: 4e-3
