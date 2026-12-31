@@ -32,6 +32,7 @@ INKLING2 = dict(architectures=["Inkling2LoopForConditionalGeneration"])
 INKLING2_LAUNCH = dict(model=INKLING2, head_dim=128, kv_cache_dtype="mxfp8")
 HICACHE = dict(enable_hierarchical_cache=True)
 KV_HEADS, FULL_LAYERS = 2, [5, 11, 29]
+BUDGET = '{"5": 384, "11": 256, "29": 128}'
 
 
 def _write_profile(
@@ -78,6 +79,8 @@ class TestKVCacheFormat(CustomTestCase):
         for survivors in (64, 256, 448):
             self.validate(kv_cache_survivors=survivors)
             self.validate(kv_cache_survivors=survivors, **INKLING2_LAUNCH)
+        self.validate(kv_cache_layer_survivors=BUDGET, **HICACHE)
+        self.validate(kv_cache_layer_survivors=BUDGET, **INKLING2_LAUNCH)
         self.validate(**HICACHE, hicache_size=100)
         self.validate(**INKLING2_LAUNCH, **HICACHE)
         with tempfile.TemporaryDirectory() as folder:
@@ -116,6 +119,29 @@ class TestKVCacheFormat(CustomTestCase):
                 self.assertRaisesRegex(ValueError, message),
             ):
                 self.validate(**changes)
+
+    def test_unusable_global_budgets_are_rejected(self):
+        for budget, message in (
+            ('{"5": 384, "11": 256}', "names cache layers"),
+            ('{"5": 384, "11": 256, "29": 128, "30": 64}', "names cache layers"),
+            ('{"5": 384, "11": 256, "11": 128}', "twice"),
+            ("{}", "empty"),
+            ('{"5": 384, "11": 256, "29": 100}', "every count"),
+            ('{"5": 384, "11": 256, "29": 512}', "every count"),
+            ('{"5": 384, "11": 256, "29": 128.0}', "every count"),
+            ('{"a": 256}', "JSON object"),
+            ("[256, 256, 128]", "JSON object"),
+            ("256", "JSON object"),
+            ("5:384", "JSON object"),
+        ):
+            for launch in ({}, INKLING2_LAUNCH):
+                with (
+                    self.subTest(budget=budget, launch=launch),
+                    self.assertRaisesRegex(ValueError, message),
+                ):
+                    self.validate(kv_cache_layer_survivors=budget, **launch)
+        with self.assertRaisesRegex(ValueError, "needs --kv-cache-format mustafar"):
+            self.validate(kv_cache_format="baseline", kv_cache_layer_survivors=BUDGET)
 
     def test_unusable_mask_profiles_are_rejected(self):
         with tempfile.TemporaryDirectory() as folder:

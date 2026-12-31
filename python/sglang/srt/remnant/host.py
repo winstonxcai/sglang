@@ -1,7 +1,7 @@
 """HiCache (L2 host memory) for pruned rows: it stores the bytes of the device's rows.
 
-Rows of one width go through native's MHA host pool, described by their stored size. Attune can
-keep another count in each layer; such a cache gets one native host pool per row width.
+Rows of one width go through native's MHA host pool, described by their stored size. A global
+budget and Attune can keep another count in each layer; such a cache gets one native host pool per row width.
 
 Author: Winston Cai.
 """

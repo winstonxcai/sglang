@@ -286,6 +286,8 @@ class _Case:
         self.keep = survivors // 2
         # The other layer keeps another count, as under a global budget.
         self.masks = [_mask(survivors, 8), _mask(192, 9)] if rotated else []
+        budget = {} if survivors == 256 else {LAYER.layer_id: survivors, 7: 192}
+        monkeypatch.setattr(remnant_qwen4, "layer_survivors", lambda: budget)
         monkeypatch.setattr(
             remnant_qwen4,
             "get_model",
@@ -459,6 +461,7 @@ def _native_prefill(case, k, v, q, selection, spans):
     [
         (64, False, False),
         (256, False, False),
+        (384, False, False),
         (448, False, False),
         (256, True, False),
         (128, False, True),
@@ -533,7 +536,8 @@ def _fill(case, layer_id=LAYER.layer_id):
 
 
 @pytest.mark.parametrize(
-    "survivors, rotated", [(64, False), (256, False), (448, False), (128, True)]
+    "survivors, rotated",
+    [(64, False), (256, False), (384, False), (448, False), (128, True)],
 )
 def test_decode_reads_pruned_context(monkeypatch, survivors, rotated):
     case = _Case(monkeypatch, survivors, rotated=rotated)

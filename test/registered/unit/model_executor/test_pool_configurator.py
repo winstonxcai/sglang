@@ -283,20 +283,25 @@ class TestDefaultConfigurator(CustomTestCase):
             for layer, keep in ((3, 192), (7, 64), (11, 192))
         }
         # 2 heads x (key + value) x (32-byte bitmap + the values each keeps)
-        for survivors, masks, token_bytes in (
-            (64, {}, 3 * 256),
-            (256, {}, 3 * 640),
-            (448, {}, 3 * 1024),
-            (256, trained, 512 + 256 + 512),  # the profile's counts win
+        for survivors, budget, masks, token_bytes in (
+            (64, None, {}, 3 * 256),
+            (256, None, {}, 3 * 640),
+            (448, None, {}, 3 * 1024),
+            # A budget of 256 on average is as large as 256 everywhere.
+            (64, '{"7": 384, "3": 128, "11": 256}', {}, 384 + 896 + 640),
+            (256, None, trained, 512 + 256 + 512),  # the profile's counts win
         ):
             with (
-                self.subTest(survivors=survivors, trained=bool(masks)),
+                self.subTest(survivors=survivors, budget=budget, trained=bool(masks)),
                 patch.object(qwen4, "layer_masks", return_value=masks),
             ):
                 mr = _make_model_runner(self, **shape)
                 mr.model_config.get_total_num_kv_heads = lambda: 2
                 _publish_config(
-                    self, kv_cache_format="mustafar", kv_cache_survivors=survivors
+                    self,
+                    kv_cache_format="mustafar",
+                    kv_cache_survivors=survivors,
+                    kv_cache_layer_survivors=budget,
                 )
                 with mock_cpu_env(kv_size=1):
                     cell_size = DefaultPoolConfigurator(mr)._cell_size
@@ -316,6 +321,9 @@ class TestDefaultConfigurator(CustomTestCase):
                 allocated = sum(b.nbytes for b in pool.k_buffer + pool.v_buffer)
                 self.assertEqual(cell_size, token_bytes)
                 self.assertEqual(allocated, 128 * cell_size)
+                if budget:  # in layer order, not in the order they are written
+                    widths = [buffer.shape[-1] for buffer in pool.k_buffer]
+                    self.assertEqual(widths, [96, 224, 160])
                 descs = pool._build_kv_buffer_descs()
                 self.assertEqual(
                     [desc.shape for desc in descs],
@@ -617,14 +625,15 @@ class TestHybridSWAConfigurator(CustomTestCase):
             for layer, keep_count in zip(full_layers, (128, 320))
         }
         # 8 heads x (key + value) x (16-byte bitmap + the values each keeps), both layers
-        for survivors, masks, token_bytes in (
-            (64, {}, 1024),
-            (256, {}, 2560),
-            (448, {}, 4096),
-            (256, trained, 16 * (16 + 32) + 16 * (16 + 80)),
+        for survivors, budget, masks, token_bytes in (
+            (64, None, {}, 1024),
+            (256, None, {}, 2560),
+            (448, None, {}, 4096),
+            (64, '{"29": 128, "5": 384}', {}, 2560),
+            (256, None, trained, 16 * (16 + 32) + 16 * (16 + 80)),
         ):
             with (
-                self.subTest(survivors=survivors, trained=bool(masks)),
+                self.subTest(survivors=survivors, budget=budget, trained=bool(masks)),
                 patch.object(inkling2, "layer_masks", return_value=masks),
                 patch(
                     "sglang.srt.model_executor.pool_configurator.mxfp8_kv_via_bf16",
@@ -641,7 +650,10 @@ class TestHybridSWAConfigurator(CustomTestCase):
                 mr.model_config.get_total_num_kv_heads = lambda: 8
                 mr.kv_cache_dtype_str = "mxfp8"
                 _publish_config(
-                    self, kv_cache_format="mustafar", kv_cache_survivors=survivors
+                    self,
+                    kv_cache_format="mustafar",
+                    kv_cache_survivors=survivors,
+                    kv_cache_layer_survivors=budget,
                 )
                 with mock_cpu_env(kv_size=1):
                     from sglang.srt.model_executor.pool_configurator import (
@@ -662,6 +674,9 @@ class TestHybridSWAConfigurator(CustomTestCase):
                         layer_ids=full_layers,
                         kv_heads=8,
                     )
+                if budget:
+                    widths = [buffer.shape[-1] for buffer in pool.k_buffer]
+                    self.assertEqual(widths, [16 + 96, 16 + 32])
                 workspace = 2 * 8 * 128 * 2
                 self.assertEqual(cfg._full_per_token * 2, token_bytes)
                 self.assertEqual(

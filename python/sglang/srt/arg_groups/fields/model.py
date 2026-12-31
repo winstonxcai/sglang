@@ -335,6 +335,15 @@ class Model(msgspec.Struct):
             "of the four. At 448 it is as large as a baseline FP8 row."
         ),
     ] = 256
+    kv_cache_layer_survivors: A[
+        Optional[str],
+        Arg(
+            help="Global budget for Mustafar rows: a JSON object that gives every "
+            'full-attention cache layer its own count, such as {"3": 384, "7": 128, ...}. '
+            "The counts are as in --kv-cache-survivors, which then does not apply. The "
+            "cache is as large as one with their average in every layer."
+        ),
+    ] = None
     kv_cache_mask_profile: A[
         Optional[str],
         Arg(

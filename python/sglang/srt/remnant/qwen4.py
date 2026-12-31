@@ -32,6 +32,7 @@ from sglang.srt.mem_cache.memory_pool import (
 )
 from sglang.srt.remnant.host import pruned_buffer_info
 from sglang.srt.remnant.rotation import KVBasis, LayerMask, layer_masks
+from sglang.srt.remnant.survivors import layer_survivors
 from sglang.srt.runtime_context import get_model, get_parallel
 from sglang.srt.utils.async_probe import maybe_detect_oob
 
@@ -64,13 +65,16 @@ def vector_sizes(masks: Sequence[LayerMask], layers: int) -> list[int]:
     """Bytes of one head's key, or value, in each full-attention layer."""
     if masks:
         return [vector_bytes(mask.keep_count) for mask in masks]
+    if counts := layer_survivors():
+        return [vector_bytes(count) for count in counts.values()]
     return [vector_bytes(get_model().kv_cache_survivors)] * layers
 
 
 class PrunedMHATokenToKVPool(MHATokenToKVPool):
     """Native pool whose key and value vectors are narrowed to a bitmap and the kept codes.
 
-    Trained masks may keep another count in each layer, so each has its own row width.
+    A global budget and trained masks may keep another count in each layer, so each has its own
+    row width.
     """
 
     def __init__(self, *args, masks: Sequence[LayerMask] = (), **kwargs) -> None:

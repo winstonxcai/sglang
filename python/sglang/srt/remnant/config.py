@@ -9,9 +9,8 @@ from sglang.srt.configs.inkling2 import INKLING2_ARCHS
 from sglang.srt.layers.attention.qsa.config import parse_qsa_profile
 from sglang.srt.remnant import inkling2, qwen4
 from sglang.srt.remnant.rotation import load_masks
+from sglang.srt.remnant.survivors import SURVIVORS, parse_layer_survivors
 from sglang.srt.runtime_context import get_platform
-
-SURVIVORS = range(64, 449, 64)
 
 
 def _qwen4_problems(args: Any, model_config: Any) -> list[str]:
@@ -23,11 +22,11 @@ def _qwen4_problems(args: Any, model_config: Any) -> list[str]:
     if args.kv_cache_dtype != "fp8_e4m3":
         problems.append("--kv-cache-dtype must be fp8_e4m3")
     if not problems:
+        layers = model_config.hf_text_config.full_attention_layer_ids
         problems += _mask_profile_problems(
-            args,
-            qwen4.mask_shape(model_config.get_total_num_kv_heads()),
-            model_config.hf_text_config.full_attention_layer_ids,
+            args, qwen4.mask_shape(model_config.get_total_num_kv_heads()), layers
         )
+        problems += _layer_survivors_problems(args, layers)
     return problems
 
 
@@ -40,11 +39,29 @@ def _inkling2_problems(args: Any, model_config: Any) -> list[str]:
     # The window layers keep native's cache, which this format shares its kernels with.
     if args.kv_cache_dtype != "mxfp8":
         problems.append("--kv-cache-dtype must be mxfp8")
-    return problems + _mask_profile_problems(
-        args,
-        inkling2.mask_shape(model_config.get_total_num_kv_heads()),
-        model_config.full_attention_layer_ids or (),
+    layers = model_config.full_attention_layer_ids or ()
+    problems += _mask_profile_problems(
+        args, inkling2.mask_shape(model_config.get_total_num_kv_heads()), layers
     )
+    return problems + _layer_survivors_problems(args, layers)
+
+
+def _layer_survivors_problems(args: Any, layers: Sequence[int]) -> list[str]:
+    """Why the global budget does not fit; it must name every pruned layer and no other."""
+    if args.kv_cache_layer_survivors is None:
+        return []
+    if args.kv_cache_format != "mustafar":
+        return ["--kv-cache-layer-survivors needs --kv-cache-format mustafar"]
+    try:
+        counts = parse_layer_survivors(args.kv_cache_layer_survivors)
+    except ValueError as error:
+        return [str(error)]
+    if list(counts) != sorted(layers):
+        return [
+            f"--kv-cache-layer-survivors names cache layers {list(counts)}, "
+            f"not {sorted(layers)}"
+        ]
+    return []
 
 
 def _mask_profile_problems(

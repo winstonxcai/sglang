@@ -31,6 +31,8 @@ SGLang is an open-source inference framework for large language, vision-language
 
 This fork adds `--kv-cache-format mustafar` to SGLang v1.0.1 for Qwen4-35B-A3B on SM90 GPUs such as the H200. As in [Mustafar](https://arxiv.org/abs/2505.22913), a cache row keeps only its largest-magnitude values. `--kv-cache-survivors` sets how many of 512 stay: 256 by default, or any multiple of 64 from 64 to 448. A row is one KV head's key and value (256 values each), and half of the survivors are kept in each.
 
+`--kv-cache-layer-survivors` spends one global budget unevenly: a JSON object with a count for every pruned layer, such as `{"3": 384, "7": 128, ...}`. The cache is as large as one that keeps the average count in every layer. HiCache takes such rows too.
+
 | Cache, per token and attention layer | Bytes |
 | --- | --- |
 | Native BF16, the default on H200 | 2,048 |
@@ -48,7 +50,7 @@ Tests: `python -m pytest test/registered/kernels/ops/attention/qsa/test_qsa_prun
 
 The same flags cover Inkling 2 Mini on SM90 GPUs. A looped layer keeps separate rows for each pass, so Mini has 8 full-attention cache layers: 5, 11, 17, 23, 29, 35, 41 and 47. A key or value of one KV head has 128 values and keeps a quarter of the count, for example 64 at 256 survivors.
 
-- `--kv-cache-format mustafar`: the largest magnitudes, with `--kv-cache-survivors` as above.
+- `--kv-cache-format mustafar`: the largest magnitudes, with `--kv-cache-survivors` or `--kv-cache-layer-survivors` as above.
 - `--kv-cache-format attune`: each key and value is rotated into a trained basis first, one per cache layer, KV head, and key or value. The profile sets how many values each layer keeps. It needs `--kv-cache-mask-profile` and `--kv-cache-mask-profile-sha256`. No profile has been trained for these models yet.
 
 | Full-attention cache of Mini, per token | Bytes |
