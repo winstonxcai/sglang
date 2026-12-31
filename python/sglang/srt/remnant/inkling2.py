@@ -26,6 +26,7 @@ from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, unwrap_write_loc
 from sglang.srt.remnant.host import pruned_buffer_info
 from sglang.srt.remnant.rotation import KVBasis, LayerMask, layer_masks
+from sglang.srt.remnant.survivors import layer_survivors
 from sglang.srt.runtime_context import get_model, get_parallel
 from sglang.srt.utils.async_probe import maybe_detect_oob
 
@@ -43,13 +44,16 @@ def server_masks(kv_heads: int, layers: Sequence[int]) -> list[Optional[LayerMas
     return [masks[layer] if masks else None for layer in layers]
 
 
-def vector_sizes(masks: Sequence[Optional[LayerMask]]) -> list[int]:
-    """Bytes of one stored key or value vector in each layer."""
-    survivors = get_model().kv_cache_survivors
-    return [
-        vector_bytes((mask.keep_count if mask else survivors) // VECTORS_PER_COUNT)
-        for mask in masks
+def vector_sizes(
+    masks: Sequence[Optional[LayerMask]], layers: Sequence[int]
+) -> list[int]:
+    """Bytes of one stored key or value vector in each of these cache layers."""
+    budget, survivors = layer_survivors(), get_model().kv_cache_survivors
+    counts = [
+        mask.keep_count if mask else budget[layer] if budget else survivors
+        for mask, layer in zip(masks, layers, strict=True)
     ]
+    return [vector_bytes(count // VECTORS_PER_COUNT) for count in counts]
 
 
 class PrunedVectorKVPool(MHATokenToKVPool):
@@ -62,6 +66,7 @@ class PrunedVectorKVPool(MHATokenToKVPool):
         self, *args, layer_ids: Sequence[int], kv_heads: int, **kwargs
     ) -> None:
         self.masks = server_masks(kv_heads, layer_ids)
+        self.vector_sizes = vector_sizes(self.masks, layer_ids)
         super().__init__(*args, **kwargs)
         assert self.head_dim == self.v_head_dim == HEAD_DIM
         first = get_parallel().attn_tp_rank * self.head_num
@@ -86,7 +91,7 @@ class PrunedVectorKVPool(MHATokenToKVPool):
                     torch.zeros(
                         (*shape, size), dtype=self.store_dtype, device=self.device
                     )
-                    for size in vector_sizes(self.masks)
+                    for size in self.vector_sizes
                 ]
                 for _ in range(2)
             )

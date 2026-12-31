@@ -71,6 +71,7 @@ def _inkling2_pool(monkeypatch, counts):
     monkeypatch.setattr(
         inkling2, "get_model", lambda: SimpleNamespace(kv_cache_survivors=256)
     )
+    monkeypatch.setattr(inkling2, "layer_survivors", dict)
     monkeypatch.setattr(
         inkling2, "get_parallel", lambda: SimpleNamespace(attn_tp_rank=0)
     )

@@ -1102,15 +1102,13 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
         if get_model().kv_cache_format != "baseline" and self._full_layers_num:
             from sglang.srt.remnant.inkling2 import server_masks, vector_sizes
 
-            masks = server_masks(
-                model_config.get_total_num_kv_heads(),
-                kvc.layer_info.full_attention_layer_ids,
-            )
-            # Trained layers can keep different counts, so this is their mean.
+            layers = kvc.layer_info.full_attention_layer_ids
+            masks = server_masks(model_config.get_total_num_kv_heads(), layers)
+            # Layers can keep different counts, so this is their mean.
             self._full_per_token = (
                 2
                 * model_config.get_num_kv_heads(tp_size)
-                * sum(vector_sizes(masks))
+                * sum(vector_sizes(masks, layers))
                 / self._full_layers_num
             )
         self._full_dequant_per_token = self._swa_dequant_per_token = 0

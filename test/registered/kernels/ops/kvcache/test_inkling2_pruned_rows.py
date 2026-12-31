@@ -8,6 +8,7 @@ Author: Winston Cai.
 """
 
 import hashlib
+import json
 import os
 import sys
 from functools import partial
@@ -359,7 +360,8 @@ def _write_profile(path):
 class _Server:
     """A FlashAttention backend over a hybrid pool whose full-attention rows are pruned."""
 
-    def __init__(self, monkeypatch, tmp_path, kv_cache_format):
+    def __init__(self, monkeypatch, tmp_path, kv_cache_format, budget=None):
+        self.budget = budget
         fields = dict(kv_cache_format=kv_cache_format, kv_cache_dtype="mxfp8")
         self.profile = None
         if kv_cache_format == "attune":
@@ -372,7 +374,10 @@ class _Server:
                 ).hexdigest(),
             )
         else:
-            fields.update(kv_cache_survivors=256)
+            fields.update(
+                kv_cache_survivors=256,
+                kv_cache_layer_survivors=budget and json.dumps(budget),
+            )
         override = get_context().override_server_args(**fields)
         override.install()
         self.restore = override.restore
@@ -488,7 +493,8 @@ class _Server:
     def as_read(self, layer_id, k, v):
         """K and V as attention must see them: pruned, and back in the model's basis."""
         if self.profile is None:
-            return (_prune(x, 64)[0].double() for x in (k, v))
+            kept = (self.budget or {}).get(layer_id, 256) // 4
+            return (_prune(x, kept)[0].double() for x in (k, v))
         mask = self.profile[layer_id]
         rank = slice(TP_RANK * KV_HEADS, (TP_RANK + 1) * KV_HEADS)
         out = []
@@ -502,10 +508,13 @@ class _Server:
         return out
 
 
-@pytest.mark.parametrize("kv_cache_format", ["mustafar", "attune"])
-def test_backend_attends_to_pruned_rows(monkeypatch, tmp_path, kv_cache_format):
+@pytest.mark.parametrize(
+    "kv_cache_format, budget",
+    [("mustafar", None), ("mustafar", {5: 384, 29: 128}), ("attune", None)],
+)
+def test_backend_attends_to_pruned_rows(monkeypatch, tmp_path, kv_cache_format, budget):
     """Prefill in two chunks, then one decode step, on each full-attention cache layer."""
-    server = _Server(monkeypatch, tmp_path, kv_cache_format)
+    server = _Server(monkeypatch, tmp_path, kv_cache_format, budget)
     try:
         for layer_id in FULL_LAYERS:
             _check_layer(server, layer_id)
