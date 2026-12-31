@@ -358,6 +358,35 @@ class _Case:
             return _prune(rows, self.keep)[0]
         return _store_rotated(rows, self.masks[0], part)
 
+    def held(self, ends):
+        """E4M3 keys and values that the cache holds, up to `ends[r]` for each request r.
+
+        They must be the rows of `stored`, but for the near ties and codes that a product with
+        the encoder rounds differently in a batch of another size.
+        """
+        lengths = torch.tensor(ends, dtype=torch.int32, device=DEVICE)
+        shape = (sum(ends), KV_HEADS, HEAD_DIM)
+        out = [
+            torch.zeros(shape, dtype=torch.float8_e4m3fn, device=DEVICE)
+            for _ in range(2)
+        ]
+        pool = self.pool.full_kv_pool
+        unpack_pruned_rows(
+            pool.k_buffer[0],
+            pool.v_buffer[0],
+            self.table,
+            torch.arange(1, len(ends) + 1, device=DEVICE),
+            lengths,
+            F.pad(lengths.cumsum(0), (1, 0)).int(),
+            *out,
+            max_count=max(ends),
+        )
+        for part, (got, rows) in enumerate(zip(out, (self.k, self.v))):
+            want = torch.cat([self.stored(r[:end], part) for r, end in zip(rows, ends)])
+            same = (got.float() == want).float().mean()
+            assert same >= (0.999 if self.masks else 1)
+        return out
+
     @property
     def basis(self):
         return remnant_qwen4.layer_basis(self.pool, LAYER.layer_id)
@@ -404,21 +433,18 @@ def _check(out, want, rotated=False):
 
 
 def _native_prefill(case, q, selection, spans):
-    """Native's chunk kernel on every request's rows up to its span's end, dense in FP8.
+    """Native's chunk kernel on every request's cached rows up to its span's end, dense in FP8.
 
     Rotated rows are read with the rotated query, and the output is rotated back.
     """
     lengths = torch.tensor([b for _, b in spans], dtype=torch.int32, device=DEVICE)
     new = torch.tensor([b - a for a, b in spans], dtype=torch.int32, device=DEVICE)
-    k, v = (
-        torch.cat([case.stored(r[:b], part) for r, (_, b) in zip(rows, spans)])
-        for part, rows in enumerate((case.k, case.v))
-    )
+    k, v = case.held([b for _, b in spans])
     cu_q, cu_k = (F.pad(x.cumsum(0), (1, 0)).int() for x in (new, lengths))
     out = qsa_backend_module.sparse_gqa_fwd_interface_triton_ck(
         case.basis.rotate_query(q),
-        k.to(torch.float8_e4m3fn),
-        v.to(torch.float8_e4m3fn),
+        k,
+        v,
         selection,
         cu_q,
         cu_k,
