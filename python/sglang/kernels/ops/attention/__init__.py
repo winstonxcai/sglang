@@ -755,6 +755,14 @@ register_kernel(
         capabilities=CUDA_ONLY,
     )
 )
+register_kernel(
+    KernelSpec(
+        op="attention.inkling2_mxfp8_decode_partials_sm90",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.attention.inkling2_mxfp8_decode_sm90:mxfp8_decode_partials",
+        capabilities=CUDA_SM90_ONLY,
+    )
+)
 
 
 for _name in ("video_rotary", "temporal_rotary", "apply_rotary"):

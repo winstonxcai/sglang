@@ -38,7 +38,7 @@ This fork adds `--kv-cache-format mustafar` to SGLang v1.0.1 for Qwen4-35B-A3B o
 | Pruned, 256 survivors | 640 |
 | Pruned, 128 survivors | 384 |
 
-Only the 10 sparse-attention layers have such rows. The other 30 layers keep a fixed-size state per request, which is unchanged. Prefill and decode unpack the rows they need and then run native's attention kernels. Use it with `--kv-cache-dtype fp8_e4m3` and without speculative decoding, disaggregation or HiCache. The launch checks are in `python/sglang/srt/remnant/config.py`.
+Only the 10 sparse-attention layers have such rows. The other 30 layers keep a fixed-size state per request, which is unchanged. Prefill and decode unpack the rows they need and then run native's attention kernels. Use it with `--kv-cache-dtype fp8_e4m3` and without speculative decoding or disaggregation. HiCache's host memory (`--enable-hierarchical-cache`) holds the pruned rows as they are, so a fixed `--hicache-size` keeps more tokens; its storage backends are not supported. The launch checks are in `python/sglang/srt/remnant/config.py`.
 
 `--kv-cache-format attune` stores each key and value in a trained basis first, one per layer, KV head, and key or value, so fewer survivors are needed. Queries are rotated to meet the stored keys, and the output is rotated back before the model's gate. It needs `--kv-cache-mask-profile` and `--kv-cache-mask-profile-sha256`. The profile sets how many values each layer keeps. No profile has been trained for this model yet.
 
@@ -58,7 +58,7 @@ The same flags cover Inkling 2 Mini on SM90 GPUs. A looped layer keeps separate 
 | 256 of 512 values kept | 10,240 |
 | 128 of 512 values kept | 6,144 |
 
-MXFP8 and both pruned formats also share a BF16 workspace of 4,096 bytes per token, which prefill unpacks into. The sliding-window layers are not pruned and stay native MXFP8, so use both formats with `--kv-cache-dtype mxfp8`. Decode reads the pruned rows in place. Speculative decoding, disaggregation and HiCache are not supported.
+MXFP8 and both pruned formats also share a BF16 workspace of 4,096 bytes per token, which prefill unpacks into. The sliding-window layers are not pruned and stay native MXFP8, so use both formats with `--kv-cache-dtype mxfp8`. Decode reads the pruned rows in place. HiCache works as for Qwen4. Speculative decoding and disaggregation are not supported.
 
 Tests: `python -m pytest test/registered/kernels/ops/kvcache/test_inkling2_pruned_rows.py`. They run on an SM90 GPU, or without a GPU in Triton's interpreter. No model weights have been loaded with these formats yet.
 

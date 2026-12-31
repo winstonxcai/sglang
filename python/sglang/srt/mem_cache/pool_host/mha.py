@@ -124,6 +124,12 @@ def mha_bytes_per_token(buffer_info: MHABufferInfo, layer_num: int) -> int:
     )
 
 
+def has_mixed_rows(buffer_info: MHABufferInfo) -> bool:
+    """Whether the layers' rows differ in width, as Attune's can."""
+    buffers = buffer_info.buffers
+    return len({buffer.shape[-1] for buffer in (*buffers.k, *buffers.v)}) > 1
+
+
 def write_back_staging_page_chunk(page_size: int, bytes_per_token: int) -> int:
     """Pages per write-back staging round: 64 pages, or more for small pages
     up to the token and byte caps, so page size 1 does not stage 64 tokens."""
@@ -147,6 +153,8 @@ def prepare_mha_write_back_staging(
     per-round chunk.
     """
     if not (_is_cuda or _is_hip) or layer_num == 0:
+        return None
+    if has_mixed_rows(buffer_info):  # MixedRowPoolHost has a scratch per row width
         return None
     # The staged kernel reads whole packed device pages; strided rows (unified
     # pool views) take the stride-aware copy and never touch this scratch.
@@ -1923,6 +1931,10 @@ def get_mha_host_pool_cls(buffer_info: MHABufferInfo) -> type:
         if scale_layout == KVScaleLayout.MXFP8_MODELSLIM_K_DYNAMIC_V_PER_CHANNEL:
             return NPUModelSlimMXFP8KDynamicVPerChannelHost
         return MHATokenToKVPoolMXFP8Host
+    if has_mixed_rows(buffer_info):
+        from sglang.srt.remnant.host import MixedRowPoolHost
+
+        return MixedRowPoolHost
     if buffer_info.head_dim != buffer_info.v_head_dim:
         return AsymmetricMHATokenToKVPoolHost
     return MHATokenToKVPoolHost

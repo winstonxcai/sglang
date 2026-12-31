@@ -30,6 +30,7 @@ QWEN4 = dict(
 LAUNCH = dict(model_path="dummy", kv_cache_format="mustafar", kv_cache_dtype="fp8_e4m3")
 INKLING2 = dict(architectures=["Inkling2LoopForConditionalGeneration"])
 INKLING2_LAUNCH = dict(model=INKLING2, head_dim=128, kv_cache_dtype="mxfp8")
+HICACHE = dict(enable_hierarchical_cache=True)
 KV_HEADS, FULL_LAYERS = 2, [5, 11, 29]
 
 
@@ -77,6 +78,8 @@ class TestKVCacheFormat(CustomTestCase):
         for survivors in (64, 256, 448):
             self.validate(kv_cache_survivors=survivors)
             self.validate(kv_cache_survivors=survivors, **INKLING2_LAUNCH)
+        self.validate(**HICACHE, hicache_size=100)
+        self.validate(**INKLING2_LAUNCH, **HICACHE)
         with tempfile.TemporaryDirectory() as folder:
             profile = _write_profile(Path(folder) / "profile.pt")
             self.validate(**INKLING2_LAUNCH, **profile)
@@ -103,7 +106,9 @@ class TestKVCacheFormat(CustomTestCase):
             (dict(speculative_algorithm="EAGLE"), "speculative"),
             (dict(disaggregation_mode="prefill"), "disaggregation"),
             (dict(dcp_size=2), "dcp-size"),
-            (dict(enable_hierarchical_cache=True), "enable-hierarchical-cache"),
+            (HICACHE | dict(hicache_storage_backend="file"), "storage-backend"),
+            (HICACHE | dict(hicache_mem_layout="layer_first"), "page_first"),
+            (HICACHE | dict(hicache_io_backend="direct"), "io-backend"),
             (dict(enable_kv_cache_sharding=True), "enable-kv-cache-sharding"),
         ):
             with (
