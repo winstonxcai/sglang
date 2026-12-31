@@ -178,6 +178,8 @@ def test_pages_keep_their_bytes(monkeypatch, model, counts):
         assert host.size >= 2 * pool.size
         if GPU:
             assert host.can_use_write_back_jit
+            # No layer may fall to the slow load kernel (job 161: 9 GB/s instead of 45).
+            assert all(part.can_use_jit for part in getattr(host, "parts", [host]))
 
         source = _slots([3, 1, 8], pool.page_size).to(DEVICE)
         target = _slots([5, 9, 2], pool.page_size).to(DEVICE)
