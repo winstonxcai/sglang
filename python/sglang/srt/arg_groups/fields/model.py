@@ -12,7 +12,6 @@ from typing import (
 )
 
 import msgspec
-
 from sglang.srt.arg_groups.arg_utils import (
     A,
     Arg,
@@ -346,6 +345,17 @@ class Model(msgspec.Struct):
     kv_cache_mask_profile_sha256: A[
         Optional[str],
         Arg(help="SHA-256 of the --kv-cache-mask-profile file. Required with it."),
+    ] = None
+    kv_cache_mean_profile: A[
+        Optional[str],
+        Arg(
+            help="File of fixed mean keys and values of the model served, for Mustafar rows "
+            "(Qwen4 with QSA, one GPU). A row then keeps the largest differences from them."
+        ),
+    ] = None
+    kv_cache_mean_profile_sha256: A[
+        Optional[str],
+        Arg(help="SHA-256 of the --kv-cache-mean-profile file. Required with it."),
     ] = None
     qsa_indexer_dtype: A[
         str,

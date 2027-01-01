@@ -37,6 +37,8 @@ This fork adds `--kv-cache-format mustafar` to SGLang v1.0.1 for Qwen4-35B-A3B o
 | Native FP8 (`--kv-cache-dtype fp8_e4m3`) | 1,024 |
 | Pruned, 256 survivors | 640 |
 
+With `--kv-cache-mean-profile` (and its `-sha256`), a row keeps the largest differences from a fixed mean key and value per layer and KV head, and a pruned coordinate reads as its mean. Reading costs the same but for one addition to the output: a key mean shifts all scores of a query equally, and the softmax cancels it. `scripts/local/bits_vs_pruning` in Run Barry writes the file.
+
 Only the 10 sparse-attention layers have such rows. The other 30 layers keep a fixed-size state per request, which is unchanged. Prefill and decode read the rows they need in place, with an attention kernel of their own (`qsa_pruned_sm90`). Use it with `--kv-cache-dtype fp8_e4m3` and without speculative decoding, disaggregation or HiCache. The launch checks are in `python/sglang/srt/remnant/config.py`.
 
 Tests: `python -m pytest test/registered/kernels/ops/attention/qsa/test_qsa_pruned_rows.py`. They run on an SM90 GPU, or without a GPU in Triton's interpreter. No model weights have been loaded with this format yet.

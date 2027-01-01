@@ -8,6 +8,8 @@ from typing import Any
 from sglang.srt.configs.inkling2 import INKLING2_ARCHS
 from sglang.srt.layers.attention.qsa.config import parse_qsa_profile
 from sglang.srt.remnant.inkling2 import mask_shape
+from sglang.srt.remnant.means import load_means
+from sglang.srt.remnant.qwen4 import mean_shape
 from sglang.srt.remnant.rotation import load_masks
 from sglang.srt.runtime_context import get_platform
 
@@ -24,7 +26,28 @@ def _qwen4_problems(args: Any, model_config: Any) -> list[str]:
         problems.append("--kv-cache-dtype must be fp8_e4m3")
     if args.kv_cache_format == "attune":
         problems.append("only Inkling 2 is supported")
+    if args.kv_cache_mean_profile is not None:
+        problems += _mean_profile_problems(args, model_config)
     return problems
+
+
+def _mean_profile_problems(args: Any, model_config: Any) -> list[str]:
+    """Why the fixed means cannot serve this model; reads the profile."""
+    if args.kv_cache_format != "mustafar":
+        return ["--kv-cache-mean-profile needs --kv-cache-format mustafar"]
+    if args.kv_cache_mean_profile_sha256 is None:
+        return ["--kv-cache-mean-profile needs --kv-cache-mean-profile-sha256"]
+    if args.tp_size != 1:
+        return ["--kv-cache-mean-profile needs --tp-size 1"]
+    try:
+        load_means(
+            args.kv_cache_mean_profile,
+            args.kv_cache_mean_profile_sha256,
+            mean_shape(model_config),
+        )
+    except (OSError, ValueError) as error:
+        return [str(error)]
+    return []
 
 
 def _inkling2_problems(args: Any, model_config: Any) -> list[str]:
@@ -40,6 +63,8 @@ def _inkling2_problems(args: Any, model_config: Any) -> list[str]:
         problems.append("it needs --kv-cache-mask-profile")
     if args.kv_cache_mask_profile is not None:
         problems += _mask_profile_problems(args, model_config)
+    if args.kv_cache_mean_profile is not None:
+        problems.append("--kv-cache-mean-profile supports only Qwen4")
     return problems
 
 

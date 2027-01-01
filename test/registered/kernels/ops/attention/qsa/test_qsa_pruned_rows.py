@@ -177,12 +177,14 @@ def test_attention_reads_rows_in_place(keep, spread):
 class _Case:
     """A backend on a pruned pool, and dense copies of what each request should read."""
 
-    def __init__(self, monkeypatch, survivors, graph_rows=0):
+    def __init__(self, monkeypatch, survivors, graph_rows=0, means=None):
         if not GPU:
             monkeypatch.setattr(
                 qsa_backend_module, "qsa_pruned_attention", _reference_attention
             )
         self.keep = survivors // 2
+        # Of LAYER, the first of the pool's two.
+        self.means = (0, 0) if means is None else means[0].to(DEVICE)
         self.pool = HybridLinearKVPool(
             size=POOL_SLOTS - 64,
             dtype=torch.float8_e4m3fn,
@@ -192,7 +194,9 @@ class _Case:
             full_attention_layer_ids=[LAYER.layer_id, 7],
             device=DEVICE,
             mamba_pool=SimpleNamespace(),
-            full_kv_pool_class=partial(PrunedMHATokenToKVPool, survivors=survivors),
+            full_kv_pool_class=partial(
+                PrunedMHATokenToKVPool, survivors=survivors, means=means
+            ),
         )
         slots = torch.randperm(POOL_SLOTS - 64) + 64
         self.table = torch.zeros(9, max(CONTEXTS), dtype=torch.int32, device=DEVICE)
@@ -205,8 +209,14 @@ class _Case:
             )
         )
         self.backend._cuda_graph_max_tokens = graph_rows
-        self.k = [_rows(c, 10 + i) for i, c in enumerate(CONTEXTS)]
-        self.v = [_rows(c, 20 + i) for i, c in enumerate(CONTEXTS)]
+        self.k = [
+            (_rows(c, 10 + i) + self.means[0]).bfloat16()
+            for i, c in enumerate(CONTEXTS)
+        ]
+        self.v = [
+            (_rows(c, 20 + i) + self.means[1]).bfloat16()
+            for i, c in enumerate(CONTEXTS)
+        ]
 
     def query(self, rows):
         q = _rows(rows * Q_HEADS // KV_HEADS, 5).view(rows, Q_HEADS, HEAD_DIM) * 4
@@ -237,7 +247,10 @@ class _Case:
         out = []
         for row, request in enumerate(requests):
             chosen = selection[row][selection[row] >= 0].long()
-            k, v = (_prune(x[request][chosen], self.keep)[0] for x in (self.k, self.v))
+            k, v = (
+                _prune((x[request][chosen] - mean).bfloat16(), self.keep)[0] + mean
+                for x, mean in zip((self.k, self.v), self.means)
+            )
             out.append(_attend(q[row], k, v, LAYER.scaling))
         return torch.stack(out)
 
@@ -252,16 +265,30 @@ def _select(lengths):
     return rows.to(DEVICE)
 
 
-def _check(out, want):
-    torch.testing.assert_close(
-        out.as_subclass(torch.Tensor).float().view_as(want), want, atol=5e-3, rtol=2e-2
-    )
+def _check(out, want, atol=5e-3):
+    out = out.as_subclass(torch.Tensor).float().view_as(want)
+    torch.testing.assert_close(out, want, atol=atol, rtol=2e-2)
+    assert (out - want).norm() / want.norm() < 5e-3
 
 
-@pytest.mark.parametrize("survivors", [64, 256, 448])
-def test_prefill_reads_pruned_context(monkeypatch, survivors):
-    """A first chunk attends to its own pruned rows, later ones to the prefix's too."""
-    case = _Case(monkeypatch, survivors)
+# With means the output is rounded to BF16 twice, before and after the mean is added. Half a unit
+# is 0.008 at the largest values here, where the two can cancel.
+WITH_MEANS = 1e-2
+
+
+def _means():
+    """As large as the values, and different for both layers, parts, heads and coordinates."""
+    gen = torch.Generator().manual_seed(30)
+    return torch.randn(2, 2, KV_HEADS, HEAD_DIM, generator=gen)
+
+
+@pytest.mark.parametrize(
+    "survivors, means", [(64, None), (256, None), (448, None), (256, _means())]
+)
+def test_prefill_reads_pruned_context(monkeypatch, survivors, means):
+    """A first chunk attends to its own pruned rows, later ones to the prefix's too. Fixed means
+    are subtracted from a row before pruning and belong to what it reads as."""
+    case = _Case(monkeypatch, survivors, means=means)
     ends = [(0, c * 2 // 3, c) for c in CONTEXTS]
     for spans in ([e[:2] for e in ends], [e[1:] for e in ends]):
         queries = [(r, p) for r, (a, b) in enumerate(spans) for p in range(a, b)]
@@ -281,9 +308,7 @@ def test_prefill_reads_pruned_context(monkeypatch, survivors):
             selection[picked],
             [queries[i][0] for i in picked],
         )
-        _check(out[picked], want)
-        error = (out[picked].float().view_as(want) - want).norm() / want.norm()
-        assert error < 5e-3
+        _check(out[picked], want, 5e-3 if means is None else WITH_MEANS)
 
 
 def _decode_metadata(rows, in_graph=False):
@@ -303,9 +328,11 @@ def _fill(case, layer_id=LAYER.layer_id):
     case.pool.set_kv_buffer(layer, case.slots(spans), *case.new_kv(spans))
 
 
-@pytest.mark.parametrize("survivors", [64, 256, 448])
-def test_decode_reads_pruned_context(monkeypatch, survivors):
-    case = _Case(monkeypatch, survivors)
+@pytest.mark.parametrize(
+    "survivors, means", [(64, None), (256, None), (448, None), (256, _means())]
+)
+def test_decode_reads_pruned_context(monkeypatch, survivors, means):
+    case = _Case(monkeypatch, survivors, means=means)
     _fill(case)
     rows = len(CONTEXTS)
     spans = [(c - 1, c) for c in CONTEXTS]
@@ -321,7 +348,8 @@ def test_decode_reads_pruned_context(monkeypatch, survivors):
         case.batch(spans, forward_mode=ForwardMode.DECODE),
         topk_indices=selection,
     )
-    _check(out, case.expected(q.as_subclass(torch.Tensor), selection, range(rows)))
+    want = case.expected(q.as_subclass(torch.Tensor), selection, range(rows))
+    _check(out, want, 5e-3 if means is None else WITH_MEANS)
 
 
 @pytest.mark.skipif(not GPU, reason="needs CUDA graphs")

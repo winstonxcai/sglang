@@ -2729,9 +2729,18 @@ class QwenSparseAttnBackend(AttentionBackend):
         slots = resolve_slots(
             topk_indices, self.req_to_token_pool.req_to_token, requests, lengths
         )
-        return qsa_pruned_attention(
+        output = qsa_pruned_attention(
             q.contiguous(), kv.key(), kv.value(), slots, layer.scaling
         )
+        pool = self.token_to_kv_pool
+        mean = pool.full_kv_pool.value_mean(
+            pool.full_attention_layer_id_mapping[layer.layer_id]
+        )
+        if mean is None:
+            return output
+        # The weights of a query sum to 1, so the mean taken off every value comes back once.
+        mean = mean.repeat_interleave(output.shape[1] // mean.shape[0], dim=0)
+        return (output + mean).to(output.dtype)
 
     def _get_fa3_page_table(self, rows: int, topk: int, device) -> torch.Tensor:
         # The cached table covers the largest CUDA-graph batch, whose replays keep
