@@ -18,7 +18,6 @@ from sglang.kernels.ops.kvcache.qsa_pruned_rows import (
     store_pruned_rows,
     unpack_pruned_rows,
 )
-from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.mem_cache.memory_pool import (
     HybridLinearKVPool,
     MHATokenToKVPool,
@@ -26,15 +25,13 @@ from sglang.srt.mem_cache.memory_pool import (
 )
 from sglang.srt.utils.async_probe import maybe_detect_oob
 
-# 2 GiB of unpacked K and V at 2 KiB a token. The KV pool leaves about 11 GiB of an H200 free,
+# 2 GiB of unpacked K and V at 1 KiB a token. The KV pool leaves about 11 GiB of an H200 free,
 # and the contexts of one prefill batch can add up to more than that.
-MAX_UNPACKED_TOKENS = 1 << 20
+MAX_UNPACKED_TOKENS = 1 << 21
 # Up to this many queries a request, on average, finding the blocks they select costs less than
 # unpacking all blocks: in the LongSWE replay, 300 to 800 queries select a quarter of a
 # 170,000-token context.
 MAX_MARKING_QUERIES = 1024
-# Up to this many queries, native's attention reads BF16 rows fastest in blocks of 64.
-MAX_WIDE_QUERIES = 4096
 
 
 def vector_bytes(survivors: int) -> int:
@@ -101,14 +98,14 @@ def unpack_contexts(
     max_length: int,
     marks: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """BF16 K and V of every request's context, one after another; with `marks`, only marked blocks.
+    """E4M3 K and V of every request's context, one after another; with `marks`, only marked blocks.
 
-    A chunk's queries read each selected token many times, so its codes are converted once here
-    and not in the attention kernel, where that took 40% of its time on 8,192 queries.
+    They stay E4M3, as in native's cache. Converting them here, once, makes the attention kernel
+    faster, but native could do that too, so it would not be a gain of pruning.
     """
     shape = (total, k.shape[1], HEAD_DIM)
     out_k, out_v = (
-        torch.empty(shape, dtype=torch.bfloat16, device=k.device) for _ in range(2)
+        torch.empty(shape, dtype=torch.float8_e4m3fn, device=k.device) for _ in range(2)
     )
     unpack_pruned_rows(
         k,
@@ -153,7 +150,6 @@ def prefill_from_pruned(
 ) -> torch.Tensor:
     """Native's prefill attention `attend` over unpacked contexts, a group at a time."""
     outputs, row = [], 0
-    wide = not is_batch_invariant_mode_enabled()
     for first, end in context_groups(lengths):
         rows, max_query = sum(query_lengths[first:end]), max(query_lengths[first:end])
         # One copy that the host doesn't wait for; the kernels are launched behind it.
@@ -197,7 +193,6 @@ def prefill_from_pruned(
                 counts,
                 scaling,
                 max_q=max_query,
-                config=(64, 4, 2) if wide and rows <= MAX_WIDE_QUERIES else None,
             )
         )
         row += rows
