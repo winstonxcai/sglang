@@ -35,12 +35,12 @@ def vector_bytes(keep_count: int) -> int:
 
 def stored_order(x: torch.Tensor) -> torch.Tensor:
     """Vectors [..., 128] with their coordinates group by group, as pruned rows hold them."""
-    return x.unflatten(-1, (GROUP, -1)).transpose(-1, -2).flatten(-2)
+    return x.unflatten(-1, (GROUP.value, -1)).transpose(-1, -2).flatten(-2)
 
 
 def natural_order(x: torch.Tensor) -> torch.Tensor:
     """The inverse of `stored_order`."""
-    return x.unflatten(-1, (-1, GROUP)).transpose(-1, -2).flatten(-2)
+    return x.unflatten(-1, (-1, GROUP.value)).transpose(-1, -2).flatten(-2)
 
 
 @triton.jit
@@ -138,7 +138,10 @@ def store_pruned_vectors(
     assert cache.is_contiguous() and cache.shape[1] == heads
     assert cache.shape[0] % PAGE_SIZE == 0
     assert (encoder is None) == (selection is None)
-    assert encoder is not None or (cache.shape[2] - BITMAP_BYTES) % (dim // GROUP) == 0
+    assert (
+        encoder is not None
+        or (cache.shape[2] - BITMAP_BYTES) % (dim // GROUP.value) == 0
+    )
     if rows == 0:
         return
     if encoder is not None:

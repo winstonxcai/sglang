@@ -16,7 +16,7 @@ import triton.language as tl
 
 HEAD_DIM = 256
 BITMAP_BYTES = HEAD_DIM // 8
-GROUP = 16  # coordinates that share one 16-bit bitmap
+GROUP = tl.constexpr(16)  # coordinates that share one 16-bit bitmap
 # A selection key is a BF16 magnitude (15 bits), then the place in the group (4 bits).
 _KEY_BITS = 19
 
@@ -126,7 +126,7 @@ def store_pruned_rows(
     dropped. Codes are native's: a plain cast to E4M3.
     """
     rows, heads, dim = values.shape
-    assert (cache.shape[2] - BITMAP_BYTES) % (dim // GROUP) == 0
+    assert (cache.shape[2] - BITMAP_BYTES) % (dim // GROUP.value) == 0
     assert values.dtype == torch.bfloat16 and dim == HEAD_DIM
     assert cache.is_contiguous() and cache.shape[1] == heads
     if rows == 0:
