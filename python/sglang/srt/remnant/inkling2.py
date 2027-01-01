@@ -1,9 +1,10 @@
 """Pruned full-attention K/V of Inkling 2, for ``--kv-cache-format mustafar`` and ``attune``.
 
 Each KV head's key and value is a 128-value vector that keeps a quarter of the layer's count
-of 512. The sliding-window layers stay native MXFP8. The FlashAttention backend reads the rows
+of 512: without a rotation, the same number from each group of 16 coordinates. The sliding-window layers stay native MXFP8. The FlashAttention backend reads the rows
 where it reads native's: prefill unpacks the pages it needs into the pool's BF16 workspace, and
-decode reads the rows in place.
+decode reads the rows in place. Grouped vectors stay in their stored order in the workspace, so
+prefill reorders its queries and outputs, which are far fewer.
 
 Attune stores the vectors in a trained basis, one per layer, KV head, and key or value. Scores
 are ``(q @ D_k) @ stored_k``, and the output is ``attention(stored_v) @ D_v.T``. The model
@@ -16,10 +17,11 @@ from contextlib import nullcontext
 from typing import NamedTuple, Optional, Sequence
 
 import torch
-
 from sglang.kernels.ops.kvcache.inkling2_pruned_rows import (
     HEAD_DIM,
+    natural_order,
     store_pruned_vectors,
+    stored_order,
     vector_bytes,
 )
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
@@ -79,6 +81,19 @@ class PrunedKVLayer(NamedTuple):
             x[:, heads].to(device) for x in (mask.encoder, mask.decoder, mask.bias)
         )
         return cls(encoder.mT.contiguous(), bias.exp().contiguous(), decoder)
+
+    @property
+    def grouped(self) -> bool:
+        """Whether the vectors keep the same number of values in each group of 16 coordinates."""
+        return self.decoder is None
+
+    def prefill_query(self, q: torch.Tensor) -> torch.Tensor:
+        """Queries [..., query heads, 128] as the unpacked keys are: in their basis and order."""
+        return stored_order(q) if self.grouped else self.rotate_query(q)
+
+    def restore_prefill_output(self, output: torch.Tensor) -> torch.Tensor:
+        """Attention outputs [..., query heads, 128] over unpacked values, as the model wants them."""
+        return natural_order(output) if self.grouped else self.restore_output(output)
 
     def rotate_query(self, q: torch.Tensor) -> torch.Tensor:
         """Queries [..., query heads, 128] in the basis of the stored keys."""

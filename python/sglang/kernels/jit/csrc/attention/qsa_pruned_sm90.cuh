@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 // Qwen sparse attention over the KV pool on SM90: every query row reads the pool slots that it selected, in place.
-// Rows are either pruned (pruned_groups_sm90.cuh) or native's plain E4M3 vectors, KEEP == DIM.
+// Rows are either pruned (kvcache/qsa_pruned_rows.py) or native's plain E4M3 vectors, KEEP == DIM.
 //
 // One block is one warp, one query row and one KV head with its 8 query heads. It takes 32 tokens at a time:
-//   1. cp.async brings the rows of 32 keys and values to shared memory, one tile ahead. Lane t has token t.
+//   1. cp.async brings the rows of 32 keys, and of 32 values, to shared memory. Lane t has token t. The next tile's
+//      keys arrive while this one's values are in use, and its values while those keys are: one buffer each will do.
 //   2. Each lane reads the codes that its own fragments of the products need, and puts pruned ones in place.
 //   3. Keys x queries, then values x weights, as m16n8k16 products, straight from registers.
 // Author: Winston Cai.
 
 #pragma once
+
+#include "pruned_groups_sm90.cuh"
 
 #include <sgl_kernel/utils.cuh>
 
@@ -17,12 +20,15 @@
 #include <cstdint>
 #include <cuda_bf16.h>
 
-namespace sglang::qsa_prefill {
+namespace sglang::qsa_pruned {
 
 using namespace sglang::pruned_groups;
 
 constexpr int kTile = 32;  // tokens at a time
 constexpr int kQueries = 8;
+// Waiting for instructions and memory, not work, limits a block, so many run at once: registers and shared memory
+// must leave room for them.
+constexpr int kBlocksPerSM = 12;
 
 template <int KEEP, int DIM>
 struct Rows {
@@ -35,7 +41,7 @@ struct Rows {
     return token * kPitch + (kPruned ? token / 16 * 4 : 0);
   }
 
-  uint32_t rows[2][2][kTile * kPitch + 4];  // [tile parity][key or value]
+  uint32_t rows[2][kTile * kPitch + 4];  // [key or value]
   uint32_t table[16];                       // permutation()
   uint2 weight[kQueries][8];                // [query][group of four keys], F16
 };
@@ -89,7 +95,7 @@ read_groups(uint32_t const (&table)[16], uint32_t const* row, int first, uint32_
 
 /// `slots` [rows, selected] are pool slots, negative where there is none. A cache is [slots, KV_HEADS, row bytes].
 template <int KEEP, int DIM, int KV_HEADS>
-__global__ void __launch_bounds__(32) prefill_kernel(
+__global__ void __launch_bounds__(32, kBlocksPerSM) read_kernel(
     __nv_bfloat16 const* __restrict__ q,
     uint8_t const* __restrict__ keys,
     uint8_t const* __restrict__ values,
@@ -167,36 +173,29 @@ __global__ void __launch_bounds__(32) prefill_kernel(
     int const at = tile * kTile + lane;
     return at < selected ? slots[row * slot_stride + at] : -1;
   };
-  auto const fetch = [&](int tile, int slot) {
+  auto const fetch = [&](int part, int slot) {  // part 0: this lane's key, 1: its value
     // Only the padding slot 0 can hold a NaN, which no weight would silence.
     int64_t const at = (static_cast<int64_t>(slot < 0 ? 1 : slot) * KV_HEADS + kv_head) * (16 * Tile::kChunks);
-    uint32_t* const to = s.rows[tile & 1][0] + Tile::at(lane);
-    uint32_t* const to_values = s.rows[tile & 1][1] + Tile::at(lane);
+    uint8_t const* const from = (part ? values : keys) + at;
+    uint32_t* const to = s.rows[part] + Tile::at(lane);
 #pragma unroll
-    for (int i = 0; i < Tile::kChunks; ++i) {
-      copy_async(to + 4 * i, keys + at + 16 * i);
-      copy_async(to_values + 4 * i, values + at + 16 * i);
-    }
+    for (int i = 0; i < Tile::kChunks; ++i)
+      copy_async(to + 4 * i, from + 16 * i);
     commit_copies();
   };
 
-  int slot = slot_of(0), next_slot = -1;
+  int slot = slot_of(0);
   fetch(0, slot);
-  if (tiles > 1) next_slot = slot_of(1);
+  fetch(1, slot);
   for (int tile = 0; tile < tiles; ++tile) {
+    bool const more = tile + 1 < tiles;
     int const here = slot;
-    if (tile + 1 < tiles) {
-      slot = next_slot;
-      fetch(tile + 1, slot);
-      if (tile + 2 < tiles) next_slot = slot_of(tile + 2);
-      wait_copies(true);
-    } else {
-      wait_copies(false);
-    }
+    if (more) slot = slot_of(tile + 1);
+    wait_copies(true);  // this tile's values may still be on their way
     __syncwarp();
 
     // Keys. Row r + 8 x is token key_of(r, x), so that lane (r, c) gets the scores of heads 2 c, 2 c + 1 for those.
-    uint32_t const* rows = s.rows[tile & 1][0];
+    uint32_t const* rows = s.rows[0];
     float score[4][2];
 #pragma unroll
     for (int x = 0; x < 4; x += 2) {
@@ -253,10 +252,13 @@ __global__ void __launch_bounds__(32) prefill_kernel(
       }
     }
     __syncwarp();
+    if (more) fetch(0, slot);
+    wait_copies(more);
+    __syncwarp();
 
     // Values. Summed places [4 g, 4 g + 4) are the tokens key_of(g, 0..3), as in the weights. Lane (r, c) reads
     // stored coordinates [32 r, 32 r + 32) for the groups c and c + 4, and gets them of heads 2 c, 2 c + 1.
-    rows = s.rows[tile & 1][1];
+    rows = s.rows[1];
 #pragma unroll
     for (int g = 0; g < 2; ++g) {
       uint2 const pair = s.weight[r][c + 4 * g];
@@ -285,6 +287,7 @@ __global__ void __launch_bounds__(32) prefill_kernel(
       }
     }
     __syncwarp();
+    if (more) fetch(1, slot);
   }
 
 #pragma unroll
@@ -324,7 +327,7 @@ void run(
     double scale) {
   host::LaunchKernel(q.size(0) * KV_HEADS, 32, q.device())
       .enable_pdl(true)(
-          prefill_kernel<KEEP, DIM, KV_HEADS>,
+          read_kernel<KEEP, DIM, KV_HEADS>,
           static_cast<__nv_bfloat16 const*>(q.data_ptr()),
           static_cast<uint8_t const*>(keys.data_ptr()),
           static_cast<uint8_t const*>(values.data_ptr()),
@@ -337,4 +340,4 @@ void run(
           q.stride(1));
 }
 
-}  // namespace sglang::qsa_prefill
+}  // namespace sglang::qsa_pruned

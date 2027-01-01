@@ -58,6 +58,8 @@ pytestmark = pytest.mark.skipif(
 
 DEVICE = "cuda" if GPU else "cpu"
 PAGE, KV_HEADS, GROUP, REL_EXTENT = 128, 2, 3, 1024
+# A vector that isn't rotated is stored group by group: 16 of every eighth coordinate.
+ORDER = torch.arange(HEAD_DIM, device=DEVICE).view(16, 8).T.flatten()
 LENGTHS = [2900, 1537, 130, 128, 1] if GPU else [300, 128, 1]
 
 
@@ -72,10 +74,12 @@ def _run_without_gpu(monkeypatch):
     monkeypatch.setattr(pruned_decode, "pruned_decode_partials", _reference_decode)
 
 
-def _reference_decode(q, k_cache, v_cache, page_table, lengths, rel_bias, scale):
+def _reference_decode(
+    q, k_cache, v_cache, page_table, lengths, rel_bias, scale, *, grouped
+):
     """One split of `pruned_decode_partials`."""
     keep = k_cache.shape[-1] - BITMAP_BYTES
-    k, v = (_unpack(x.flatten(0, 1), keep)[0] for x in (k_cache, v_cache))
+    k, v = (_read(x.flatten(0, 1), keep, grouped)[0] for x in (k_cache, v_cache))
     out = []
     for row, length in enumerate(lengths.tolist()):
         slots = (page_table[row].long()[:, None] * PAGE + torch.arange(PAGE)).flatten()
@@ -123,9 +127,12 @@ def _prune(x, keep, encoder=None, selection=None):
     if encoder is not None:
         x = torch.einsum("nhd,hde->nhe", x, encoder)
         score = x.abs() * selection
-    # The lowest coordinate comes first on a tie.
-    order = score.sort(dim=-1, descending=True, stable=True).indices
-    mask = torch.zeros_like(x, dtype=torch.bool).scatter(-1, order[..., :keep], True)
+    groups = 1 if encoder is not None else 8
+    # [..., place in the group, group]. The lowest coordinate comes first on a tie.
+    score = score.unflatten(-1, (-1, groups))
+    order = score.sort(dim=-2, descending=True, stable=True).indices
+    mask = torch.zeros_like(score, dtype=torch.bool)
+    mask = mask.scatter(-2, order[..., : keep // groups, :], True).flatten(-2)
     kept = torch.where(mask, x, 0.0)
     if encoder is not None:
         energy, kept_energy = (y.square().sum(-1, keepdim=True) for y in (x, kept))
@@ -145,8 +152,20 @@ def _by_slot(cache):
     return paged.transpose(1, 2).flatten(0, 1)
 
 
+def _read(cache, keep, grouped):
+    """`_unpack` with the coordinates in the vectors' own order."""
+    if not grouped:
+        return _unpack(cache, keep)
+    out = []
+    for x in _unpack(cache, keep):
+        out.append(torch.empty_like(x))
+        out[-1][..., ORDER] = x
+    return out
+
+
 def _unpack(cache, keep):
-    """A dense reading [slots, KV heads, 128] of a cache, independent of the kernels."""
+    """A dense reading [slots, KV heads, 128] of a cache in its stored order, independent of the
+    kernels."""
     raw = _by_slot(cache)
     dims = torch.arange(HEAD_DIM, device=DEVICE)
     mask = (raw[..., dims // 8] >> (dims % 8) & 1).bool()
@@ -166,7 +185,7 @@ def test_store_keeps_the_largest_values(keep, rotated):
     slots = 1 + torch.randperm(rows + 9, device=DEVICE)[:rows]
     cache = _cache(rows + 10, keep)
     store_pruned_vectors(x, slots, cache, encoder=rotation[0], selection=rotation[1])
-    got, got_mask = _unpack(cache, keep)
+    got, got_mask = _read(cache, keep, not rotated)
     assert (got_mask[slots].sum(-1) == keep).all()
     untouched = torch.ones(len(cache), dtype=torch.bool, device=DEVICE)
     untouched[slots] = False
@@ -198,7 +217,7 @@ def test_store_rounds_every_bf16_value_as_torch_does():
     cache = _cache(len(x) + 1, 64)
     store_pruned_vectors(x, 1 + torch.arange(len(x), device=DEVICE), cache)
     assert torch.equal(
-        _unpack(cache, 64)[0][1 : 1 + len(x)], x.to(torch.float8_e4m3fn).bfloat16()
+        _read(cache, 64, True)[0][1 : 1 + len(x)], x.to(torch.float8_e4m3fn).bfloat16()
     )
 
 
@@ -210,8 +229,8 @@ def test_store_never_writes_the_padding_slot():
     assert written.nonzero().flatten().tolist() == [5]
 
 
-def _paged_case(keep):
-    """Pruned K and V pools, their dense readings, and each request's page table."""
+def _paged_case(keep, rotated=False):
+    """Pruned K and V pools, and each request's page table."""
     pages = [-(-n // PAGE) for n in LENGTHS]
     slots = (1 + sum(pages)) * PAGE
     table = torch.zeros(len(pages), max(pages) + 3, dtype=torch.int32, device=DEVICE)
@@ -221,16 +240,27 @@ def _paged_case(keep):
     pools = [_cache(slots, keep) for _ in range(2)]
     for seed, pool in enumerate(pools):
         x = _vectors(slots, 3 + seed).clamp(-3, 3)
-        store_pruned_vectors(x, torch.arange(slots, device=DEVICE), pool)
+        rotation = _rotation(7 + seed) if rotated else (None, None)
+        store_pruned_vectors(
+            x,
+            torch.arange(slots, device=DEVICE),
+            pool,
+            encoder=rotation[0],
+            selection=rotation[1],
+        )
     lengths = torch.tensor(LENGTHS, dtype=torch.int32, device=DEVICE)
-    return pools, [_unpack(pool, keep)[0] for pool in pools], table, lengths
+    return pools, table, lengths
 
 
-@pytest.mark.parametrize("keep", [32, 64, 112])
-def test_unpack_fills_only_the_pages_in_use(keep):
-    pools, dense, table, lengths = _paged_case(keep)
+@pytest.mark.parametrize("keep", [16, 32, 64, 112])
+@pytest.mark.parametrize("rotated", [False, True])
+def test_unpack_fills_only_the_pages_in_use(keep, rotated):
+    pools, table, lengths = _paged_case(keep, rotated)
+    dense = [_unpack(pool, keep)[0] for pool in pools]
     out = [torch.ones_like(x) for x in dense]
-    unpack_pruned_pages(*pools, *out, table, lengths, page_size=PAGE)
+    unpack_pruned_pages(
+        *pools, *out, table, lengths, page_size=PAGE, grouped=not rotated
+    )
     for got, want in zip(out, dense):
         assert torch.equal(got[PAGE:], want[PAGE:])
         assert (got[:PAGE] == 1).all()  # page 0 only pads the table
@@ -239,8 +269,10 @@ def test_unpack_fills_only_the_pages_in_use(keep):
 @pytest.mark.skipif(not GPU, reason="the decode kernel is CUDA code")
 @pytest.mark.parametrize("keep", [16, 32, 64, 112])
 @pytest.mark.parametrize("spread", [1, 200])  # of the queries' magnitudes
-def test_decode_reads_rows_in_place(keep, spread):
-    pools, dense, table, lengths = _paged_case(keep)
+@pytest.mark.parametrize("rotated", [False, True])
+def test_decode_reads_rows_in_place(keep, spread, rotated):
+    pools, table, lengths = _paged_case(keep, rotated)
+    dense = [_read(pool, keep, not rotated)[0] for pool in pools]
     batch, heads = len(LENGTHS), KV_HEADS * GROUP
     gen = torch.Generator().manual_seed(9)
     q = torch.randn(batch, heads, HEAD_DIM, generator=gen)
@@ -255,6 +287,7 @@ def test_decode_reads_rows_in_place(keep, spread):
         lengths,
         bias,
         scale,
+        grouped=not rotated,
     )
     # A split holds its largest score m, and the sums of exp(s - m) and of exp(s - m) * v.
     o, m, l = (x[:, :, 0].double() for x in (o, m, l))

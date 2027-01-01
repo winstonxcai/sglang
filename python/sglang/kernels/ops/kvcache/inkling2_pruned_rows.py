@@ -1,7 +1,10 @@
 """Pruned full-attention cache rows of Inkling 2: store them, and unpack pages for prefill.
 
 A token's key and value are stored per KV head. Each of these 128-value vectors becomes a
-16-byte bitmap and its kept E4M3 codes, in the layout of ``qsa_pruned_rows``. Decode reads the
+16-byte bitmap and its kept E4M3 codes. Without a trained rotation the layout is that of
+``qsa_pruned_rows``: 8 groups of 16 coordinates, ``g, g + 8, g + 16, ...``, each keep the same
+number of values. Rotated vectors keep their largest values wherever they are, and bitmap and
+codes are in coordinate order. Decode reads the
 vectors in place (``inkling2_pruned_decode_sm90``), one KV head at a time, so a page holds the
 vectors of its first head, then those of the next: ``[page, head, slot in page]``. Whole pages can
 be copied like native's, single slots can't.
@@ -13,7 +16,12 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.ops.kvcache.qsa_pruned_rows import keep_largest, store_vectors
+from sglang.kernels.ops.kvcache.qsa_pruned_rows import (
+    GROUP,
+    deal_into_groups,
+    keep_largest,
+    store_vectors,
+)
 
 HEAD_DIM = 128
 BITMAP_BYTES = HEAD_DIM // 8
@@ -23,6 +31,16 @@ PAGE_SIZE = 128
 def vector_bytes(keep_count: int) -> int:
     """Bytes of one pruned key or value vector."""
     return BITMAP_BYTES + keep_count
+
+
+def stored_order(x: torch.Tensor) -> torch.Tensor:
+    """Vectors [..., 128] with their coordinates group by group, as pruned rows hold them."""
+    return x.unflatten(-1, (GROUP, -1)).transpose(-1, -2).flatten(-2)
+
+
+def natural_order(x: torch.Tensor) -> torch.Tensor:
+    """The inverse of `stored_order`."""
+    return x.unflatten(-1, (-1, GROUP)).transpose(-1, -2).flatten(-2)
 
 
 @triton.jit
@@ -73,20 +91,24 @@ def _store_pruned_vectors(
         other=0,
     ).to(tl.float32)
     score = tl.abs(x)
-    # A key is the score's leading bits, then the coordinate (7 bits): 15 bits hold a BF16
-    # magnitude exactly, 24 keep 16 bits of an FP32 mantissa.
-    score_bits: tl.constexpr = 24 if ROTATED else 15
+    # A key is the score's leading bits, then the coordinate: 15 bits hold a BF16 magnitude
+    # exactly, 24 keep 16 bits of an FP32 mantissa. Keys are unique, so exactly as many survive
+    # as should; the lowest coordinate wins a tie.
     if ROTATED:
         score = score * tl.load(selection + head * DIM + dims)[None, :]
-    keys = score.to(tl.int32, bitcast=True) >> (31 - score_bits)
-    # Unique keys, so exactly KEEP survive; the lowest coordinate wins a tie.
-    keys = keys * DIM + (DIM - 1 - dims[None, :])
-    kept = keep_largest(keys, KEEP, score_bits + 7, BLOCK_N)
-    if ROTATED:
+        keys = (score.to(tl.int32, bitcast=True) >> 7) * DIM + (DIM - 1 - dims[None, :])
+        kept = keep_largest(keys, KEEP, 31, BLOCK_N)
         # What is kept takes on the whole vector's energy, as in training.
         energy = tl.sum(x * x, axis=1)
         kept_energy = tl.sum(tl.where(kept != 0, x * x, 0.0), axis=1)
         x = x * tl.sqrt((energy + 1e-12) / (kept_energy + 1e-12))[:, None]
+    else:
+        groups: tl.constexpr = DIM // GROUP
+        keys = deal_into_groups(score.to(tl.int32, bitcast=True) >> 16, DIM, BLOCK_N)
+        keys = keys * GROUP + (GROUP - 1 - tl.arange(0, GROUP)[None, :])
+        kept = keep_largest(keys, KEEP // groups, 19, BLOCK_N * groups)
+        kept = tl.reshape(kept, [BLOCK_N, DIM])
+        x = tl.reshape(deal_into_groups(x, DIM, BLOCK_N), [BLOCK_N, DIM])
 
     slot = tl.load(loc + row, mask=row_mask, other=0).to(tl.int64)
     # Slot 0 pads several rows of a batch at once, so no row may write it.
@@ -103,18 +125,20 @@ def store_pruned_vectors(
     encoder: torch.Tensor | None = None,
     selection: torch.Tensor | None = None,
 ) -> None:
-    """Keep the largest magnitudes of BF16 `values` [rows, heads, 128] and write them at `loc`.
+    """Keep each group's largest magnitudes of BF16 `values` [rows, heads, 128] and write them
+    at `loc`.
 
-    `cache` is [slots, heads, `vector_bytes`] in size, a whole number of pages. With a trained rotation, each head's vectors are
-    multiplied by its FP32 `encoder` [heads, 128, 128] first, the largest
-    ``|feature| * selection`` [heads, 128] are kept, and they are scaled up to the whole
-    vector's energy.
+    `cache` is [slots, heads, `vector_bytes`] in size, a whole number of pages. With a trained
+    rotation, each head's vectors are multiplied by its FP32 `encoder` [heads, 128, 128] first,
+    the largest ``|feature| * selection`` [heads, 128] of the whole vector are kept, and they are
+    scaled up to its energy.
     """
     rows, heads, dim = values.shape
     assert values.dtype == torch.bfloat16 and dim == HEAD_DIM
     assert cache.is_contiguous() and cache.shape[1] == heads
     assert cache.shape[0] % PAGE_SIZE == 0
     assert (encoder is None) == (selection is None)
+    assert encoder is not None or (cache.shape[2] - BITMAP_BYTES) % (dim // GROUP) == 0
     if rows == 0:
         return
     if encoder is not None:
@@ -142,27 +166,39 @@ def store_pruned_vectors(
 
 
 @triton.jit
-def _expand_codes(words, base, KEEP: tl.constexpr, DIM: tl.constexpr):
+def _expand_codes(
+    words, base, KEEP: tl.constexpr, DIM: tl.constexpr, GROUPED: tl.constexpr
+):
     """Four E4M3 codes per int32 [rows, DIM // 4], zero where pruned, of the vectors that
-    start at int32 `base` of `words`."""
+    start at int32 `base` of `words`, in the order of their bitmaps."""
     # Load a vector whole and pick its words afterwards. When each lane loads its own word,
     # Triton's pipelined loops make that an async copy, 8x slower than native's decode (H200).
     group = tl.arange(0, DIM // 4)[None, :]
     vector = tl.load(
         words + base[:, None] + group, mask=group < DIM // 32 + KEEP // 4, other=0
     )
-    first = tl.zeros([base.shape[0], DIM // 4], tl.int32)
-    # The group's bitmap word, and the number of codes kept in the words before it.
-    bitmap = tl.gather(vector, first, 1)
-    rank = first
-    before = tl.extra.cuda.libdevice.popc(bitmap)
-    for i in tl.static_range(1, DIM // 32):
-        word = tl.gather(vector, first + i, 1)
-        rank += tl.where(group >= 8 * i, before, 0)
-        before = tl.extra.cuda.libdevice.popc(word)
-        bitmap = tl.where(group >= 8 * i, word, bitmap)
-    shift = group % 8 * 4
-    rank += tl.extra.cuda.libdevice.popc(bitmap & ((1 << shift) - 1))
+    if GROUPED:
+        # Two groups share a bitmap word, and every group before this one kept as many codes.
+        bitmap = tl.gather(
+            vector, tl.broadcast_to(group // 8, [base.shape[0], DIM // 4]), 1
+        )
+        rank = tl.broadcast_to(group // 4 * (KEEP * GROUP // DIM), bitmap.shape)
+        shift = group % 8 * 4
+        below = (1 << shift) - (1 << group % 8 // 4 * GROUP)
+    else:
+        first = tl.zeros([base.shape[0], DIM // 4], tl.int32)
+        # The word of the bitmap, and the number of codes kept in the words before it.
+        bitmap = tl.gather(vector, first, 1)
+        rank = first
+        before = tl.extra.cuda.libdevice.popc(bitmap)
+        for i in tl.static_range(1, DIM // 32):
+            word = tl.gather(vector, first + i, 1)
+            rank += tl.where(group >= 8 * i, before, 0)
+            before = tl.extra.cuda.libdevice.popc(word)
+            bitmap = tl.where(group >= 8 * i, word, bitmap)
+        shift = group % 8 * 4
+        below = (1 << shift) - 1
+    rank += tl.extra.cuda.libdevice.popc(bitmap & below)
     kept = (bitmap >> shift) & 0xF
     # Their codes lie in two words. The last one also stands in for those past the vector.
     at, last = DIM // 32 + rank // 4, DIM // 32 + KEEP // 4 - 1
@@ -177,9 +213,11 @@ def _expand_codes(words, base, KEEP: tl.constexpr, DIM: tl.constexpr):
 
 
 @triton.jit
-def read_vectors(words, base, KEEP: tl.constexpr, DIM: tl.constexpr):
+def read_vectors(
+    words, base, KEEP: tl.constexpr, DIM: tl.constexpr, GROUPED: tl.constexpr
+):
     """BF16 vectors [rows, DIM] that start at int32 `base` of `words`; zero where pruned."""
-    codes = _expand_codes(words, base, KEEP, DIM)
+    codes = _expand_codes(words, base, KEEP, DIM, GROUPED)
     # Each code's sign and magnitude where FP32 has them; 2 ** 120 corrects the exponent.
     bits = codes[:, :, None] << (24 - 8 * tl.arange(0, 4))[None, None, :]
     x = ((bits >> 4) & -0x78100000).to(tl.float32, bitcast=True) * 2.0**120
@@ -199,6 +237,7 @@ def _unpack_pruned_pages(
     KEEP: tl.constexpr,
     DIM: tl.constexpr,
     PAGE: tl.constexpr,
+    GROUPED: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
     request = tl.program_id(0) // HEADS
@@ -211,8 +250,8 @@ def _unpack_pruned_pages(
             slot = page.to(tl.int64) * PAGE + block * BLOCK_N + tl.arange(0, BLOCK_N)
             base = _vector_index(slot, head, HEADS, PAGE) * ((DIM // 8 + KEEP) // 4)
             out = (slot * HEADS + head)[:, None] * DIM + dims[None, :]
-            tl.store(out_k + out, read_vectors(k, base, KEEP, DIM))
-            tl.store(out_v + out, read_vectors(v, base, KEEP, DIM))
+            tl.store(out_k + out, read_vectors(k, base, KEEP, DIM, GROUPED))
+            tl.store(out_v + out, read_vectors(v, base, KEEP, DIM, GROUPED))
 
 
 def unpack_pruned_pages(
@@ -224,11 +263,13 @@ def unpack_pruned_pages(
     lengths: torch.Tensor,
     *,
     page_size: int,
+    grouped: bool = True,
 ) -> None:
     """Unpack every page that paged attention reads into the same slots of `out_k` and `out_v`.
 
     `k` and `v` are caches as `store_pruned_vectors` fills them, the BF16 outputs are laid out
-    as [slots, heads, 128].
+    as [slots, heads, 128]. Coordinates stay in the order of the rows: `grouped` vectors come out
+    as `stored_order` puts them, rotated ones (`grouped` false) as they are.
     Request `i` reads the first `lengths[i]` tokens of the pages in `page_table[i]`; its last
     page is unpacked whole. The grid depends only on shapes, so CUDA graphs can capture it.
     """
@@ -259,6 +300,7 @@ def unpack_pruned_pages(
         KEEP=k.shape[2] - BITMAP_BYTES,
         DIM=HEAD_DIM,
         PAGE=page_size,
+        GROUPED=grouped,
         BLOCK_N=32,
         num_warps=4,
     )

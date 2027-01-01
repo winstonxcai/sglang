@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Pieces of SM90 attention readers over pruned rows whose groups of 16 coordinates keep equally many values
-// (kvcache/pruned_groups.py): where a group's codes start is known, so nothing is counted across the row.
+// (kvcache/qsa_pruned_rows.py): where a group's codes start is known, so nothing is counted across the row.
 // A row is a bitmap of all coordinates in their stored order, then the E4M3 codes of the kept ones in the same order.
 //
 // SM90 has no 8-bit float products: its e4m3 instructions widen both sides to F16 first. So the codes, once back in
@@ -39,11 +39,9 @@ __device__ __forceinline__ void copy_async(void* to, void const* from) {
 __device__ __forceinline__ void commit_copies() {
   asm volatile("cp.async.commit_group;" ::: "memory");
 }
-/// Until only the last `left` groups of copies may still be on their way.
-__device__ __forceinline__ void wait_copies(int left) {
-  if (left >= 2)
-    asm volatile("cp.async.wait_group 2;" ::: "memory");
-  else if (left == 1)
+/// Until all copies, or all but the last group, are there.
+__device__ __forceinline__ void wait_copies(bool but_last) {
+  if (but_last)
     asm volatile("cp.async.wait_group 1;" ::: "memory");
   else
     asm volatile("cp.async.wait_group 0;" ::: "memory");
@@ -79,22 +77,11 @@ __device__ __forceinline__ uint32_t bf16x2(float low, float high) {
   return out;
 }
 
-#ifndef BENCH_BITS
-constexpr float kWidenedBy = 1.0f;
 /// Four E4M3 codes as F16, which holds each exactly.
 __device__ __forceinline__ void widen(uint32_t codes, uint32_t& low, uint32_t& high) {
   asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(low) : "h"(static_cast<uint16_t>(codes)));
   asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(high) : "h"(static_cast<uint16_t>(codes >> 16)));
 }
-#else
-/// Four E4M3 codes as F16, times 2^-8: the exponent's bias stays.
-constexpr float kWidenedBy = 256.0f;
-__device__ __forceinline__ void widen(uint32_t codes, uint32_t& low, uint32_t& high) {
-  low = __byte_perm(codes, 0, 0x1404), high = __byte_perm(codes, 0, 0x3424);
-  low = (low >> 1 & 0x3F803F80) | (low & 0x80008000);
-  high = (high >> 1 & 0x3F803F80) | (high & 0x80008000);
-}
-#endif
 
 __device__ __forceinline__ float exp2_approx(float x) {
   float y;

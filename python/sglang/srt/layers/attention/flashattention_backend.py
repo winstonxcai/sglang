@@ -632,8 +632,9 @@ class FlashAttentionBackend(AttentionBackend):
     def _rel_bias_decode_kwargs(self, layer):
         if not self.kv_cache_is_mxfp8:
             return {}
-        if self._pruned_kv_layer(layer) is not None:
-            return {"pruned": True}
+        pruned_layer = self._pruned_kv_layer(layer)
+        if pruned_layer is not None:
+            return {"pruned": True, "grouped": pruned_layer.grouped}
         k_scale, v_scale = self.kv_layers.read(layer.layer_id).kv_scales()
         return {"k_scale": k_scale, "v_scale": v_scale}
 
@@ -648,7 +649,8 @@ class FlashAttentionBackend(AttentionBackend):
         kv_layer = self.kv_layers.read(layer.layer_id)
         k_out, v_out = kv_layer.dequant_workspace()
         k_cache, v_cache = kv_layer.kv()
-        if self._pruned_kv_layer(layer) is not None:
+        pruned_layer = self._pruned_kv_layer(layer)
+        if pruned_layer is not None:
             unpack_pruned_pages(
                 k_cache,
                 v_cache,
@@ -657,6 +659,7 @@ class FlashAttentionBackend(AttentionBackend):
                 page_table,
                 cache_seqlens,
                 page_size=self.page_size,
+                grouped=pruned_layer.grouped,
             )
         else:
             k_scale, v_scale = kv_layer.kv_scales()
@@ -2342,7 +2345,7 @@ class FlashAttentionBackend(AttentionBackend):
                 )
                 pruned_layer = self._pruned_kv_layer(layer)
                 if pruned_layer is not None:
-                    q = pruned_layer.rotate_query(q)
+                    q = pruned_layer.prefill_query(q)
 
             target_verify_uses_decode_policy = (
                 ver == 4
@@ -2588,7 +2591,7 @@ class FlashAttentionBackend(AttentionBackend):
             else:
                 o = result
                 if pruned_layer is not None:
-                    o = pruned_layer.restore_output(o)
+                    o = pruned_layer.restore_prefill_output(o)
         else:
             if (
                 forward_batch.attn_attend_prefix_cache is not None

@@ -208,11 +208,13 @@ def rel_bias_partials(
     k_scale=None,
     v_scale=None,
     pruned=False,
+    grouped=True,
 ):
     """Split-KV partials of paged attention with the compact relative bias, for
     combine_gate_sink; verify: several queries per sequence (MTP verify).
     k/v_scale: the UE8M0 scales of an MXFP8 cache (SM90 and SM120 kernel only);
-    pruned: k/v_cache hold inkling2_pruned_rows vectors (SM90 kernel only)."""
+    pruned: k/v_cache hold inkling2_pruned_rows vectors (SM90 kernel only), grouped
+    unless they are rotated."""
     from sglang.srt.runtime_context import get_platform
     from sglang.srt.utils import get_device_core_count
 
@@ -223,8 +225,9 @@ def rel_bias_partials(
 
         assert get_platform().is_sm90 and not verify and window_size_left is None
         return pruned_decode_partials(
-            q, k_cache, v_cache, page_table, seqused_k, rel_bias, softmax_scale
-        )
+            q, k_cache, v_cache, page_table, seqused_k, rel_bias, softmax_scale,
+            grouped=grouped,
+        )  # fmt: skip
     if k_scale is not None and not verify and window_size_left is None:
         from sglang.kernels.ops.attention import inkling2_mxfp8_decode_sm90 as control
 

@@ -23,8 +23,8 @@ ROUNDS = 8
 
 
 @cache_once
-def _module(keep_count: int, kv_heads: int, group: int):
-    args = (keep_count, kv_heads, group)
+def _module(keep_count: int, kv_heads: int, group: int, grouped: bool):
+    args = (keep_count, kv_heads, group, str(grouped).lower())
     return load_jit(
         "inkling2_pruned_decode_sm90",
         *(str(arg) for arg in args),
@@ -49,9 +49,10 @@ def pruned_decode_partials(
     lengths: torch.Tensor,
     rel_bias: torch.Tensor,
     softmax_scale: float,
+    grouped: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """BF16 `q` [batch, query heads, 128] over caches of `store_pruned_vectors`, shaped
-    [pages, 128, KV heads, `vector_bytes`].
+    [pages, 128, KV heads, `vector_bytes`]. `grouped` is false for rotated rows.
 
     `rel_bias` [batch, query heads, extent] is indexed by the distance to the key; keys past
     the extent get none. Returns what `decode_partials` returns for native's caches: each
@@ -72,7 +73,7 @@ def pruned_decode_partials(
     o = torch.empty((*shape, dim), dtype=torch.float32, device=q.device)
     m = torch.empty(shape, dtype=torch.float32, device=q.device)
     l = torch.empty_like(m)
-    _module(row_bytes - BITMAP_BYTES, kv_heads, group).run(
+    _module(row_bytes - BITMAP_BYTES, kv_heads, group, grouped).run(
         q, k_cache, v_cache, page_table, lengths, rel_bias, o, m, l, softmax_scale
     )
     return o, m, l
