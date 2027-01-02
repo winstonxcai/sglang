@@ -11,8 +11,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
+
 from sglang.srt.remnant import config
-from sglang.srt.remnant import means as kv_means
 from sglang.srt.remnant.rotation import FORMAT
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -52,16 +52,6 @@ def _write_profile(
     )
 
 
-def _write_means(path, *, heads=KV_HEADS, value=0.0):
-    """Equal means for two layers; returns the launch arguments that name the file."""
-    layers = {layer: torch.full((2, heads, 256), value) for layer in (3, 7)}
-    torch.save(dict(format=kv_means.FORMAT, layers=layers), path)
-    return dict(
-        kv_cache_mean_profile=str(path),
-        kv_cache_mean_profile_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
-    )
-
-
 class TestKVCacheFormat(CustomTestCase):
     def validate(
         self, *, is_sm90=True, head_dim=256, model=QWEN4, is_hybrid_swa=True, **changes
@@ -86,7 +76,6 @@ class TestKVCacheFormat(CustomTestCase):
         with tempfile.TemporaryDirectory() as folder:
             profile = _write_profile(Path(folder) / "profile.pt")
             self.validate(**INKLING2_LAUNCH, **profile)
-            self.validate(**_write_means(Path(folder) / "means.pt"))
 
     def test_paths_that_would_misread_a_row_are_rejected(self):
         for changes, message in (
@@ -136,36 +125,6 @@ class TestKVCacheFormat(CustomTestCase):
                     self.assertRaisesRegex(ValueError, message),
                 ):
                     self.validate(**launch)
-
-    def test_unusable_mean_profiles_are_rejected(self):
-        with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / "means.pt"
-            for profile, changes, message in (
-                (
-                    {},
-                    dict(kv_cache_format="attune"),
-                    "needs --kv-cache-format mustafar",
-                ),
-                ({}, INKLING2_LAUNCH, "only Qwen4"),
-                ({}, dict(tp_size=2), "tp-size"),
-                ({}, dict(kv_cache_mean_profile_sha256=None), "profile-sha256"),
-                ({}, dict(kv_cache_mean_profile_sha256="0" * 64), "hash"),
-                (dict(heads=1), {}, "not FP32"),
-                (dict(value=float("nan")), {}, "not finite"),
-            ):
-                launch = _write_means(path, **profile) | changes
-                with (
-                    self.subTest(profile=profile, changes=changes),
-                    self.assertRaisesRegex(ValueError, message),
-                ):
-                    self.validate(**launch)
-
-    def test_means_are_stacked_in_the_order_of_the_cache_layers(self):
-        means = {layer: torch.full((2, 1, 4), float(layer)) for layer in (7, 3)}
-        stacked = kv_means.stack_layers(means, [3, 7])
-        self.assertEqual(stacked[:, 0, 0, 0].tolist(), [3, 7])
-        with self.assertRaisesRegex(ValueError, "covers layers"):
-            kv_means.stack_layers(means, [3, 7, 11])
 
 
 if __name__ == "__main__":

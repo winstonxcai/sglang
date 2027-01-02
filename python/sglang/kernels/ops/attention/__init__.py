@@ -749,14 +749,6 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
-        op="attention.qsa_pruned_attention_sm90",
-        backend=KernelBackend.JIT,
-        target="sglang.kernels.ops.attention.qsa_pruned_sm90:qsa_pruned_attention",
-        capabilities=CUDA_SM90_ONLY,
-    )
-)
-register_kernel(
-    KernelSpec(
         op="attention.inkling2_mxfp8_decode_partials_sm90",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.attention.inkling2_mxfp8_decode_sm90:mxfp8_decode_partials",

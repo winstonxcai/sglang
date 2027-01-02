@@ -29,7 +29,7 @@ SGLang is an open-source inference framework for large language, vision-language
 
 ## Pruned KV Cache for Qwen4
 
-This fork adds `--kv-cache-format mustafar` to SGLang v1.0.1 for Qwen4-35B-A3B on SM90 GPUs such as the H200. As in [Mustafar](https://arxiv.org/abs/2505.22913), a cache row keeps only its largest-magnitude values. Here they are the largest of each group of 16 values, spread evenly over the vector, and every group keeps the same number, so a reader finds them without counting. `--kv-cache-survivors` sets how many of 512 stay: 256 by default, or any multiple of 64 from 64 to 448. A row is one KV head's key and value (256 values each), and half of the survivors are kept in each.
+This fork adds `--kv-cache-format mustafar` to SGLang v1.0.1 for Qwen4-35B-A3B on SM90 GPUs such as the H200. As in [Mustafar](https://arxiv.org/abs/2505.22913), a cache row keeps only its largest-magnitude values. `--kv-cache-survivors` sets how many of 512 stay: 256 by default, or any multiple of 64 from 64 to 448. A row is one KV head's key and value (256 values each), and half of the survivors are kept in each.
 
 | Cache, per token and attention layer | Bytes |
 | --- | --- |
@@ -37,9 +37,7 @@ This fork adds `--kv-cache-format mustafar` to SGLang v1.0.1 for Qwen4-35B-A3B o
 | Native FP8 (`--kv-cache-dtype fp8_e4m3`) | 1,024 |
 | Pruned, 256 survivors | 640 |
 
-With `--kv-cache-mean-profile` (and its `-sha256`), a row keeps the largest differences from a fixed mean key and value per layer and KV head, and a pruned coordinate reads as its mean. Reading costs the same but for one addition to the output: a key mean shifts all scores of a query equally, and the softmax cancels it. `scripts/local/bits_vs_pruning` in Run Barry writes the file.
-
-Only the 10 sparse-attention layers have such rows. The other 30 layers keep a fixed-size state per request, which is unchanged. Prefill and decode read the rows they need in place, with an attention kernel of their own (`qsa_pruned_sm90`). Use it with `--kv-cache-dtype fp8_e4m3` and without speculative decoding, disaggregation or HiCache. The launch checks are in `python/sglang/srt/remnant/config.py`.
+Only the 10 sparse-attention layers have such rows. The other 30 layers keep a fixed-size state per request, which is unchanged. Prefill and decode unpack the rows they need and then run native's attention kernels. Use it with `--kv-cache-dtype fp8_e4m3` and without speculative decoding, disaggregation or HiCache. The launch checks are in `python/sglang/srt/remnant/config.py`.
 
 Tests: `python -m pytest test/registered/kernels/ops/attention/qsa/test_qsa_pruned_rows.py`. They run on an SM90 GPU, or without a GPU in Triton's interpreter. No model weights have been loaded with this format yet.
 
@@ -47,7 +45,7 @@ Tests: `python -m pytest test/registered/kernels/ops/attention/qsa/test_qsa_prun
 
 The same flags cover Inkling 2 Mini on SM90 GPUs. A looped layer keeps separate rows for each pass, so Mini has 8 full-attention cache layers: 5, 11, 17, 23, 29, 35, 41 and 47. A key or value of one KV head has 128 values and keeps a quarter of the count, for example 64 at 256 survivors.
 
-- `--kv-cache-format mustafar`: the largest magnitudes of each group of 16, with `--kv-cache-survivors` as above.
+- `--kv-cache-format mustafar`: the largest magnitudes of each group of 16 values, spread evenly over the vector, with `--kv-cache-survivors` as above. Every group keeps the same number, so a reader finds them without counting.
 - `--kv-cache-format attune`: each key and value is rotated into a trained basis first, one per cache layer, KV head, and key or value. The profile sets how many values each layer keeps. It needs `--kv-cache-mask-profile` and `--kv-cache-mask-profile-sha256`. No profile has been trained for these models yet.
 
 | Full-attention cache of Mini, per token | Bytes |

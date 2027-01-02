@@ -25,13 +25,7 @@ KERNELS = {
         "kvcache.qsa_pruned_rows",
         "_store_pruned_rows",
         ["*i16", "*u8", "*i64", *STORE, "i64", "i64"],
-        dict(**QWEN4, KEEP=128, KEY_BITS=19, BLOCK_N=16),
-    ),
-    "qwen4 slots": (
-        "attention.qsa_pruned_sm90",
-        "_resolve_slots",
-        ["*i32", "*i32", "*i32", "*i64", "*i32", "i32", "i64", "i64"],
-        dict(WIDTH=4096),
+        dict(**QWEN4, KEEP=128, KEY_BITS=23, BLOCK_N=16),
     ),
     "inkling2 store": (
         "kvcache.inkling2_pruned_rows",

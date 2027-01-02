@@ -1,15 +1,22 @@
-"""Pruned full-attention K/V of Qwen4: the pool stores it, the QSA backend reads it in place.
+"""Pruned full-attention K/V of Qwen4: the pool stores it, the QSA backend unpacks it.
+
+Decode unpacks the tokens it selects. Prefill unpacks contexts, of a small chunk only the blocks
+that its queries select, and a bounded number of tokens at a time. Both then run native's kernels.
 
 Author: Winston Cai.
 """
 
-from typing import Optional
+from itertools import accumulate
+from typing import Callable, Optional
 
 import torch
+
 from sglang.kernels.ops.kvcache.qsa_pruned_rows import (
     HEAD_DIM,
+    mark_selected_blocks,
     row_bytes,
     store_pruned_rows,
+    unpack_pruned_rows,
 )
 from sglang.srt.mem_cache.memory_pool import (
     HybridLinearKVPool,
@@ -18,38 +25,26 @@ from sglang.srt.mem_cache.memory_pool import (
 )
 from sglang.srt.utils.async_probe import maybe_detect_oob
 
+# 2 GiB of unpacked K and V at 1 KiB a token. The KV pool leaves about 11 GiB of an H200 free,
+# and the contexts of one prefill batch can add up to more than that.
+MAX_UNPACKED_TOKENS = 1 << 21
+# Up to this many queries a request, on average, finding the blocks they select costs less than
+# unpacking all blocks: in the LongSWE replay, 300 to 800 queries select a quarter of a
+# 170,000-token context.
+MAX_MARKING_QUERIES = 1024
+
 
 def vector_bytes(survivors: int) -> int:
     """Bytes of one head's key, or value. `survivors` counts both: half are kept in each."""
     return row_bytes(survivors // 2)
 
 
-def mean_shape(model_config) -> tuple[int, int]:
-    """[KV heads, values] of one layer's mean key, or value."""
-    return model_config.get_total_num_kv_heads(), HEAD_DIM
-
-
 class PrunedMHATokenToKVPool(MHATokenToKVPool):
-    """Native pool whose key and value vectors are narrowed to a bitmap and the kept codes.
+    """Native pool whose key and value vectors are narrowed to a bitmap and the kept codes."""
 
-    With `means` [layers, key and value, heads, 256] the rows hold differences from them, and
-    whoever reads the values adds `value_mean`.
-    """
-
-    def __init__(
-        self, *args, survivors: int, means: Optional[torch.Tensor] = None, **kwargs
-    ) -> None:
+    def __init__(self, *args, survivors: int, **kwargs) -> None:
         self.vector_bytes = vector_bytes(survivors)
         super().__init__(*args, **kwargs)
-        if means is not None:
-            shape = (self.layer_num, 2, self.head_num, HEAD_DIM)
-            assert means.shape == shape, (means.shape, shape)
-            means = means.to(self.device)
-        self.means = means
-
-    def value_mean(self, index: int) -> Optional[torch.Tensor]:
-        """[heads, 256] to add to the output of attention over the pool's layer `index`."""
-        return None if self.means is None else self.means[index, 1]
 
     def _kv_buffer_shapes(self):
         shape = (self.size + self.page_size, self.head_num, self.vector_bytes)
@@ -73,14 +68,12 @@ class PrunedMHATokenToKVPool(MHATokenToKVPool):
             loc, 0, self.size + self.page_size, "set_kv_buffer (pruned MHA)"
         )
         layer_id = layer.layer_id if layer_id_override is None else layer_id_override
-        index = layer_id - self.start_layer
-        for part, (values, buffers) in enumerate(
-            ((cache_k, self.k_buffer), (cache_v, self.v_buffer))
-        ):
-            values = values.view(-1, self.head_num, HEAD_DIM)
-            if self.means is not None:
-                values = (values - self.means[index, part]).to(values.dtype)
-            store_pruned_rows(values, loc, buffers[index])
+        for values, buffers in ((cache_k, self.k_buffer), (cache_v, self.v_buffer)):
+            store_pruned_rows(
+                values.view(-1, self.head_num, HEAD_DIM),
+                loc,
+                buffers[layer_id - self.start_layer],
+            )
 
     def set_kv_buffer_prefix_valid(self, *args, **kwargs) -> None:
         raise NotImplementedError("speculative decoding is not supported")
@@ -91,3 +84,116 @@ def is_pruned(pool) -> bool:
     return isinstance(pool, HybridLinearKVPool) and isinstance(
         pool.full_kv_pool, PrunedMHATokenToKVPool
     )
+
+
+def unpack_contexts(
+    k: torch.Tensor,
+    v: torch.Tensor,
+    req_to_token: torch.Tensor,
+    req_indices: torch.Tensor,
+    lengths: torch.Tensor,
+    starts: torch.Tensor,
+    *,
+    total: int,
+    max_length: int,
+    marks: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """E4M3 K and V of every request's context, one after another; with `marks`, only marked blocks.
+
+    They stay E4M3, as in native's cache. Converting them here, once, makes the attention kernel
+    faster, but native could do that too, so it would not be a gain of pruning.
+    """
+    shape = (total, k.shape[1], HEAD_DIM)
+    out_k, out_v = (
+        torch.empty(shape, dtype=torch.float8_e4m3fn, device=k.device) for _ in range(2)
+    )
+    unpack_pruned_rows(
+        k,
+        v,
+        req_to_token,
+        req_indices,
+        lengths,
+        starts,
+        out_k,
+        out_v,
+        max_count=max_length,
+        marks=marks,
+    )
+    return out_k, out_v
+
+
+def context_groups(lengths: list[int]) -> list[tuple[int, int]]:
+    """Split a batch into runs of requests that unpack at most `MAX_UNPACKED_TOKENS`.
+
+    Returns `[first, end)` request ranges. A longer context gets a run of its own.
+    """
+    groups, first, held = [], 0, 0
+    for index, length in enumerate(lengths):
+        if index > first and held + length > MAX_UNPACKED_TOKENS:
+            groups.append((first, index))
+            first, held = index, 0
+        held += length
+    return [*groups, (first, len(lengths))]
+
+
+def prefill_from_pruned(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    req_to_token: torch.Tensor,
+    req_indices: torch.Tensor,
+    topk_indices: torch.Tensor,
+    query_lengths: list[int],
+    lengths: list[int],
+    scaling: float,
+    attend: Callable[..., torch.Tensor],
+) -> torch.Tensor:
+    """Native's prefill attention `attend` over unpacked contexts, a group at a time."""
+    outputs, row = [], 0
+    for first, end in context_groups(lengths):
+        rows, max_query = sum(query_lengths[first:end]), max(query_lengths[first:end])
+        # One copy that the host doesn't wait for; the kernels are launched behind it.
+        layout = torch.tensor(
+            [
+                lengths[first:end] + [0],
+                [0, *accumulate(lengths[first:end])],
+                [0, *accumulate(query_lengths[first:end])],
+            ],
+            dtype=torch.int32,
+        )
+        if q.is_cuda and torch.cuda.is_available():
+            layout = layout.pin_memory()
+        counts, starts, query_starts = layout.to(q.device, non_blocking=True)
+        counts = counts[:-1]
+        total, chosen = sum(lengths[first:end]), topk_indices[row : row + rows]
+        marks = None
+        if rows <= MAX_MARKING_QUERIES * (end - first):
+            marks = mark_selected_blocks(
+                chosen, query_starts, starts, total=total, max_queries=max_query
+            )
+        dense_k, dense_v = unpack_contexts(
+            k,
+            v,
+            req_to_token,
+            req_indices[first:end],
+            counts,
+            starts,
+            total=total,
+            max_length=max(lengths[first:end], default=1),
+            marks=marks,
+        )
+        outputs.append(
+            attend(
+                q[row : row + rows].contiguous(),
+                dense_k,
+                dense_v,
+                chosen,
+                query_starts,
+                starts,
+                counts,
+                scaling,
+                max_q=max_query,
+            )
+        )
+        row += rows
+    return outputs[0] if len(outputs) == 1 else torch.cat(outputs)

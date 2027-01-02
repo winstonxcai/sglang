@@ -1,9 +1,9 @@
 """Pruned full-attention cache rows of Inkling 2: store them, and unpack pages for prefill.
 
 A token's key and value are stored per KV head. Each of these 128-value vectors becomes a
-16-byte bitmap and its kept E4M3 codes. Without a trained rotation the layout is that of
-``qsa_pruned_rows``: 8 groups of 16 coordinates, ``g, g + 8, g + 16, ...``, each keep the same
-number of values. Rotated vectors keep their largest values wherever they are, and bitmap and
+16-byte bitmap and its kept E4M3 codes. Without a trained rotation, 8 groups of 16
+coordinates, ``g, g + 8, g + 16, ...``, each keep the same number of values, and bitmap and
+codes are group by group. Rotated vectors keep their largest values wherever they are, and bitmap and
 codes are in coordinate order. Decode reads the
 vectors in place (``inkling2_pruned_decode_sm90``), one KV head at a time, so a page holds the
 vectors of its first head, then those of the next: ``[page, head, slot in page]``. Whole pages can
@@ -16,16 +16,12 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.ops.kvcache.qsa_pruned_rows import (
-    GROUP,
-    deal_into_groups,
-    keep_largest,
-    store_vectors,
-)
+from sglang.kernels.ops.kvcache.qsa_pruned_rows import keep_largest, store_vectors
 
 HEAD_DIM = 128
 BITMAP_BYTES = HEAD_DIM // 8
 PAGE_SIZE = 128
+GROUP = tl.constexpr(16)  # coordinates that share one 16-bit bitmap
 
 
 def vector_bytes(keep_count: int) -> int:
@@ -47,6 +43,13 @@ def natural_order(x: torch.Tensor) -> torch.Tensor:
 def _vector_index(slot, head, HEADS: tl.constexpr, PAGE: tl.constexpr):
     """Where in a cache the vector of `slot` and `head` lies, in vectors."""
     return (slot // PAGE * HEADS + head) * PAGE + slot % PAGE
+
+
+@triton.jit
+def deal_into_groups(x, DIM: tl.constexpr, ROWS: tl.constexpr):
+    """Vectors [ROWS, DIM] as their groups [ROWS * DIM // GROUP, GROUP]."""
+    x = tl.reshape(x, [ROWS, GROUP, DIM // GROUP])
+    return tl.reshape(tl.permute(x, (0, 2, 1)), [ROWS * (DIM // GROUP), GROUP])
 
 
 @triton.jit

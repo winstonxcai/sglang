@@ -18,7 +18,7 @@
 
 #pragma once
 
-#include "../attention/pruned_groups_sm90.cuh"
+#include "pruned_groups_sm90.cuh"
 
 #include <sgl_kernel/utils.cuh>
 

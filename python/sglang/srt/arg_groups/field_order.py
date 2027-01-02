@@ -614,7 +614,5 @@ POSITIONAL_FIELD_ORDER = (
     "kv_cache_survivors",
     "kv_cache_mask_profile",
     "kv_cache_mask_profile_sha256",
-    "kv_cache_mean_profile",
-    "kv_cache_mean_profile_sha256",
 )
 # fmt: on

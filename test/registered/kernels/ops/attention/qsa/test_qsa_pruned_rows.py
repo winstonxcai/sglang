@@ -1,8 +1,8 @@
 """Pruned Qwen4 cache rows (`--kv-cache-format mustafar`): the kernels, and QSA over them.
 
 Every check compares with the same computation on dense tensors whose pruned coordinates are
-zero. Without a GPU our Triton kernels run in its interpreter on smaller inputs, and the attention
-kernel, which is CUDA code, is replaced by the reference.
+zero. Without a GPU our kernels run in Triton's interpreter on smaller inputs, and native's
+attention, which the interpreter does not reproduce, is replaced by the reference.
 
 Author: Winston Cai.
 """
@@ -14,26 +14,25 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 GPU = torch.cuda.is_available()
 if not GPU:
     os.environ["TRITON_INTERPRET"] = "1"  # read when a kernel is defined
 
-from sglang.kernels.ops.attention.qsa_pruned_sm90 import (
-    qsa_pruned_attention,
-    resolve_slots,
-)
 from sglang.kernels.ops.kvcache.qsa_pruned_rows import (
     BITMAP_BYTES,
     HEAD_DIM,
     row_bytes,
     store_pruned_rows,
+    unpack_pruned_rows,
 )
 from sglang.srt.layers.attention import qwen_sparse_attn_backend as qsa_backend_module
 from sglang.srt.layers.attention.qwen_sparse_attn_backend import QwenSparseAttnBackend
 from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.remnant.qwen4 import PrunedMHATokenToKVPool
+from sglang.srt.remnant import qwen4 as remnant_qwen4
+from sglang.srt.remnant.qwen4 import PrunedMHATokenToKVPool, context_groups
 from sglang.srt.utils import is_sm90_supported
 from sglang.test.ci.ci_register import register_cuda_ci
 
@@ -45,8 +44,6 @@ pytestmark = pytest.mark.skipif(
 
 DEVICE = "cuda" if GPU else "cpu"
 Q_HEADS, KV_HEADS = 16, 2
-# A vector is stored group by group: 16 of every sixteenth coordinate.
-ORDER = torch.arange(HEAD_DIM, device=DEVICE).view(16, 16).T.flatten()
 TOPK = 2051 if GPU else 19
 CONTEXTS = [7, 2051, 2052, 9000] if GPU else [7, 19, 40]
 POOL_SLOTS = 1 << 15 if GPU else 256
@@ -67,80 +64,131 @@ def _rows(count, seed):
 
 
 def _prune(rows, keep):
-    """Keep each group's largest magnitudes, the lowest coordinate first on a tie, in FP8."""
-    score = (
-        rows.float().abs().unflatten(-1, (16, 16))
-    )  # [..., place in the group, group]
-    order = score.sort(dim=-2, descending=True, stable=True).indices
-    mask = torch.zeros_like(score, dtype=torch.bool)
-    mask = mask.scatter(-2, order[..., : keep // 16, :], True).flatten(-2)
+    """Keep the largest magnitudes, the lowest coordinate first on a tie, in FP8."""
+    order = rows.float().abs().sort(dim=-1, descending=True, stable=True).indices
+    mask = torch.zeros_like(rows, dtype=torch.bool).scatter(-1, order[..., :keep], True)
     return torch.where(mask, rows.to(torch.float8_e4m3fn).float(), 0.0), mask
 
 
-def _read(cache):
-    """Dense vectors and masks of a cache, independent of the kernels."""
-    raw, dims = cache.view(torch.uint8), torch.arange(HEAD_DIM, device=DEVICE)
-    stored = (raw[..., dims // 8] >> (dims % 8) & 1).bool()
-    codes = raw[..., BITMAP_BYTES:]
-    rank = (stored.cumsum(-1) - 1).clamp(0, codes.shape[-1] - 1)
-    values = codes.gather(-1, rank).view(torch.float8_e4m3fn).float()
-    out, mask = torch.empty_like(values), torch.empty_like(stored)
-    out[..., ORDER], mask[..., ORDER] = torch.where(stored, values, 0.0), stored
-    return out, mask
-
-
-def _cache(slots, keep):
-    shape = (slots, KV_HEADS, row_bytes(keep))
-    return torch.zeros(shape, dtype=torch.float8_e4m3fn, device=DEVICE)
-
-
-@pytest.mark.parametrize("keep", [32, 96, 128, 224])
-def test_store_keeps_each_groups_largest_values(keep):
+@pytest.mark.parametrize("keep", [32, 128, 224])
+def test_rows_round_trip(keep):
     count = 5000 if GPU else 37
-    rows = _rows(count, 1)
-    rows[3] = 0
-    rows[4] = rows[4].sign()  # all magnitudes tie
+    k, v = _rows(count, 1), _rows(count, 2)
+    k[3] = 0
+    k[4] = k[4].sign()  # all magnitudes tie
     slots = torch.randperm(count + 8, device=DEVICE)[:count] + 1
-    cache = _cache(count + 9, keep)
-    store_pruned_rows(rows, slots, cache)
-    got, got_mask = _read(cache)
-    want, mask = _prune(rows, keep)
-    assert torch.equal(got_mask[slots], mask) and torch.equal(got[slots], want)
-    untouched = torch.ones(len(cache), dtype=torch.bool, device=DEVICE)
-    untouched[slots] = False
-    assert not cache.view(torch.uint8)[untouched].any()
+    caches = [
+        torch.zeros(
+            count + 9,
+            KV_HEADS,
+            row_bytes(keep),
+            dtype=torch.float8_e4m3fn,
+            device=DEVICE,
+        )
+        for _ in range(2)
+    ]
+    for rows, cache in zip((k, v), caches):
+        store_pruned_rows(rows, slots, cache)
+    (want_k, mask), (want_v, _) = _prune(k, keep), _prune(v, keep)
+
+    bitmap = caches[0].view(torch.uint8)[slots][..., :BITMAP_BYTES]
+    dims = torch.arange(HEAD_DIM, device=DEVICE)
+    assert torch.equal((bitmap[..., dims // 8] >> (dims % 8) & 1).bool(), mask)
+
+    # Two requests, in rows 2 and 1 of the slot table, whole and then by position.
+    lengths = torch.tensor([20, count - 20], dtype=torch.int32, device=DEVICE)
+    table = torch.zeros(3, count, dtype=torch.int32, device=DEVICE)
+    table[2, :20], table[1, : count - 20] = slots[:20], slots[20:]
+    table_rows = torch.tensor([2, 1], device=DEVICE)
+    out = [torch.ones_like(k).to(torch.float8_e4m3fn) for _ in range(2)]
+    starts = torch.tensor([0, 20, count], dtype=torch.int32, device=DEVICE)
+    unpack_pruned_rows(
+        *caches, table, table_rows, lengths, starts, *out, max_count=count - 20
+    )
+    assert torch.equal(out[0].float(), want_k) and torch.equal(out[1].float(), want_v)
+
+    positions = torch.full((2, 21), -1, dtype=torch.int32, device=DEVICE)
+    positions[0, :3] = torch.tensor([19, 0, 7])
+    positions[1, :16] = torch.arange(16, device=DEVICE).flip(0)
+    starts = torch.tensor([0, 3, 19], dtype=torch.int32, device=DEVICE)
+    out = [torch.ones_like(k[:25]) for _ in range(2)]
+    unpack_pruned_rows(
+        *caches,
+        table,
+        table_rows,
+        lengths,
+        starts,
+        *out,
+        max_count=21,
+        indices=positions,
+    )
+    chosen = torch.tensor([19, 0, 7, *range(35, 19, -1)], device=DEVICE)
+    for got, want in zip(out, (want_k, want_v)):
+        assert torch.equal(got[:19].float(), want[chosen])
+        assert (got[19:] == 1).all()  # nothing is written past the last request
 
 
 def test_padding_rows_are_not_stored():
     """Every padding row of a CUDA graph has slot 0. Two of them written at once left a bitmap with
     too many bits, whose reader took the next vector's bitmap for codes, among them NaN."""
-    cache = _cache(3, 128)
+    cache = torch.zeros(
+        3, KV_HEADS, row_bytes(128), dtype=torch.float8_e4m3fn, device=DEVICE
+    )
     rows = _rows(3, 4)
     store_pruned_rows(rows, torch.tensor([0, 2, 0], device=DEVICE), cache)
     assert not cache.view(torch.uint8)[:2].any()
     assert cache.view(torch.uint8)[2].any(-1).all()
 
 
-def test_slots_of_selected_positions():
-    gen = torch.Generator().manual_seed(8)
-    table = torch.randint(1, 1000, (5, 40), dtype=torch.int32, generator=gen).to(DEVICE)
-    rows = torch.tensor([4, 0, 2], device=DEVICE)
-    lengths = torch.tensor([40, 7, 0], dtype=torch.int32, device=DEVICE)
-    indices = torch.randint(-1, 40, (3, TOPK), dtype=torch.int32, generator=gen)
-    indices = indices.to(DEVICE)
-    valid = (indices >= 0) & (indices < lengths[:, None])
-    want = torch.where(valid, table[rows[:, None], indices.clamp(0).long()], -1)
-    assert torch.equal(resolve_slots(indices, table, rows, lengths), want)
+@pytest.mark.skipif(not GPU, reason="a limit of CUDA's launch grid")
+def test_unpacks_the_longest_context():
+    """1,048,576 tokens, the longest context served, are 65,536 blocks of columns."""
+    length, slots = 1 << 20, 1024
+    rows = _rows(slots, 3)
+    cache = torch.zeros(
+        slots + 1, KV_HEADS, row_bytes(128), dtype=torch.float8_e4m3fn, device=DEVICE
+    )
+    store_pruned_rows(rows, torch.arange(slots, device=DEVICE) + 1, cache)
+    table = (torch.arange(length, dtype=torch.int32, device=DEVICE) % slots + 1)[None]
+    lengths = torch.tensor([length], dtype=torch.int32, device=DEVICE)
+    out = [
+        torch.zeros(
+            length, KV_HEADS, HEAD_DIM, dtype=torch.float8_e4m3fn, device=DEVICE
+        )
+        for _ in range(2)
+    ]
+    unpack_pruned_rows(
+        cache,
+        cache,
+        table,
+        torch.zeros(1, dtype=torch.int64, device=DEVICE),
+        lengths,
+        F.pad(lengths, (1, 0)),
+        *out,
+        max_count=length,
+    )
+    want = _prune(rows, 128)[0]
+    for got in out:
+        for part in got.split(slots * 128):
+            assert (part.float().view(-1, *want.shape) == want).all()
 
 
-def _reference_attention(q, k_cache, v_cache, slots, scale):
-    k, v = (_read(x)[0] for x in (k_cache, v_cache))
-    out = torch.zeros(q.shape)
-    for row, chosen in enumerate(slots):
-        chosen = chosen[chosen >= 0].long()
-        if chosen.numel():
-            out[row] = _attend(q[row], k[chosen], v[chosen], scale)
-    return out.to(q.dtype)
+def _fake_flash_attn(q, k, v, cu_seqlens_q, cu_seqlens_k, softmax_scale, **_):
+    out = []
+    for row, (start, end) in enumerate(zip(cu_seqlens_k[:-1], cu_seqlens_k[1:])):
+        out.append(_attend(q[row], k[start:end], v[start:end], softmax_scale))
+    return torch.stack(out).to(q.dtype)
+
+
+def _fake_prefill(q, k, v, indices, cu_q, cu_k, lengths, scale, max_q):
+    out = []
+    for row in range(q.shape[0]):
+        request = int((cu_q[1:] <= row).sum())
+        chosen = indices[row][indices[row] >= 0].long()
+        assert (chosen < lengths[request]).all()
+        chosen += cu_k[request]
+        out.append(_attend(q[row], k[chosen], v[chosen], scale))
+    return torch.stack(out).to(q.dtype)
 
 
 def _attend(q, k, v, scale):
@@ -150,41 +198,20 @@ def _attend(q, k, v, scale):
     return torch.einsum("hn,nhd->hd", scores.softmax(-1), v)
 
 
-@pytest.mark.skipif(not GPU, reason="the attention kernel is CUDA code")
-@pytest.mark.parametrize("keep", range(32, 225, 32))
-@pytest.mark.parametrize("spread", [1, 200])  # of the queries' magnitudes
-def test_attention_reads_rows_in_place(keep, spread):
-    caches = [_cache(5001, keep) for _ in range(2)]
-    for seed, cache in enumerate(caches):
-        store_pruned_rows(
-            _rows(5000, seed), torch.arange(1, 5001, device=DEVICE), cache
-        )
-    gen = torch.Generator().manual_seed(9)
-    q = torch.randn(40, Q_HEADS, HEAD_DIM, generator=gen)
-    q *= spread ** (torch.rand(HEAD_DIM, generator=gen) * 2 - 1)
-    q = q.bfloat16().to(DEVICE)
-    slots = torch.randint(1, 5001, (40, TOPK), dtype=torch.int32, generator=gen)
-    slots[torch.rand(slots.shape, generator=gen) < 0.2] = -1  # holes anywhere
-    slots[7], slots[8, 1:] = -1, -1
-    slots = slots.to(DEVICE)
-    scale = 4 / q.float().norm(dim=-1).max().item()
-    out = qsa_pruned_attention(q, *caches, slots, scale).float()
-    want = _reference_attention(q.float(), *caches, slots, scale).to(DEVICE)
-    assert not out[7].any()
-    assert (out - want).norm() / want.norm() < 5e-3
-
-
 class _Case:
     """A backend on a pruned pool, and dense copies of what each request should read."""
 
-    def __init__(self, monkeypatch, survivors, graph_rows=0, means=None):
+    def __init__(self, monkeypatch, survivors, graph_rows=0):
         if not GPU:
             monkeypatch.setattr(
-                qsa_backend_module, "qsa_pruned_attention", _reference_attention
+                qsa_backend_module,
+                "_resolve_flash_attn_varlen_func",
+                lambda: _fake_flash_attn,
+            )
+            monkeypatch.setattr(
+                qsa_backend_module, "sparse_gqa_fwd_interface_triton_ck", _fake_prefill
             )
         self.keep = survivors // 2
-        # Of LAYER, the first of the pool's two.
-        self.means = (0, 0) if means is None else means[0].to(DEVICE)
         self.pool = HybridLinearKVPool(
             size=POOL_SLOTS - 64,
             dtype=torch.float8_e4m3fn,
@@ -194,9 +221,7 @@ class _Case:
             full_attention_layer_ids=[LAYER.layer_id, 7],
             device=DEVICE,
             mamba_pool=SimpleNamespace(),
-            full_kv_pool_class=partial(
-                PrunedMHATokenToKVPool, survivors=survivors, means=means
-            ),
+            full_kv_pool_class=partial(PrunedMHATokenToKVPool, survivors=survivors),
         )
         slots = torch.randperm(POOL_SLOTS - 64) + 64
         self.table = torch.zeros(9, max(CONTEXTS), dtype=torch.int32, device=DEVICE)
@@ -209,14 +234,8 @@ class _Case:
             )
         )
         self.backend._cuda_graph_max_tokens = graph_rows
-        self.k = [
-            (_rows(c, 10 + i) + self.means[0]).bfloat16()
-            for i, c in enumerate(CONTEXTS)
-        ]
-        self.v = [
-            (_rows(c, 20 + i) + self.means[1]).bfloat16()
-            for i, c in enumerate(CONTEXTS)
-        ]
+        self.k = [_rows(c, 10 + i) for i, c in enumerate(CONTEXTS)]
+        self.v = [_rows(c, 20 + i) for i, c in enumerate(CONTEXTS)]
 
     def query(self, rows):
         q = _rows(rows * Q_HEADS // KV_HEADS, 5).view(rows, Q_HEADS, HEAD_DIM) * 4
@@ -247,10 +266,7 @@ class _Case:
         out = []
         for row, request in enumerate(requests):
             chosen = selection[row][selection[row] >= 0].long()
-            k, v = (
-                _prune((x[request][chosen] - mean).bfloat16(), self.keep)[0] + mean
-                for x, mean in zip((self.k, self.v), self.means)
-            )
+            k, v = (_prune(x[request][chosen], self.keep)[0] for x in (self.k, self.v))
             out.append(_attend(q[row], k, v, LAYER.scaling))
         return torch.stack(out)
 
@@ -265,32 +281,51 @@ def _select(lengths):
     return rows.to(DEVICE)
 
 
-def _check(out, want, atol=5e-3):
-    out = out.as_subclass(torch.Tensor).float().view_as(want)
-    torch.testing.assert_close(out, want, atol=atol, rtol=2e-2)
-    assert (out - want).norm() / want.norm() < 5e-3
+def _check(out, want):
+    torch.testing.assert_close(
+        out.as_subclass(torch.Tensor).float().view_as(want), want, atol=5e-3, rtol=2e-2
+    )
 
 
-# With means the output is rounded to BF16 twice, before and after the mean is added. Half a unit
-# is 0.008 at the largest values here, where the two can cancel.
-WITH_MEANS = 1e-2
-
-
-def _means():
-    """As large as the values, and different for both layers, parts, heads and coordinates."""
-    gen = torch.Generator().manual_seed(30)
-    return torch.randn(2, 2, KV_HEADS, HEAD_DIM, generator=gen)
+def _native_prefill(case, q, selection, spans):
+    """Native's chunk kernel on every request's rows up to its span's end, dense in FP8."""
+    lengths = torch.tensor([b for _, b in spans], dtype=torch.int32, device=DEVICE)
+    new = torch.tensor([b - a for a, b in spans], dtype=torch.int32, device=DEVICE)
+    k, v = (
+        torch.cat([_prune(r[:b], case.keep)[0] for r, (_, b) in zip(rows, spans)])
+        for rows in (case.k, case.v)
+    )
+    cu_q, cu_k = (F.pad(x.cumsum(0), (1, 0)).int() for x in (new, lengths))
+    return qsa_backend_module.sparse_gqa_fwd_interface_triton_ck(
+        q,
+        k.to(torch.float8_e4m3fn),
+        v.to(torch.float8_e4m3fn),
+        selection,
+        cu_q,
+        cu_k,
+        lengths,
+        LAYER.scaling,
+    )
 
 
 @pytest.mark.parametrize(
-    "survivors, means", [(64, None), (256, None), (448, None), (256, _means())]
+    "survivors, grouped", [(64, False), (256, False), (448, False), (256, True)]
 )
-def test_prefill_reads_pruned_context(monkeypatch, survivors, means):
-    """A first chunk attends to its own pruned rows, later ones to the prefix's too. Fixed means
-    are subtracted from a row before pruning and belong to what it reads as."""
-    case = _Case(monkeypatch, survivors, means=means)
+def test_prefill_reads_pruned_context(monkeypatch, survivors, grouped):
+    """A first chunk attends to its own pruned rows, later ones to the prefix's too.
+
+    On a GPU the output must equal, bit for bit, native's kernel on the dense FP8 rows: it
+    rounds queries and probabilities to BF16, so against the reference it is only close.
+    Unpacked in groups, smaller calls may round in another order.
+    """
+    if grouped:
+        monkeypatch.setattr(remnant_qwen4, "MAX_UNPACKED_TOKENS", sum(CONTEXTS[:2]))
+    case = _Case(monkeypatch, survivors)
     ends = [(0, c * 2 // 3, c) for c in CONTEXTS]
-    for spans in ([e[:2] for e in ends], [e[1:] for e in ends]):
+    # Few enough queries that only the blocks they select are unpacked.
+    small = [(c - max(1, c // 20), c) for c in CONTEXTS]
+    assert sum(b - a for a, b in small) <= remnant_qwen4.MAX_MARKING_QUERIES
+    for spans in ([e[:2] for e in ends], [e[1:] for e in ends], small):
         queries = [(r, p) for r, (a, b) in enumerate(spans) for p in range(a, b)]
         selection = _select([p + 1 for _, p in queries])
         q = case.query(len(queries))
@@ -308,7 +343,20 @@ def test_prefill_reads_pruned_context(monkeypatch, survivors, means):
             selection[picked],
             [queries[i][0] for i in picked],
         )
-        _check(out[picked], want, 5e-3 if means is None else WITH_MEANS)
+        if GPU:
+            native = _native_prefill(case, q, selection, spans)
+            assert grouped or torch.equal(out.view_as(native), native)
+            error = (out[picked].float().view_as(want) - want).norm() / want.norm()
+            assert error < 1e-2  # measured on an H200: 4e-3
+        else:
+            _check(out[picked], want)
+
+
+def test_context_groups_bound_the_unpacked_tokens(monkeypatch):
+    """A prefill batch of long contexts must not be unpacked at once: it can exceed the GPU."""
+    monkeypatch.setattr(remnant_qwen4, "MAX_UNPACKED_TOKENS", 10)
+    assert context_groups([4, 6, 1, 25, 3, 7]) == [(0, 2), (2, 3), (3, 4), (4, 6)]
+    assert context_groups([25]) == [(0, 1)]
 
 
 def _decode_metadata(rows, in_graph=False):
@@ -328,11 +376,9 @@ def _fill(case, layer_id=LAYER.layer_id):
     case.pool.set_kv_buffer(layer, case.slots(spans), *case.new_kv(spans))
 
 
-@pytest.mark.parametrize(
-    "survivors, means", [(64, None), (256, None), (448, None), (256, _means())]
-)
-def test_decode_reads_pruned_context(monkeypatch, survivors, means):
-    case = _Case(monkeypatch, survivors, means=means)
+@pytest.mark.parametrize("survivors", [64, 256, 448])
+def test_decode_reads_pruned_context(monkeypatch, survivors):
+    case = _Case(monkeypatch, survivors)
     _fill(case)
     rows = len(CONTEXTS)
     spans = [(c - 1, c) for c in CONTEXTS]
@@ -348,8 +394,7 @@ def test_decode_reads_pruned_context(monkeypatch, survivors, means):
         case.batch(spans, forward_mode=ForwardMode.DECODE),
         topk_indices=selection,
     )
-    want = case.expected(q.as_subclass(torch.Tensor), selection, range(rows))
-    _check(out, want, 5e-3 if means is None else WITH_MEANS)
+    _check(out, case.expected(q.as_subclass(torch.Tensor), selection, range(rows)))
 
 
 @pytest.mark.skipif(not GPU, reason="needs CUDA graphs")

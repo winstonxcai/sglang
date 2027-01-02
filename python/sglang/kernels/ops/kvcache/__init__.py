@@ -69,6 +69,7 @@ _TRITON_KERNELS = [
     ("inkling2_pruned_rows", "store_pruned_vectors"),
     ("inkling2_pruned_rows", "unpack_pruned_pages"),
     ("qsa_pruned_rows", "store_pruned_rows"),
+    ("qsa_pruned_rows", "unpack_pruned_rows"),
 ]
 for _mod, _fn in _TRITON_KERNELS:
     _register_op(f"kvcache.{_fn}", KernelBackend.TRITON, module=_mod)

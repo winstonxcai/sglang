@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Optional
 
 import msgspec
 import torch
+
 from sglang.kernels.ops.quantization.dsa_quant_k_cache import fp8_ds_mla_row_width
 from sglang.srt.arg_groups.kv_cache_hook import draft_rows_refusal
 from sglang.srt.arg_groups.model_override_base import resolving_view
@@ -3269,22 +3270,10 @@ class KVCacheConfigurator:
                 shard_group=self.kv_shard_group,
             )
         if get_model().kv_cache_format != "baseline":
-            from sglang.srt.remnant.qwen4 import PrunedMHATokenToKVPool, mean_shape
+            from sglang.srt.remnant.qwen4 import PrunedMHATokenToKVPool
 
-            means, args = None, get_model()
-            if args.kv_cache_mean_profile is not None:
-                from sglang.srt.remnant.means import load_means, stack_layers
-
-                means = stack_layers(
-                    load_means(
-                        args.kv_cache_mean_profile,
-                        args.kv_cache_mean_profile_sha256,
-                        mean_shape(self.model_config),
-                    ),
-                    full_attention_layer_ids,
-                )
             full_pool_class = partial(
-                PrunedMHATokenToKVPool, survivors=args.kv_cache_survivors, means=means
+                PrunedMHATokenToKVPool, survivors=get_model().kv_cache_survivors
             )
         qsa_indexer_dtype = get_model().qsa_indexer_dtype
         if qsa_indexer_dtype != "auto" and qsa_profile is None:
