@@ -209,12 +209,14 @@ def rel_bias_partials(
     v_scale=None,
     pruned=False,
     grouped=True,
+    by_head=False,
 ):
     """Split-KV partials of paged attention with the compact relative bias, for
     combine_gate_sink; verify: several queries per sequence (MTP verify).
     k/v_scale: the UE8M0 scales of an MXFP8 cache (SM90 and SM120 kernel only);
     pruned: k/v_cache hold inkling2_pruned_rows vectors (SM90 kernel only), grouped
-    unless they are rotated."""
+    unless they are rotated;
+    by_head: the MXFP8 cache is a HeadMajorMXFP8KVPool's (SM90 control kernel only)."""
     from sglang.srt.runtime_context import get_platform
     from sglang.srt.utils import get_device_core_count
 
@@ -234,8 +236,9 @@ def rel_bias_partials(
         if control.ENABLED and get_platform().is_sm90:
             return control.mxfp8_decode_partials(
                 q, k_cache, v_cache, page_table, seqused_k, rel_bias, softmax_scale,
-                k_scale=k_scale, v_scale=v_scale,
+                k_scale=k_scale, v_scale=v_scale, by_head=by_head,
             )  # fmt: skip
+    assert not by_head, "only the control decode reader takes pages by head"
     # The SM100 kernel needs tcgen05, which SM90 and SM120 lack.
     if not (get_platform().is_sm90 or get_platform().is_sm120):
         assert k_scale is None, "the SM100 bias decode reads a 16-bit cache"

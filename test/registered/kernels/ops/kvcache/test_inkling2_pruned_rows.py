@@ -28,7 +28,9 @@ maybe_stub_sgl_kernel()
 import triton.language as tl
 from triton.runtime.interpreter import TensorHandle
 
+from sglang.kernels.ops.attention import inkling2_mxfp8_decode_sm90 as mxfp8_decode
 from sglang.kernels.ops.attention import inkling2_pruned_decode_sm90 as pruned_decode
+from sglang.kernels.ops.kvcache import mxfp8_dequant_paged
 from sglang.kernels.ops.kvcache.inkling2_pruned_rows import (
     BITMAP_BYTES,
     HEAD_DIM,
@@ -44,7 +46,11 @@ from sglang.srt.mem_cache.memory_pool import MHATokenToKVPoolMXFP8
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.remnant.inkling2 import PrunedVectorKVPool, mask_shape
+from sglang.srt.remnant.inkling2 import (
+    HeadMajorMXFP8KVPool,
+    PrunedVectorKVPool,
+    mask_shape,
+)
 from sglang.srt.remnant.rotation import FORMAT
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.utils import is_sm90_supported
@@ -380,8 +386,19 @@ class _Server:
                     path.read_bytes()
                 ).hexdigest(),
             )
-        else:
+        elif kv_cache_format == "mustafar":
             fields.update(kv_cache_survivors=256)
+        else:
+            monkeypatch.setattr(mxfp8_decode, "ENABLED", True)
+            monkeypatch.setattr(mxfp8_dequant_paged, "MATCHED", True)
+        self.kv_cache_format = kv_cache_format
+        full_kv_pool_class = HeadMajorMXFP8KVPool
+        if kv_cache_format != "baseline":
+            full_kv_pool_class = partial(
+                PrunedVectorKVPool,
+                layer_ids=FULL_LAYERS,
+                kv_heads=TP_SIZE * KV_HEADS,
+            )
         override = get_context().override_server_args(**fields)
         override.install()
         self.restore = override.restore
@@ -416,11 +433,7 @@ class _Server:
                 full_attention_layer_ids=FULL_LAYERS,
                 device=DEVICE,
                 token_to_kv_pool_class=MHATokenToKVPoolMXFP8,
-                full_kv_pool_class=partial(
-                    PrunedVectorKVPool,
-                    layer_ids=FULL_LAYERS,
-                    kv_heads=TP_SIZE * KV_HEADS,
-                ),
+                full_kv_pool_class=full_kv_pool_class,
             )
         self.pool = pool
         # No window layer runs here, so its slots only need a mapping.
@@ -496,6 +509,8 @@ class _Server:
 
     def as_read(self, layer_id, k, v):
         """K and V as attention must see them: pruned, and back in the model's basis."""
+        if self.kv_cache_format == "baseline":
+            return (_block_scaled(x) for x in (k, v))
         if self.profile is None:
             return (_prune(x, 64)[0].double() for x in (k, v))
         mask = self.profile[layer_id]
@@ -511,7 +526,26 @@ class _Server:
         return out
 
 
-@pytest.mark.parametrize("kv_cache_format", ["mustafar", "attune"])
+def _block_scaled(x):
+    """FP64 values as MXFP8 holds them: E4M3 and a power of two for each 32."""
+    blocks = x.double().unflatten(-1, (-1, 32))
+    largest = blocks.abs().amax(-1, keepdim=True).clamp_min(1e-30)
+    scale = (largest / 448).log2().ceil().exp2()
+    codes = (blocks / scale).float().to(torch.float8_e4m3fn)
+    return (codes.double() * scale).flatten(-2)
+
+
+@pytest.mark.parametrize(
+    "kv_cache_format",
+    [
+        "mustafar",
+        "attune",
+        pytest.param(  # the control: native's rows, with pages by head
+            "baseline",
+            marks=pytest.mark.skipif(not GPU, reason="its decode kernel is CUDA code"),
+        ),
+    ],
+)
 def test_backend_attends_to_pruned_rows(monkeypatch, tmp_path, kv_cache_format):
     """Prefill in two chunks, then one decode step, on each full-attention cache layer."""
     server = _Server(monkeypatch, tmp_path, kv_cache_format)

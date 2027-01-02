@@ -24,8 +24,13 @@ from sglang.kernels.ops.kvcache.inkling2_pruned_rows import (
     stored_order,
     vector_bytes,
 )
+from sglang.kernels.ops.kvcache.mxfp8_quant_store_kv import quant_store_kv_mxfp8
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
-from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, unwrap_write_loc
+from sglang.srt.mem_cache.memory_pool import (
+    MHATokenToKVPool,
+    MHATokenToKVPoolMXFP8,
+    unwrap_write_loc,
+)
 from sglang.srt.remnant.rotation import LayerMask, layer_masks
 from sglang.srt.runtime_context import get_model, get_parallel
 from sglang.srt.utils.async_probe import maybe_detect_oob
@@ -106,6 +111,51 @@ class PrunedKVLayer(NamedTuple):
         if self.decoder is None:
             return output
         return _rotate(output, self.decoder[1].mT).to(output.dtype)
+
+
+def _slot_copies_unsupported(self, *args, **kwargs):
+    raise NotImplementedError("pages by head can only be copied whole")
+
+
+class HeadMajorMXFP8KVPool(MHATokenToKVPoolMXFP8):
+    """Native's MXFP8 pool with the codes of a page one KV head after another, as pruned pages
+    are. Part of the control (``inkling2_mxfp8_decode_sm90``): native's full-attention layers get
+    the pruned cache's page layout, which has nothing to do with pruning. Buffers keep their
+    shapes, [slots, heads, 128], so only the store and the two readers know the difference.
+    """
+
+    def set_kv_buffer(
+        self,
+        layer,
+        loc_info,
+        cache_k: torch.Tensor,
+        cache_v: torch.Tensor,
+        k_scale: Optional[torch.Tensor] = None,
+        v_scale: Optional[torch.Tensor] = None,
+        layer_id_override: Optional[int] = None,
+        dcp_kv_mask: Optional[torch.Tensor] = None,
+    ) -> None:
+        assert dcp_kv_mask is None and k_scale is None and v_scale is None
+        assert self.mxfp8_sf_interleaved and self.head_dim == HEAD_DIM
+        loc, _, _ = unwrap_write_loc(loc_info)
+        maybe_detect_oob(
+            loc, 0, self.size + self.page_size, "set_kv_buffer (MXFP8 by head)"
+        )
+        layer_id = layer.layer_id if layer_id_override is None else layer_id_override
+        index = layer_id - self.start_layer
+        quant_store_kv_mxfp8(
+            cache_k.view(-1, self.head_num, HEAD_DIM),
+            cache_v.view(-1, self.head_num, HEAD_DIM),
+            loc,
+            self.k_buffer[index],
+            self.v_buffer[index],
+            self.k_scale_buffer[index],
+            self.v_scale_buffer[index],
+            page_size=self.page_size,
+            by_head=True,
+        )
+
+    move_kv_cache = get_cpu_copy = load_cpu_copy = _slot_copies_unsupported
 
 
 class PrunedVectorKVPool(MHATokenToKVPool):
@@ -191,8 +241,5 @@ class PrunedVectorKVPool(MHATokenToKVPool):
     def set_kv_buffer_prefix_valid(self, *args, **kwargs) -> None:
         raise NotImplementedError("speculative decoding is not supported")
 
-    def _slot_copies_unsupported(self, *args, **kwargs):
-        # A page holds one KV head after another, so a slot is not one run of bytes.
-        raise NotImplementedError("pruned vectors can only be copied in whole pages")
-
+    # A page holds one KV head after another, so a slot is not one run of bytes.
     move_kv_cache = get_cpu_copy = load_cpu_copy = _slot_copies_unsupported

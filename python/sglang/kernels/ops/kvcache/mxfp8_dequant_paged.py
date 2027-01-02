@@ -6,8 +6,9 @@ t's word is (t % 32) * 4 + t // 32 and its byte j scales elements 32j..32j+31
 
 ``MATCHED`` is a control, off by default and set by the same variable as the decode control
 (``inkling2_mxfp8_decode_sm90``): native's rows then get everything in the pruned cache's
-unpacker (``inkling2_pruned_rows``) that has nothing to do with pruning, except the layout of its
-pages. It serves batches above ``NATIVE_BATCH`` requests only: below, native's own way is faster
+unpacker (``inkling2_pruned_rows``) that has nothing to do with pruning. The layout of the pages
+is the pool's part (``HeadMajorMXFP8KVPool``). It serves batches above ``NATIVE_BATCH`` requests
+only: below, native's own way is faster
 (150k tokens each on an H200: 0.27 against 0.32 ms for one, 1.34 against 1.26 for four).
 """
 
@@ -108,20 +109,24 @@ def _dequant_pages(
         for sub in tl.static_range(PAGE // BLOCK):
             slot = sub * BLOCK + tl.arange(0, BLOCK)
             row = (page * PAGE + slot)[:, None]
-            # Where in its page a vector starts, in words.
-            within = (h * PAGE + slot if BY_HEAD else slot * HEADS + h) * (D // 4)
-            if WORDS:
-                k_base = page * PAGE * (SK0 // 4) + within
-                k = _dequant_words(K, k_base, k_words, slot, D, BLOCK)
+            if BY_HEAD:
+                k_at = ((page * HEADS + h) * PAGE + slot) * D
             else:
-                k = tl.load(K + row * SK0 + h * D + d[None, :])
+                k_at = (page * PAGE + slot) * SK0 + h * D
+            if WORDS:
+                k = _dequant_words(K, k_at // 4, k_words, slot, D, BLOCK)
+            else:
+                k = tl.load(K + k_at[:, None] + d[None, :])
                 k = mxfp8_dequant_rows(k, k_words, slot, slot < PAGE, D)
             tl.store(DK + row * SDK0 + h * D + d[None, :], k)
-            if WORDS:
-                v_base = page * PAGE * (SV0 // 4) + within
-                v = _dequant_words(V, v_base, v_words, slot, D, BLOCK)
+            if BY_HEAD:
+                v_at = ((page * HEADS + h) * PAGE + slot) * D
             else:
-                v = tl.load(V + row * SV0 + h * D + d[None, :])
+                v_at = (page * PAGE + slot) * SV0 + h * D
+            if WORDS:
+                v = _dequant_words(V, v_at // 4, v_words, slot, D, BLOCK)
+            else:
+                v = tl.load(V + v_at[:, None] + d[None, :])
                 v = mxfp8_dequant_rows(v, v_words, slot, slot < PAGE, D)
             tl.store(DV + row * SDV0 + h * D + d[None, :], v)
 
@@ -146,11 +151,11 @@ def mxfp8_dequant_paged(
     k/v_out BF16, (slots, heads, 128); k/v_scale the pool's interleaved scales;
     page_table (batch, pages), 128-token pages; seqlens (batch,) keys;
     cu_seqlens_q (batch + 1,). window_left >= 0 skips pages wholly before every
-    query's window. `matched` reads the cache as the pruned one is read, by default as `MATCHED` says;
-    its codes must be finite, as the store leaves them. `by_head`, for `matched` only,
-    takes codes stored like pruned pages, one head after another, which no pool does:
-    it times what that layout alone is worth. The grid depends only on shapes, so CUDA graphs
-    capture it."""
+    query's window. `matched` reads the cache as the pruned one is read, by default as
+    `MATCHED` says;
+    its codes must be finite, as the store leaves them. `by_head` pages hold the codes of
+    one head after another (`HeadMajorMXFP8KVPool`); the outputs do not. The grid depends
+    only on shapes, so CUDA graphs capture it."""
     slots, heads, head_dim = k_cache.shape
     assert k_cache.dtype == v_cache.dtype == torch.float8_e4m3fn
     assert k_out.dtype == v_out.dtype == torch.bfloat16
@@ -166,8 +171,7 @@ def mxfp8_dequant_paged(
         return
     if matched is None:
         matched = MATCHED and batch > NATIVE_BATCH
-    assert not by_head or matched
-    if matched:
+    if matched or by_head:
         assert k_cache.is_contiguous() and v_cache.is_contiguous()
     sms = 1
     if k_cache.is_cuda:

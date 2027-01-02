@@ -19,6 +19,11 @@ register_cpu_ci(est_time=60, suite="base-a-test-cpu")
 QWEN4, INKLING2 = dict(HEADS=2, DIM=256), dict(HEADS=8, DIM=128, PAGE=128)
 STORE = ["*u8", "i32", "i64", "i64"]  # cache, rows, strides
 UNPACK = ["*i32", "*i32", "*bf16", "*bf16", "*i32", "*i32", "i64"]
+CONTROL_UNPACK = ["*bf16"] * 2 + ["*i32"] * 3 + ["i64"]
+CONTROL = dict(
+    SK0=1024, SV0=1024, SW0=1024, SW1=128, SDK0=1024, SDV0=1024,
+    HEADS=8, D=128, PAGE=128, WINDOW=-1, BY_HEAD=True,
+)  # fmt: skip
 # name: (module, kernel, types of its arguments, compile-time arguments)
 KERNELS = {
     "qwen4 store": (
@@ -51,25 +56,36 @@ KERNELS = {
         UNPACK,
         dict(**INKLING2, KEEP=64, GROUPED=False, BLOCK_N=32),
     ),
+    "inkling2 control store": (
+        "kvcache.mxfp8_quant_store_kv",
+        "_mxfp8_quant_store_qkv_kernel",
+        ["*bf16"] * 3
+        + ["*i64", "*fp8e4nv", "*u8"]
+        + ["*fp8e4nv"] * 2
+        + ["*u8"] * 2
+        + ["i64"] * 6,
+        dict(
+            cache_stride=1024,
+            sf_stride=4096,
+            INTERLEAVED=True,
+            NQ=0,
+            NKV=8,
+            D=128,
+            PAGE=128,
+            BY_HEAD=True,
+        ),
+    ),
     "inkling2 control unpack": (
         "kvcache.mxfp8_dequant_paged",
         "_dequant_pages",
-        ["*i32"] * 4 + ["*bf16"] * 2 + ["*i32"] * 3 + ["i64"],
-        dict(
-            SK0=1024,
-            SV0=1024,
-            SW0=1024,
-            SW1=128,
-            SDK0=1024,
-            SDV0=1024,
-            HEADS=8,
-            D=128,
-            PAGE=128,
-            WINDOW=-1,
-            BLOCK=32,
-            WORDS=True,
-            BY_HEAD=False,
-        ),
+        ["*fp8e4nv"] * 2 + ["*i32"] * 2 + CONTROL_UNPACK,
+        dict(**CONTROL, BLOCK=64, WORDS=False),
+    ),
+    "inkling2 control matched unpack": (
+        "kvcache.mxfp8_dequant_paged",
+        "_dequant_pages",
+        ["*i32"] * 4 + CONTROL_UNPACK,
+        dict(**CONTROL, BLOCK=32, WORDS=True),
     ),
 }
 

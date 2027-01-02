@@ -1,7 +1,7 @@
 """Milliseconds of one Inkling 2 layer's cache reads, native's MXFP8 rows against pruned ones
 (256 of 512): unpacking into prefill's BF16 workspace, and decode. Shapes are those of a LongSWE
-replay. Native's rows are also unpacked with the pruned unpacker's general speed-ups (`matched`),
-and with those from pages that hold one head after another, as pruned pages do. Keys and values are
+replay. The control is native's rows with everything of Mustafar's that isn't pruning: pages that
+hold one head after another, and both ways to unpack them (`matched`). Keys and values are
 different tensors: one tensor for both would halve the memory traffic.
 
 Author: Winston Cai.
@@ -18,6 +18,7 @@ from sglang.kernels.ops.attention.inkling2_pruned_decode_sm90 import (
 )
 from sglang.kernels.ops.kvcache import inkling2_pruned_rows as inkling2
 from sglang.kernels.ops.kvcache.mxfp8_dequant_paged import mxfp8_dequant_paged
+from sglang.kernels.ops.kvcache.mxfp8_quant_store_kv import quant_store_kv_mxfp8
 
 CHUNK = 1 << 18
 
@@ -60,26 +61,37 @@ def bench_inkling2():
         slots, kv_heads, dim, inkling2.vector_bytes(64), inkling2.store_pruned_vectors
     )
     loc = torch.arange(1, 8193)
-    print(
-        f"inkling2 store 8192 tokens | pruned {timed(lambda: inkling2.store_pruned_vectors(x[:8192], loc, pruned[0]))}"
-    )
     scales = [
         torch.randint(124, 129, (slots // page, kv_heads, 32, 4, 4), dtype=torch.uint8)
         for _ in range(2)
     ]
+    native, control = (
+        timed(
+            lambda: quant_store_kv_mxfp8(
+                x[:8192], x[:8192], loc, *full, *scales, by_head=by_head
+            )
+        )
+        for by_head in (False, True)
+    )
+    print(
+        f"inkling2 store 8192 tokens, keys and values | native {native}, control {control}"
+    )
+    print(
+        f"inkling2 store 8192 tokens, keys only | pruned {timed(lambda: inkling2.store_pruned_vectors(x[:8192], loc, pruned[0]))}"
+    )
     table = (1 + torch.randperm(batch * pages)).view(batch, pages).int()
     lengths = torch.full((batch,), length, dtype=torch.int32)
     space = [torch.zeros(slots, kv_heads, dim, dtype=torch.bfloat16) for _ in range(2)]
     for count in (1, 2, 4):
         cu_q = torch.arange(count + 1, dtype=torch.int32) * 1024
         case = (table[:count], lengths[:count], cu_q)
-        native, matched, by_head = (
+        native, control, control_matched = (
             timed(
                 lambda: mxfp8_dequant_paged(
                     *full, *scales, *space, *case, matched=matched, by_head=by_head
                 )
             )
-            for matched, by_head in ((False, False), (True, False), (True, True))
+            for matched, by_head in ((False, False), (False, True), (True, True))
         )
         ours = timed(
             lambda: inkling2.unpack_pruned_pages(
@@ -88,23 +100,27 @@ def bench_inkling2():
         )
         print(
             f"inkling2 unpack {count} x {length} | native {native}, "
-            f"matched {matched}, matched with pages by head {by_head}, pruned {ours}"
+            f"control {control} or {control_matched} matched, pruned {ours}"
         )
     q = torch.randn(batch, kv_heads * group, dim).bfloat16()
     bias = torch.randn(batch, kv_heads * group, 1024).bfloat16()
     k, v, kept_k, kept_v = (
         y.view(-1, page, kv_heads, y.shape[-1]) for y in (*full, *pruned)
     )
-    native = timed(
-        lambda: mxfp8_decode_partials(
-            q, k, v, table, lengths, bias, 0.09, k_scale=scales[0], v_scale=scales[1]
+    both = dict(k_scale=scales[0], v_scale=scales[1])
+    native, control = (
+        timed(
+            lambda: mxfp8_decode_partials(
+                q, k, v, table, lengths, bias, 0.09, **both, by_head=by_head
+            )
         )
+        for by_head in (False, True)
     )
     ours = timed(
         lambda: pruned_decode_partials(q, kept_k, kept_v, table, lengths, bias, 0.09)
     )
     print(
-        f"inkling2 decode {batch} x {length} | native's rows, same reader {native}, pruned {ours}"
+        f"inkling2 decode {batch} x {length} | same reader {native}, control {control}, pruned {ours}"
     )
 
 

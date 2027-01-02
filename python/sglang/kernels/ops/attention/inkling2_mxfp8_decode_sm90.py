@@ -24,17 +24,23 @@ logger = logging.getLogger(__name__)
 
 
 @cache_once
-def _module(kv_heads: int, group: int):
+def _module(kv_heads: int, group: int, by_head: bool):
     logger.info("Decoding native's MXFP8 cache with the control reader")
     return load_jit(
         "inkling2_mxfp8_decode_sm90",
         str(kv_heads),
         str(group),
+        str(int(by_head)),
         cuda_files=[
             "inkling2/pruned_decode_sm90.cuh",
             "inkling2/mxfp8_decode_sm90.cuh",
         ],
-        cuda_wrappers=[("run", f"inkling2_mxfp8_decode::run<{kv_heads}, {group}>")],
+        cuda_wrappers=[
+            (
+                "run",
+                f"inkling2_mxfp8_decode::run<{kv_heads}, {group}, {str(by_head).lower()}>",
+            )
+        ],
     )
 
 
@@ -49,8 +55,10 @@ def mxfp8_decode_partials(
     *,
     k_scale: torch.Tensor,
     v_scale: torch.Tensor,
+    by_head: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """``decode_partials`` for one query per sequence, no window and an MXFP8 cache."""
+    """``decode_partials`` for one query per sequence, no window and an MXFP8 cache. `by_head`:
+    its pages hold the codes of one head after another (``HeadMajorMXFP8KVPool``)."""
     batch, heads, dim = q.shape
     _, page_size, kv_heads, _ = k_cache.shape
     group = heads // kv_heads
@@ -67,7 +75,7 @@ def mxfp8_decode_partials(
     m = torch.empty(shape, dtype=torch.float32, device=q.device)
     l = torch.empty_like(m)
     words = (mxfp8_scale_words(x, dim) for x in (k_scale, v_scale))
-    _module(kv_heads, group).run(
+    _module(kv_heads, group, by_head).run(
         q, k_cache, v_cache, *words, page_table, lengths, rel_bias, o, m, l,
         softmax_scale,
     )  # fmt: skip

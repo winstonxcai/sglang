@@ -30,6 +30,7 @@ def _mxfp8_quant_store_qkv_kernel(
     NKV: tl.constexpr,
     D: tl.constexpr,
     PAGE: tl.constexpr,
+    BY_HEAD: tl.constexpr,
 ):
     t = tl.program_id(0)
     r = tl.program_id(1)
@@ -68,7 +69,11 @@ def _mxfp8_quant_store_qkv_kernel(
             h = r - NQ - NKV
             cache = vc_ptr
             sfb = sfv_ptr
-        tl.store(cache + myloc * cache_stride + h * D + off2, xq)
+        if BY_HEAD:
+            row = ((myloc // PAGE) * NKV + h) * PAGE + myloc % PAGE
+            tl.store(cache + row * D + off2, xq)
+        else:
+            tl.store(cache + myloc * cache_stride + h * D + off2, xq)
         if INTERLEAVED:
             # BlockScaledBasicChunk byte layout (see mxfp8_interleave_sf.py):
             # a page block is (NKV, 32, PAGE//32, SF) bytes.
@@ -92,9 +97,12 @@ def quant_store_kv_mxfp8(
     sfk: torch.Tensor,
     sfv: torch.Tensor,
     page_size: int = 128,
+    by_head: bool = False,
 ) -> None:
     """One kernel quantizes bf16 K/V rows, scatters the fp8 payload into the paged
-    cache at `loc`, and writes interleaved or token-major UE8M0 scale rows."""
+    cache at `loc`, and writes interleaved or token-major UE8M0 scale rows.
+    `by_head` stores a page's codes one head after another instead of one token
+    after another (`HeadMajorMXFP8KVPool`); the scales stay where they are."""
     T, NKV, D = k.shape
     interleaved = sfk.ndim == 5
     assert D % 32 == 0 and (not interleaved or page_size % 32 == 0)
@@ -102,6 +110,7 @@ def quant_store_kv_mxfp8(
     assert k_cache.stride(0) == v_cache.stride(0) and sfk.stride(0) == sfv.stride(0)
     assert k_cache.stride(1) == v_cache.stride(1) == D
     assert k_cache.stride(2) == v_cache.stride(2) == 1
+    assert not by_head or (k_cache.is_contiguous() and v_cache.is_contiguous())
     if T == 0:
         return
     _mxfp8_quant_store_qkv_kernel[(T, 2 * NKV)](
@@ -128,4 +137,5 @@ def quant_store_kv_mxfp8(
         NKV=NKV,
         D=D,
         PAGE=page_size,
+        BY_HEAD=by_head,
     )

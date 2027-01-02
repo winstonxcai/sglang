@@ -57,7 +57,11 @@ from sglang.srt.mem_cache.layout.paged_view import paged_kv_view, paged_view
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.remnant.inkling2 import PrunedKVLayer, PrunedVectorKVPool
+from sglang.srt.remnant.inkling2 import (
+    HeadMajorMXFP8KVPool,
+    PrunedKVLayer,
+    PrunedVectorKVPool,
+)
 from sglang.srt.runtime_context import (
     get_exec,
     get_memory,
@@ -635,8 +639,13 @@ class FlashAttentionBackend(AttentionBackend):
         pruned_layer = self._pruned_kv_layer(layer)
         if pruned_layer is not None:
             return {"pruned": True, "grouped": pruned_layer.grouped}
-        k_scale, v_scale = self.kv_layers.read(layer.layer_id).kv_scales()
-        return {"k_scale": k_scale, "v_scale": v_scale}
+        kv_layer = self.kv_layers.read(layer.layer_id)
+        k_scale, v_scale = kv_layer.kv_scales()
+        return {
+            "k_scale": k_scale,
+            "v_scale": v_scale,
+            "by_head": isinstance(kv_layer.view, HeadMajorMXFP8KVPool),
+        }
 
     def _mxfp8_bf16_kv_cache(
         self, *, layer, page_table, cache_seqlens, cu_seqlens_q, window_left
@@ -674,6 +683,7 @@ class FlashAttentionBackend(AttentionBackend):
                 seqlens=cache_seqlens,
                 cu_seqlens_q=cu_seqlens_q,
                 window_left=window_left,
+                by_head=isinstance(kv_layer.view, HeadMajorMXFP8KVPool),
             )
         return (
             paged_kv_view(
