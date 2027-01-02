@@ -51,6 +51,25 @@ KERNELS = {
         UNPACK,
         dict(**INKLING2, KEEP=64, GROUPED=False, BLOCK_N=32),
     ),
+    "inkling2 control unpack": (
+        "kvcache.mxfp8_dequant_paged",
+        "_dequant_pages",
+        ["*i32"] * 4 + ["*bf16"] * 2 + ["*i32"] * 3 + ["i64"],
+        dict(
+            SK0=1024,
+            SV0=1024,
+            SW0=1024,
+            SW1=128,
+            SDK0=1024,
+            SDV0=1024,
+            HEADS=8,
+            D=128,
+            PAGE=128,
+            WINDOW=-1,
+            BLOCK=32,
+            WORDS=True,
+        ),
+    ),
 }
 
 

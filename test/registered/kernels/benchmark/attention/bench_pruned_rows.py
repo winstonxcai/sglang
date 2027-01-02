@@ -1,6 +1,8 @@
 """Milliseconds of one Inkling 2 layer's cache reads, native's MXFP8 rows against pruned ones
 (256 of 512): unpacking into prefill's BF16 workspace, and decode. Shapes are those of a LongSWE
-replay. Keys and values are different tensors: one tensor for both would halve the memory traffic.
+replay. Native's rows are also unpacked with the pruned unpacker's general speed-ups (`matched`),
+and with those from pages that hold one head after another, as pruned pages do. Keys and values are
+different tensors: one tensor for both would halve the memory traffic.
 
 Author: Winston Cai.
 """
@@ -70,9 +72,30 @@ def bench_inkling2():
     space = [torch.zeros(slots, kv_heads, dim, dtype=torch.bfloat16) for _ in range(2)]
     for count in (1, 4):
         cu_q = torch.arange(count + 1, dtype=torch.int32) * 1024
-        native = timed(
+        case = (table[:count], lengths[:count], cu_q)
+        native, matched = (
+            timed(
+                lambda: mxfp8_dequant_paged(
+                    *full, *scales, *space, *case, matched=matched
+                )
+            )
+            for matched in (False, True)
+        )
+        # One page per head, and one request per head to read it.
+        by_head = (
+            (table[:count, None] * kv_heads + torch.arange(kv_heads)[:, None])
+            .flatten(0, 1)
+            .int(),
+            lengths[:count].repeat_interleave(kv_heads),
+            torch.arange(count * kv_heads + 1, dtype=torch.int32) * 1024,
+        )
+        head_pages = timed(
             lambda: mxfp8_dequant_paged(
-                *full, *scales, *space, table[:count], lengths[:count], cu_q
+                *(x.view(-1, 1, dim) for x in full),
+                *(x.view(-1, 1, 32, 4, 4) for x in scales),
+                *(x.view(-1, 1, dim) for x in space),
+                *by_head,
+                matched=True,
             )
         )
         ours = timed(
@@ -80,7 +103,10 @@ def bench_inkling2():
                 *pruned, *space, table[:count], lengths[:count], page_size=page
             )
         )
-        print(f"inkling2 unpack {count} x {length} | native {native}, pruned {ours}")
+        print(
+            f"inkling2 unpack {count} x {length} | native {native}, "
+            f"matched {matched}, matched with pages by head {head_pages}, pruned {ours}"
+        )
     q = torch.randn(batch, kv_heads * group, dim).bfloat16()
     bias = torch.randn(batch, kv_heads * group, 1024).bfloat16()
     k, v, kept_k, kept_v = (
