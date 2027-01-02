@@ -45,7 +45,7 @@ Tests: `python -m pytest test/registered/kernels/ops/attention/qsa/test_qsa_prun
 
 The same flags cover Inkling 2 Mini on SM90 GPUs. A looped layer keeps separate rows for each pass, so Mini has 8 full-attention cache layers: 5, 11, 17, 23, 29, 35, 41 and 47. A key or value of one KV head has 128 values and keeps a quarter of the count, for example 64 at 256 survivors.
 
-- `--kv-cache-format mustafar`: the largest magnitudes, with `--kv-cache-survivors` as above.
+- `--kv-cache-format mustafar`: the largest magnitudes of each group of 16 values, spread evenly over the vector, with `--kv-cache-survivors` as above. Every group keeps the same number, so a reader finds them without counting.
 - `--kv-cache-format attune`: each key and value is rotated into a trained basis first, one per cache layer, KV head, and key or value. The profile sets how many values each layer keeps. It needs `--kv-cache-mask-profile` and `--kv-cache-mask-profile-sha256`. No profile has been trained for these models yet.
 
 | Full-attention cache of Mini, per token | Bytes |

@@ -64,7 +64,8 @@ __device__ __forceinline__ float relative(int e, int top) {
   return __int_as_float(max(127 + e - top, 0) << 23);
 }
 
-template <int KV_HEADS, int GROUP>
+/// `BY_HEAD`: a page holds the codes of one head after another, as a pruned page does.
+template <int KV_HEADS, int GROUP, bool BY_HEAD>
 __global__ void __launch_bounds__(32) decode_kernel(
     __nv_bfloat16 const* __restrict__ q,
     uint8_t const* __restrict__ keys,
@@ -135,14 +136,16 @@ __global__ void __launch_bounds__(32) decode_kernel(
 
   auto const page_of = [&](int tile) { return static_cast<int64_t>(page_table[b * sp + tile / (kPage / kTile)]); };
   auto const fetch_tile = [&](int tile, int64_t page) {
-    // A page's slots each hold all heads. Its scales are 32 rows of the words of slots i, i + 32, i + 64, i + 96.
+    // Otherwise a page's slots each hold all heads. Its scales are 32 rows of the words of slots i, i + 32, i + 64, i + 96.
     int const part = tile % (kPage / kTile), chunks = kDim / 16;
-    int64_t const at = ((page * kPage + part * kTile) * KV_HEADS + kv_head) * kDim;
+    int64_t const at = BY_HEAD ? ((page * KV_HEADS + kv_head) * kPage + part * kTile) * kDim
+                               : ((page * kPage + part * kTile) * KV_HEADS + kv_head) * kDim;
+    constexpr int kRowStride = BY_HEAD ? kDim : KV_HEADS * kDim;
     int64_t const scale_at = (page * KV_HEADS + kv_head) * kPage + lane * (kPage / kTile) + part;
 #pragma unroll
     for (int i = 0; i < chunks; ++i) {
       int const row = (lane + i * kTile) / chunks, chunk = lane % chunks;
-      int64_t const from = at + row * (KV_HEADS * kDim) + chunk * 16;
+      int64_t const from = at + row * kRowStride + chunk * 16;
       copy_async<16>(s.rows[tile & 1][0] + row * kRowWords + chunk * 4, keys + from);
       copy_async<16>(s.rows[tile & 1][1] + row * kRowWords + chunk * 4, values + from);
     }
@@ -327,7 +330,7 @@ __global__ void __launch_bounds__(32) decode_kernel(
 
 // End of the kernel.
 
-template <int KV_HEADS, int GROUP>
+template <int KV_HEADS, int GROUP, bool BY_HEAD>
 void run(
     tvm::ffi::TensorView q,
     tvm::ffi::TensorView keys,
@@ -344,7 +347,7 @@ void run(
   int const batch = lengths.size(0), splits = o_partial.size(0);
   host::LaunchKernel(batch * KV_HEADS * splits, 32, q.device())
       .enable_pdl(true)(
-          decode_kernel<KV_HEADS, GROUP>,
+          decode_kernel<KV_HEADS, GROUP, BY_HEAD>,
           static_cast<__nv_bfloat16 const*>(q.data_ptr()),
           static_cast<uint8_t const*>(keys.data_ptr()),
           static_cast<uint8_t const*>(values.data_ptr()),

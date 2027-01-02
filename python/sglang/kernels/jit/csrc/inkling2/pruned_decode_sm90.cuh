@@ -6,6 +6,8 @@
 // SM90 has no 8-bit float products: its e4m3 instructions widen both sides to F16 first. So the codes,
 // once back in their places, are widened here, and meet F16 queries and weights, which are more exact.
 //
+// Rows are GROUPED (pruned_groups_sm90.cuh) or, in a trained rotation, keep their largest values wherever they are.
+//
 // One block is one warp and one split. It takes 32 keys at a time and needs no other warp:
 //   1. cp.async brings the 32 rows of keys and of values to shared memory, one tile ahead.
 //   2. Each lane reads the codes that its own fragments of the products need, four dimensions at a time and
@@ -15,6 +17,8 @@
 //      which row or summed place is free, and key_of() chooses it so that lanes meet in few memory banks.
 
 #pragma once
+
+#include "pruned_groups_sm90.cuh"
 
 #include <sgl_kernel/utils.cuh>
 
@@ -34,6 +38,12 @@ constexpr float kLog2E = 1.4426950408889634f;
 /// Key x of the four that lanes of row r score, and that share a word of weights.
 __device__ __forceinline__ constexpr int key_of(int r, int x) {
   return r % 4 + 4 * x + r / 4 * 16;
+}
+
+/// Where stored coordinate `i` stands in the vector itself.
+template <bool GROUPED>
+__device__ __forceinline__ constexpr int place_of(int i) {
+  return GROUPED ? pruned_groups::place_of<kDim>(i) : i;
 }
 
 template <int KEEP>
@@ -167,7 +177,7 @@ expand(Shared<KEEP> const& s, uint32_t const* rows, int const (&t)[ROWS], int ha
 }
 
 /// GROUP query heads share a KV head.
-template <int KEEP, int KV_HEADS, int GROUP>
+template <int KEEP, int KV_HEADS, int GROUP, bool GROUPED>
 __global__ void __launch_bounds__(32) decode_kernel(
     __nv_bfloat16 const* __restrict__ q,
     uint8_t const* __restrict__ keys,
@@ -190,6 +200,8 @@ __global__ void __launch_bounds__(32) decode_kernel(
   static_assert(kTile == 32 && KEEP % 16 == 0 && KEEP < kDim && GROUP <= 4);
   constexpr int kRow = kBitmapBytes + KEEP;
   constexpr uint32_t kAll = 0xFFFFFFFF;
+  // A group's codes are then one aligned 8-byte load, from a place that needs no count.
+  constexpr bool kFixed = GROUPED && KEEP == kDim / 2;
   __shared__ __align__(16) Shared<KEEP> s;
 
   int const lane = threadIdx.x;
@@ -217,10 +229,10 @@ __global__ void __launch_bounds__(32) decode_kernel(
   {
     float x[32] = {};
     if (r % 2 == 0 && r / 2 < GROUP) {
-      __nv_bfloat16 const* from = q + b * sq0 + (kv_head * GROUP + r / 2) * sq1 + 32 * c;
+      __nv_bfloat16 const* from = q + b * sq0 + (kv_head * GROUP + r / 2) * sq1;
 #pragma unroll
       for (int i = 0; i < 32; ++i)
-        x[i] = __bfloat162float(from[i]);
+        x[i] = __bfloat162float(from[place_of<GROUPED>(32 * c + i)]);
     }
     float top = 0.0f;
 #pragma unroll
@@ -265,13 +277,26 @@ __global__ void __launch_bounds__(32) decode_kernel(
 
     // Keys. Row r + 8 x is key key_of(r, x), so that lane (r, c) gets the scores of query c for those keys.
     uint32_t const* rows = s.rows[tile & 1][0];
-    write_header(s, rows, lane);
-    __syncwarp();
+    if constexpr (!kFixed) {
+      write_header(s, rows, lane);
+      __syncwarp();
+    }
     float score[4];
     {
-      int const mine[4] = {key_of(r, 0), key_of(r, 1), key_of(r, 2), key_of(r, 3)};
       uint32_t a[4][8];
-      expand<KEEP, 4, 2>(s, rows, mine, 2 * c, a);
+      if constexpr (kFixed) {
+#pragma unroll
+        for (int x = 0; x < 4; ++x) {
+          uint32_t const* row = rows + Shared<KEEP>::row_at(key_of(r, x));
+          uint4 const codes = *reinterpret_cast<uint4 const*>(row + kBitmapBytes / 4 + 4 * c);
+          uint32_t const words[4] = {codes.x, codes.y, codes.z, codes.w};
+          pruned_groups::expand_group<8, 0>(s.table, row[c], words, a[x]);
+          pruned_groups::expand_group<8, 1>(s.table, row[c], words, a[x] + 4);
+        }
+      } else {
+        int const mine[4] = {key_of(r, 0), key_of(r, 1), key_of(r, 2), key_of(r, 3)};
+        expand<KEEP, 4, 2>(s, rows, mine, 2 * c, a);
+      }
 #pragma unroll
       for (int x = 0; x < 4; x += 2) {
         float d[2] = {};
@@ -324,40 +349,56 @@ __global__ void __launch_bounds__(32) decode_kernel(
     // Values. Summed places [4 g, 4 g + 4) are the keys key_of(g, 0..3), as in the weights. Lane (r, c) reads
     // dimensions [16 r, 16 r + 16) for the groups c and c + 4, and gets them of query c's output.
     rows = s.rows[tile & 1][1];
-    write_header(s, rows, lane);
+    if constexpr (!kFixed) write_header(s, rows, lane);
     __syncwarp();
-    uint32_t a[2][16];  // [group][dimension], four keys to a word
+    uint32_t a[2][8][2];  // [group][two coordinates][two keys]: a code of each key for the one, then for the other
     uint32_t wb[2][2];
 #pragma unroll
     for (int g = 0; g < 2; ++g) {
-      int const mine[4] = {key_of(c + 4 * g, 0), key_of(c + 4 * g, 1), key_of(c + 4 * g, 2), key_of(c + 4 * g, 3)};
       uint2 const pair = r % 2 == 0 ? s.weight[r / 2][c + 4 * g] : make_uint2(0, 0);
       wb[g][0] = pair.x;
       wb[g][1] = pair.y;
       uint32_t w[4][4];
-      expand<KEEP, 4, 1>(s, rows, mine, r, w);
+      if constexpr (kFixed) {
+#pragma unroll
+        for (int x = 0; x < 4; ++x) {
+          uint32_t const* row = rows + Shared<KEEP>::row_at(key_of(c + 4 * g, x));
+          uint2 const codes = *reinterpret_cast<uint2 const*>(row + kBitmapBytes / 4 + 2 * r);
+          uint32_t const words[2] = {codes.x, codes.y};
+          pruned_groups::expand_group<8, 0>(s.table, reinterpret_cast<uint16_t const*>(row)[r], words, w[x]);
+        }
+      } else {
+        int const mine[4] = {key_of(c + 4 * g, 0), key_of(c + 4 * g, 1), key_of(c + 4 * g, 2), key_of(c + 4 * g, 3)};
+        expand<KEEP, 4, 1>(s, rows, mine, r, w);
+      }
 #pragma unroll
       for (int n = 0; n < 4; ++n) {
-        uint32_t const low01 = __byte_perm(w[0][n], w[1][n], 0x5140), low23 = __byte_perm(w[2][n], w[3][n], 0x5140);
-        uint32_t const high01 = __byte_perm(w[0][n], w[1][n], 0x7362), high23 = __byte_perm(w[2][n], w[3][n], 0x7362);
-        a[g][4 * n] = __byte_perm(low01, low23, 0x5410);
-        a[g][4 * n + 1] = __byte_perm(low01, low23, 0x7632);
-        a[g][4 * n + 2] = __byte_perm(high01, high23, 0x5410);
-        a[g][4 * n + 3] = __byte_perm(high01, high23, 0x7632);
+#pragma unroll
+        for (int x = 0; x < 2; ++x) {
+          a[g][2 * n][x] = __byte_perm(w[2 * x][n], w[2 * x + 1][n], 0x5140);
+          a[g][2 * n + 1][x] = __byte_perm(w[2 * x][n], w[2 * x + 1][n], 0x7362);
+        }
       }
     }
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      float d[2] = {};
+    for (int i = 0; i < 4; ++i) {
+      float d[2][2] = {};  // [of the two coordinates]
 #pragma unroll
       for (int g = 0; g < 2; ++g) {
-        uint32_t wide[2][2];
-        widen(a[g][i], wide[0][0], wide[0][1]);
-        widen(a[g][i + 8], wide[1][0], wide[1][1]);
-        mma(d, wide, wb[g]);
+        uint32_t wide[2][2][2];
+#pragma unroll
+        for (int x = 0; x < 2; ++x) {
+          widen(a[g][i][x], wide[0][0][x], wide[1][0][x]);
+          widen(a[g][i + 4][x], wide[0][1][x], wide[1][1][x]);
+        }
+        mma(d[0], wide[0], wb[g]);
+        mma(d[1], wide[1], wb[g]);
       }
-      acc[i] = acc[i] * keep + d[0] * take;
-      acc[i + 8] = acc[i + 8] * keep + d[1] * take;
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        acc[2 * i + j] = acc[2 * i + j] * keep + d[j][0] * take;
+        acc[2 * i + j + 8] = acc[2 * i + j + 8] * keep + d[j][1] * take;
+      }
     }
     __syncwarp();
   }
@@ -368,14 +409,14 @@ __global__ void __launch_bounds__(32) decode_kernel(
       m_partial[stat] = m;
       l_partial[stat] = l;
     }
-    float4* out = reinterpret_cast<float4*>(o_partial + stat * kDim + 16 * r);
+    float* out = o_partial + stat * kDim;
 #pragma unroll
-    for (int i = 0; i < 4; ++i)
-      out[i] = make_float4(acc[4 * i], acc[4 * i + 1], acc[4 * i + 2], acc[4 * i + 3]);
+    for (int i = 0; i < 16; ++i)
+      out[place_of<GROUPED>(16 * r + i)] = acc[i];
   }
 }
 
-template <int KEEP, int KV_HEADS, int GROUP>
+template <int KEEP, int KV_HEADS, int GROUP, bool GROUPED>
 void run(
     tvm::ffi::TensorView q,
     tvm::ffi::TensorView keys,
@@ -390,7 +431,7 @@ void run(
   int const batch = lengths.size(0), splits = o_partial.size(0);
   host::LaunchKernel(batch * KV_HEADS * splits, 32, q.device())
       .enable_pdl(true)(
-          decode_kernel<KEEP, KV_HEADS, GROUP>,
+          decode_kernel<KEEP, KV_HEADS, GROUP, GROUPED>,
           static_cast<__nv_bfloat16 const*>(q.data_ptr()),
           static_cast<uint8_t const*>(keys.data_ptr()),
           static_cast<uint8_t const*>(values.data_ptr()),

@@ -31,7 +31,8 @@ def _merge(o, m, l):
 
 @pytest.mark.parametrize("lengths", [[1], [2900, 1537, 130, 128, 1], [70000, 9000]])
 @pytest.mark.parametrize("magnitude", [1e-3, 1.0, 200.0])  # of the queries
-def test_matches_native(lengths, magnitude):
+@pytest.mark.parametrize("by_head", [False, True])  # the order of a page's codes
+def test_matches_native(lengths, magnitude, by_head):
     gen = torch.Generator("cuda").manual_seed(len(lengths))
     cuda = dict(device="cuda", generator=gen)
     pages = [-(-n // PAGE) for n in lengths]
@@ -54,11 +55,13 @@ def test_matches_native(lengths, magnitude):
     q = (torch.randn(len(lengths), heads, 128, **cuda) * magnitude).bfloat16()
     bias = torch.randn(len(lengths), heads, EXTENT, **cuda).bfloat16()
     used = torch.tensor(lengths, dtype=torch.int32, device="cuda")
-    args = (q, *rows, table, used, bias, 0.09 / magnitude)
-    got, want = (
-        _merge(*read(*args, k_scale=scales[0], v_scale=scales[1]))
-        for read in (mxfp8_decode_partials, decode_partials)
-    )
+    ours = rows
+    if by_head:
+        ours = [x.transpose(1, 2).contiguous().view_as(x) for x in rows]
+    args = (table, used, bias, 0.09 / magnitude)
+    scales = dict(k_scale=scales[0], v_scale=scales[1])
+    got = _merge(*mxfp8_decode_partials(q, *ours, *args, **scales, by_head=by_head))
+    want = _merge(*decode_partials(q, *rows, *args, **scales))
     assert want.isfinite().all()
     # Both read the cache exactly; native rounds its weights to BF16, the control to F16.
     error = (got - want).norm(dim=-1) / want.norm(dim=-1)

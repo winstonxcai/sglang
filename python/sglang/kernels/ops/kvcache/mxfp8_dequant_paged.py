@@ -64,6 +64,7 @@ def _dequant_pages(
     PAGE: tl.constexpr,
     WINDOW: tl.constexpr,
     BLOCK: tl.constexpr,
+    BY_HEAD: tl.constexpr,
 ):
     b = tl.program_id(0) // HEADS
     h = tl.program_id(0) % HEADS
@@ -82,10 +83,18 @@ def _dequant_pages(
         for sub in tl.static_range(PAGE // BLOCK):
             slot = sub * BLOCK + tl.arange(0, BLOCK)
             row = (page * PAGE + slot)[:, None]
-            k = tl.load(K + row * SK0 + h * D + d[None, :])
+            if BY_HEAD:
+                k_at = ((page * HEADS + h) * PAGE + slot) * D
+            else:
+                k_at = (page * PAGE + slot) * SK0 + h * D
+            k = tl.load(K + k_at[:, None] + d[None, :])
             k = mxfp8_dequant_rows(k, k_words, slot, slot < PAGE, D)
             tl.store(DK + row * SDK0 + h * D + d[None, :], k)
-            v = tl.load(V + row * SV0 + h * D + d[None, :])
+            if BY_HEAD:
+                v_at = ((page * HEADS + h) * PAGE + slot) * D
+            else:
+                v_at = (page * PAGE + slot) * SV0 + h * D
+            v = tl.load(V + v_at[:, None] + d[None, :])
             v = mxfp8_dequant_rows(v, v_words, slot, slot < PAGE, D)
             tl.store(DV + row * SDV0 + h * D + d[None, :], v)
 
@@ -102,13 +111,16 @@ def mxfp8_dequant_paged(
     cu_seqlens_q: torch.Tensor,
     *,
     window_left: int = -1,
+    by_head: bool = False,
 ) -> None:
     """Dequantize every page a paged attention call reads into k_out/v_out at the
     same slots; whole pages, past a sequence's end included. k/v_cache e4m3 and
     k/v_out BF16, (slots, heads, 128); k/v_scale the pool's interleaved scales;
     page_table (batch, pages), 128-token pages; seqlens (batch,) keys;
     cu_seqlens_q (batch + 1,). window_left >= 0 skips pages wholly before every
-    query's window. The grid depends only on shapes, so CUDA graphs capture it."""
+    query's window. `by_head` pages hold the codes of one head after another
+    (`HeadMajorMXFP8KVPool`); the outputs do not. The grid depends only on shapes, so
+    CUDA graphs capture it."""
     slots, heads, head_dim = k_cache.shape
     assert k_cache.dtype == v_cache.dtype == torch.float8_e4m3fn
     assert k_out.dtype == v_out.dtype == torch.bfloat16
@@ -122,6 +134,8 @@ def mxfp8_dequant_paged(
     batch = seqlens.shape[0]
     if batch == 0:
         return
+    if by_head:
+        assert k_cache.is_contiguous() and v_cache.is_contiguous()
     sms = torch.cuda.get_device_properties(k_cache.device).multi_processor_count
     pages = max(1, min(page_table.shape[1], triton.cdiv(4 * sms, batch * heads)))
     _dequant_pages[(batch * heads, pages)](
@@ -146,5 +160,6 @@ def mxfp8_dequant_paged(
         MXFP8_PAGE,
         window_left,
         64,
+        by_head,
         num_warps=4,
     )

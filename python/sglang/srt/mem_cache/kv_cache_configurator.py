@@ -3042,6 +3042,13 @@ class KVCacheConfigurator:
                 layer_ids=self.layer_info.full_attention_layer_ids,
                 kv_heads=self.model_config.get_total_num_kv_heads(),
             )
+        elif self.kv_cache_dtype_str == "mxfp8" and get_platform().is_sm90:
+            from sglang.kernels.ops.attention import inkling2_mxfp8_decode_sm90
+
+            if inkling2_mxfp8_decode_sm90.ENABLED:
+                from sglang.srt.remnant.inkling2 import HeadMajorMXFP8KVPool
+
+                kwargs["full_kv_pool_class"] = HeadMajorMXFP8KVPool
         swa_pool_class = (
             MHATokenToKVPoolMXFP8
             if self.kv_cache_dtype_str == "mxfp8"
