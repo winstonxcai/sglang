@@ -30,7 +30,6 @@ from triton.runtime.interpreter import TensorHandle
 
 from sglang.kernels.ops.attention import inkling2_mxfp8_decode_sm90 as mxfp8_decode
 from sglang.kernels.ops.attention import inkling2_pruned_decode_sm90 as pruned_decode
-from sglang.kernels.ops.kvcache import mxfp8_dequant_paged
 from sglang.kernels.ops.kvcache.inkling2_pruned_rows import (
     BITMAP_BYTES,
     HEAD_DIM,
@@ -390,7 +389,6 @@ class _Server:
             fields.update(kv_cache_survivors=256)
         else:
             monkeypatch.setattr(mxfp8_decode, "ENABLED", True)
-            monkeypatch.setattr(mxfp8_dequant_paged, "MATCHED", True)
         self.kv_cache_format = kv_cache_format
         full_kv_pool_class = HeadMajorMXFP8KVPool
         if kv_cache_format != "baseline":

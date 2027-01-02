@@ -3,16 +3,7 @@
 The pool stores a 128-token page's scales for one head as 128 32-bit words; slot
 t's word is (t % 32) * 4 + t // 32 and its byte j scales elements 32j..32j+31
 (store_sf_interleaved). A UE8M0 byte e is 2 ** (e - 127), with e = 255 NaN.
-
-``MATCHED`` is a control, off by default and set by the same variable as the decode control
-(``inkling2_mxfp8_decode_sm90``): native's rows then get everything in the pruned cache's
-unpacker (``inkling2_pruned_rows``) that has nothing to do with pruning. The layout of the pages
-is the pool's part (``HeadMajorMXFP8KVPool``). It serves batches above ``NATIVE_BATCH`` requests
-only: below, native's own way is faster
-(150k tokens each on an H200: 0.27 against 0.32 ms for one, 1.34 against 1.26 for four).
 """
-
-import os
 
 import torch
 import triton
@@ -20,8 +11,6 @@ import triton.language as tl
 
 MXFP8_PAGE = 128
 _HEAD_DIM = 128
-MATCHED = os.environ.get("SGLANG_INKLING2_MXFP8_CUDA_DECODE") == "1"
-NATIVE_BATCH = 2
 
 
 def mxfp8_scale_words(scale: torch.Tensor, head_dim: int) -> torch.Tensor:
@@ -53,20 +42,6 @@ def mxfp8_dequant_rows(x, Words, slot, mask, D: tl.constexpr):
 
 
 @triton.jit
-def _dequant_words(words, base, Scales, slot, D: tl.constexpr, BLOCK: tl.constexpr):
-    """`mxfp8_dequant_rows` the way `read_vectors` unpacks pruned rows: vectors [BLOCK, D] that
-    start at int32 `base` of `words`, four finite e4m3 codes to a word."""
-    codes = tl.load(words + base[:, None] + tl.arange(0, D // 4)[None, :])
-    # Each code's sign and magnitude where FP32 has them; 2 ** 120 corrects the exponent.
-    bits = codes[:, :, None] << (24 - 8 * tl.arange(0, 4))[None, None, :]
-    x = ((bits >> 4) & -0x78100000).to(tl.float32, bitcast=True) * 2.0**120
-    scales = tl.load(Scales + (slot % 32) * 4 + slot // 32)
-    e = (scales[:, None] >> (tl.arange(0, D // 4) // 8 * 8)[None, :]) & 0xFF
-    x = x * _ue8m0_to_f32(e)[:, :, None]
-    return tl.reshape(x, [BLOCK, D]).to(tl.bfloat16)
-
-
-@triton.jit
 def _dequant_pages(
     K,
     V,
@@ -89,7 +64,6 @@ def _dequant_pages(
     PAGE: tl.constexpr,
     WINDOW: tl.constexpr,
     BLOCK: tl.constexpr,
-    WORDS: tl.constexpr,
     BY_HEAD: tl.constexpr,
 ):
     b = tl.program_id(0) // HEADS
@@ -113,21 +87,15 @@ def _dequant_pages(
                 k_at = ((page * HEADS + h) * PAGE + slot) * D
             else:
                 k_at = (page * PAGE + slot) * SK0 + h * D
-            if WORDS:
-                k = _dequant_words(K, k_at // 4, k_words, slot, D, BLOCK)
-            else:
-                k = tl.load(K + k_at[:, None] + d[None, :])
-                k = mxfp8_dequant_rows(k, k_words, slot, slot < PAGE, D)
+            k = tl.load(K + k_at[:, None] + d[None, :])
+            k = mxfp8_dequant_rows(k, k_words, slot, slot < PAGE, D)
             tl.store(DK + row * SDK0 + h * D + d[None, :], k)
             if BY_HEAD:
                 v_at = ((page * HEADS + h) * PAGE + slot) * D
             else:
                 v_at = (page * PAGE + slot) * SV0 + h * D
-            if WORDS:
-                v = _dequant_words(V, v_at // 4, v_words, slot, D, BLOCK)
-            else:
-                v = tl.load(V + v_at[:, None] + d[None, :])
-                v = mxfp8_dequant_rows(v, v_words, slot, slot < PAGE, D)
+            v = tl.load(V + v_at[:, None] + d[None, :])
+            v = mxfp8_dequant_rows(v, v_words, slot, slot < PAGE, D)
             tl.store(DV + row * SDV0 + h * D + d[None, :], v)
 
 
@@ -143,7 +111,6 @@ def mxfp8_dequant_paged(
     cu_seqlens_q: torch.Tensor,
     *,
     window_left: int = -1,
-    matched: bool | None = None,
     by_head: bool = False,
 ) -> None:
     """Dequantize every page a paged attention call reads into k_out/v_out at the
@@ -151,11 +118,9 @@ def mxfp8_dequant_paged(
     k/v_out BF16, (slots, heads, 128); k/v_scale the pool's interleaved scales;
     page_table (batch, pages), 128-token pages; seqlens (batch,) keys;
     cu_seqlens_q (batch + 1,). window_left >= 0 skips pages wholly before every
-    query's window. `matched` reads the cache as the pruned one is read, by default as
-    `MATCHED` says;
-    its codes must be finite, as the store leaves them. `by_head` pages hold the codes of
-    one head after another (`HeadMajorMXFP8KVPool`); the outputs do not. The grid depends
-    only on shapes, so CUDA graphs capture it."""
+    query's window. `by_head` pages hold the codes of one head after another
+    (`HeadMajorMXFP8KVPool`); the outputs do not. The grid depends only on shapes, so
+    CUDA graphs capture it."""
     slots, heads, head_dim = k_cache.shape
     assert k_cache.dtype == v_cache.dtype == torch.float8_e4m3fn
     assert k_out.dtype == v_out.dtype == torch.bfloat16
@@ -169,17 +134,13 @@ def mxfp8_dequant_paged(
     batch = seqlens.shape[0]
     if batch == 0:
         return
-    if matched is None:
-        matched = MATCHED and batch > NATIVE_BATCH
-    if matched or by_head:
+    if by_head:
         assert k_cache.is_contiguous() and v_cache.is_contiguous()
-    sms = 1
-    if k_cache.is_cuda:
-        sms = torch.cuda.get_device_properties(k_cache.device).multi_processor_count
+    sms = torch.cuda.get_device_properties(k_cache.device).multi_processor_count
     pages = max(1, min(page_table.shape[1], triton.cdiv(4 * sms, batch * heads)))
     _dequant_pages[(batch * heads, pages)](
-        k_cache.view(torch.int32) if matched else k_cache,
-        v_cache.view(torch.int32) if matched else v_cache,
+        k_cache,
+        v_cache,
         k_words,
         v_words,
         k_out,
@@ -198,8 +159,7 @@ def mxfp8_dequant_paged(
         head_dim,
         MXFP8_PAGE,
         window_left,
-        32 if matched else 64,
-        matched,
+        64,
         by_head,
         num_warps=4,
     )

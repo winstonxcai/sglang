@@ -2,6 +2,8 @@
 
 A control, off by default: with ``SGLANG_INKLING2_MXFP8_CUDA_DECODE=1`` native gets every speed-up
 of that reader that has nothing to do with pruning (``mxfp8_decode_sm90.cuh``).
+Its full-attention pages then also hold one KV head after another, as pruned pages do
+(``HeadMajorMXFP8KVPool``).
 
 Author: Winston Cai.
 """

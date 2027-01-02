@@ -79,13 +79,7 @@ KERNELS = {
         "kvcache.mxfp8_dequant_paged",
         "_dequant_pages",
         ["*fp8e4nv"] * 2 + ["*i32"] * 2 + CONTROL_UNPACK,
-        dict(**CONTROL, BLOCK=64, WORDS=False),
-    ),
-    "inkling2 control matched unpack": (
-        "kvcache.mxfp8_dequant_paged",
-        "_dequant_pages",
-        ["*i32"] * 4 + CONTROL_UNPACK,
-        dict(**CONTROL, BLOCK=32, WORDS=True),
+        dict(**CONTROL, BLOCK=64),
     ),
 }
 

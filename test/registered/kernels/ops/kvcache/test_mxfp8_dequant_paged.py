@@ -1,18 +1,12 @@
-"""Both ways of unpacking native's MXFP8 pages to BF16: its own, and the control that reads
-them as pruned rows are read. Without a GPU the control runs in Triton's interpreter.
+"""Native's MXFP8 pages, with their codes token by token or head by head: store and unpack.
 
 Author: Winston Cai.
 """
 
-import os
 import sys
 
 import pytest
 import torch
-
-GPU = torch.cuda.is_available()
-if not GPU:
-    os.environ["TRITON_INTERPRET"] = "1"  # read when a kernel is defined
 
 from sglang.kernels.ops.kvcache.mxfp8_dequant_paged import mxfp8_dequant_paged
 from sglang.kernels.ops.kvcache.mxfp8_quant_store_kv import quant_store_kv_mxfp8
@@ -20,27 +14,15 @@ from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=20, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 
-DEVICE = "cuda" if GPU else "cpu"
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+
+DEVICE = "cuda"
 PAGE, HEADS, DIM = 128, 2, 128
 
 
 @pytest.mark.parametrize("window", [-1, 200])
-@pytest.mark.parametrize(
-    "matched,by_head",
-    [
-        (True, False),
-        (True, True),
-        *(
-            pytest.param(
-                False,
-                by_head,
-                marks=pytest.mark.skipif(not GPU, reason="inline assembly needs a GPU"),
-            )
-            for by_head in (False, True)
-        ),
-    ],
-)
-def test_unpacks_the_pages_in_use(matched, by_head, window):
+@pytest.mark.parametrize("by_head", [False, True])
+def test_unpacks_the_pages_in_use(by_head, window):
     gen = torch.Generator().manual_seed(1)
     lengths, new = [900, 128, 1], [3, 5, 1]
     used = [-(-n // PAGE) for n in lengths]
@@ -48,8 +30,7 @@ def test_unpacks_the_pages_in_use(matched, by_head, window):
     codes = torch.randint(0, 255, (2, pages * PAGE, HEADS, DIM), generator=gen).byte()
     codes[codes & 0x7F == 0x7F] = 0x7E  # the store saturates and never writes NaN
     exponents = torch.randint(100, 150, (2, pages, HEADS, 32, 4, 4), generator=gen)
-    if GPU:  # the smallest scale; the interpreter rounds subnormal BF16 wrong
-        exponents[:, :, :, 0, 0] = 0
+    exponents[:, :, :, 0, 0] = 0  # the smallest scale
     ids = 1 + torch.randperm(pages - 2, generator=gen).int()
     table = torch.zeros(len(used), max(used) + 2, dtype=torch.int32)
     read = torch.zeros(pages, dtype=torch.bool)
@@ -77,13 +58,11 @@ def test_unpacks_the_pages_in_use(matched, by_head, window):
         torch.tensor(lengths, dtype=torch.int32, device=DEVICE),
         torch.tensor([0, *new], device=DEVICE).cumsum(0).int(),
         window_left=window,
-        matched=matched,
         by_head=by_head,
     )
     assert torch.equal(out.cpu(), want)
 
 
-@pytest.mark.skipif(not GPU, reason="the interpreter has no FP8 stores")
 def test_store_by_head_moves_only_the_codes():
     gen = torch.Generator().manual_seed(2)
     rows, slots = 300, 4 * PAGE

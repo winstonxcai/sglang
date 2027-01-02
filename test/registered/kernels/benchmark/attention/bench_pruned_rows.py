@@ -1,7 +1,7 @@
 """Milliseconds of one Inkling 2 layer's cache reads, native's MXFP8 rows against pruned ones
 (256 of 512): unpacking into prefill's BF16 workspace, and decode. Shapes are those of a LongSWE
-replay. The control is native's rows with everything of Mustafar's that isn't pruning: pages that
-hold one head after another, and both ways to unpack them (`matched`). Keys and values are
+replay. The control is native's rows with everything of Mustafar's that isn't pruning: its decode
+reader, and pages that hold one head after another. Keys and values are
 different tensors: one tensor for both would halve the memory traffic.
 
 Author: Winston Cai.
@@ -85,13 +85,13 @@ def bench_inkling2():
     for count in (1, 2, 4):
         cu_q = torch.arange(count + 1, dtype=torch.int32) * 1024
         case = (table[:count], lengths[:count], cu_q)
-        native, control, control_matched = (
+        native, control = (
             timed(
                 lambda: mxfp8_dequant_paged(
-                    *full, *scales, *space, *case, matched=matched, by_head=by_head
+                    *full, *scales, *space, *case, by_head=by_head
                 )
             )
-            for matched, by_head in ((False, False), (False, True), (True, True))
+            for by_head in (False, True)
         )
         ours = timed(
             lambda: inkling2.unpack_pruned_pages(
@@ -100,7 +100,7 @@ def bench_inkling2():
         )
         print(
             f"inkling2 unpack {count} x {length} | native {native}, "
-            f"control {control} or {control_matched} matched, pruned {ours}"
+            f"control {control}, pruned {ours}"
         )
     q = torch.randn(batch, kv_heads * group, dim).bfloat16()
     bias = torch.randn(batch, kv_heads * group, 1024).bfloat16()
