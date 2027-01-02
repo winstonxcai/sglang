@@ -76,6 +76,7 @@ class TestKVCacheFormat(CustomTestCase):
         with tempfile.TemporaryDirectory() as folder:
             profile = _write_profile(Path(folder) / "profile.pt")
             self.validate(**INKLING2_LAUNCH, **profile)
+        self.validate(**INKLING2_LAUNCH, kv_cache_format="int4")
 
     def test_paths_that_would_misread_a_row_are_rejected(self):
         for changes, message in (
@@ -86,6 +87,7 @@ class TestKVCacheFormat(CustomTestCase):
             (dict(head_dim=128), "256 values"),
             (dict(kv_cache_dtype="auto"), "fp8_e4m3"),
             (dict(kv_cache_format="attune"), "only Inkling 2"),
+            (dict(kv_cache_format="int4"), "only Inkling 2"),
             (INKLING2_LAUNCH | dict(kv_cache_dtype="auto"), "mxfp8"),
             (INKLING2_LAUNCH | dict(head_dim=64), "128 values"),
             (INKLING2_LAUNCH | dict(is_hybrid_swa=False), "own pool"),

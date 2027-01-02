@@ -1,13 +1,16 @@
-"""Pruned full-attention K/V of Inkling 2, for ``--kv-cache-format mustafar`` and ``attune``.
+"""Compressed full-attention K/V of Inkling 2, for ``--kv-cache-format``.
 
-Each KV head's key and value is a 128-value vector that keeps a quarter of the layer's count
-of 512. The sliding-window layers stay native MXFP8. The FlashAttention backend reads the rows
-where it reads native's: prefill unpacks the pages it needs into the pool's BF16 workspace, and
-decode reads the rows in place.
+With ``mustafar`` and ``attune`` each KV head's key and value is a 128-value vector that keeps
+a quarter of the layer's count of 512. The sliding-window layers stay native MXFP8. The
+FlashAttention backend reads the rows where it reads native's: prefill unpacks the pages it
+needs into the pool's BF16 workspace, and decode reads the rows in place.
 
 Attune stores the vectors in a trained basis, one per layer, KV head, and key or value. Scores
 are ``(q @ D_k) @ stored_k``, and the output is ``attention(stored_v) @ D_v.T``. The model
 scales queries and gates outputs per value, so neither product folds into its weights.
+
+``int4`` prunes nothing. It rotates every vector alike and rounds it to 4-bit integers
+(``inkling2_int4_rows``). Prefill rotates queries and outputs here, decode does it in its kernel.
 
 Author: Winston Cai.
 """
@@ -17,9 +20,16 @@ from typing import NamedTuple, Optional, Sequence
 
 import torch
 
+from sglang.kernels.ops.kvcache.inkling2_int4_rows import (
+    VECTOR_BYTES,
+    rotation,
+    store_int4_vectors,
+    unpack_int4_pages,
+)
 from sglang.kernels.ops.kvcache.inkling2_pruned_rows import (
     HEAD_DIM,
     store_pruned_vectors,
+    unpack_pruned_pages,
     vector_bytes,
 )
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
@@ -44,6 +54,8 @@ def server_masks(kv_heads: int, layers: Sequence[int]) -> list[Optional[LayerMas
 
 def vector_sizes(masks: Sequence[Optional[LayerMask]]) -> list[int]:
     """Bytes of one stored key or value vector in each layer."""
+    if get_model().kv_cache_format == "int4":
+        return [VECTOR_BYTES] * len(masks)
     survivors = get_model().kv_cache_survivors
     return [
         vector_bytes((mask.keep_count if mask else survivors) // VECTORS_PER_COUNT)
@@ -69,6 +81,10 @@ class PrunedKVLayer(NamedTuple):
     selection: Optional[torch.Tensor] = None  # factor on |feature| before pruning
     decoder: Optional[torch.Tensor] = None  # D
 
+    decode_reader = "pruned"  # of rel_bias_partials
+    decode_rotates = False  # whether that reader rotates queries and outputs itself
+    unpack_pages = staticmethod(unpack_pruned_pages)
+
     @classmethod
     def from_mask(
         cls, mask: Optional[LayerMask], heads: slice, device
@@ -93,6 +109,22 @@ class PrunedKVLayer(NamedTuple):
         return _rotate(output, self.decoder[1].mT).to(output.dtype)
 
 
+class Int4KVLayer(NamedTuple):
+    """The rotation of 4-bit vectors, the same for every layer: [KV heads, 128, 128]."""
+
+    rotation: torch.Tensor
+
+    decode_reader = "int4"
+    decode_rotates = True
+    unpack_pages = staticmethod(unpack_int4_pages)
+
+    def rotate_query(self, q: torch.Tensor) -> torch.Tensor:
+        return _rotate(q, self.rotation).to(q.dtype)
+
+    def restore_output(self, output: torch.Tensor) -> torch.Tensor:
+        return _rotate(output, self.rotation.mT).to(output.dtype)
+
+
 class PrunedVectorKVPool(MHATokenToKVPool):
     """Native pool whose key and value vectors are a bitmap and the kept E4M3 codes.
 
@@ -107,7 +139,11 @@ class PrunedVectorKVPool(MHATokenToKVPool):
         assert self.head_dim == self.v_head_dim == HEAD_DIM
         first = get_parallel().attn_tp_rank * self.head_num
         heads = slice(first, first + self.head_num)
-        self.pruned_layers = [
+        self.pruned_layers = self._read_layers(heads)
+
+    def _read_layers(self, heads: slice) -> list:
+        """What attention needs to read each layer; `heads` are this rank's KV heads."""
+        return [
             PrunedKVLayer.from_mask(mask, heads, self.device) for mask in self.masks
         ]
 
@@ -140,7 +176,7 @@ class PrunedVectorKVPool(MHATokenToKVPool):
                 )
         self._init_data_ptrs_and_strides()
 
-    def pruned_layer(self, layer_id: int) -> PrunedKVLayer:
+    def pruned_layer(self, layer_id: int) -> "PrunedKVLayer | Int4KVLayer":
         return self.pruned_layers[layer_id - self.start_layer]
 
     def set_kv_buffer(
@@ -157,27 +193,50 @@ class PrunedVectorKVPool(MHATokenToKVPool):
         assert dcp_kv_mask is None and k_scale is None and v_scale is None
         loc, _, _ = unwrap_write_loc(loc_info)
         maybe_detect_oob(
-            loc, 0, self.size + self.page_size, "set_kv_buffer (pruned vectors)"
+            loc, 0, self.size + self.page_size, "set_kv_buffer (compressed vectors)"
         )
         layer_id = layer.layer_id if layer_id_override is None else layer_id_override
         index = layer_id - self.start_layer
-        basis = self.pruned_layers[index]
         for part, (values, buffers) in enumerate(
             ((cache_k, self.k_buffer), (cache_v, self.v_buffer))
         ):
-            store_pruned_vectors(
-                values.view(-1, self.head_num, HEAD_DIM),
-                loc,
-                buffers[index],
-                encoder=None if basis.encoder is None else basis.encoder[part],
-                selection=None if basis.selection is None else basis.selection[part],
-            )
+            values = values.view(-1, self.head_num, HEAD_DIM)
+            self._store(index, part, values, loc, buffers[index])
+
+    def _store(self, index, part, values, loc, buffer) -> None:
+        """Write the keys (`part` 0) or values (1) of layer `index`."""
+        basis = self.pruned_layers[index]
+        store_pruned_vectors(
+            values,
+            loc,
+            buffer,
+            encoder=None if basis.encoder is None else basis.encoder[part],
+            selection=None if basis.selection is None else basis.selection[part],
+        )
 
     def set_kv_buffer_prefix_valid(self, *args, **kwargs) -> None:
         raise NotImplementedError("speculative decoding is not supported")
 
     def _slot_copies_unsupported(self, *args, **kwargs):
         # A page holds one KV head after another, so a slot is not one run of bytes.
-        raise NotImplementedError("pruned vectors can only be copied in whole pages")
+        raise NotImplementedError("these vectors can only be copied in whole pages")
 
     move_kv_cache = get_cpu_copy = load_cpu_copy = _slot_copies_unsupported
+
+
+class Int4VectorKVPool(PrunedVectorKVPool):
+    """The same pool with 4-bit vectors, which are not pruned."""
+
+    def _read_layers(self, heads: slice) -> list:
+        matrix = rotation().to(self.device).expand(self.head_num, -1, -1)
+        return [Int4KVLayer(matrix)] * self.layer_num
+
+    def _store(self, index, part, values, loc, buffer) -> None:
+        store_int4_vectors(values, loc, buffer)
+
+
+def full_kv_pool_class() -> type[PrunedVectorKVPool]:
+    """The full-attention pool of ``--kv-cache-format``."""
+    if get_model().kv_cache_format == "int4":
+        return Int4VectorKVPool
+    return PrunedVectorKVPool

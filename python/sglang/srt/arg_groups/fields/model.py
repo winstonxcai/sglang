@@ -322,8 +322,9 @@ class Model(msgspec.Struct):
             help="KV cache rows of the full-attention layers, on SM90 GPUs. Mustafar (arXiv "
             "2505.22913) keeps only the largest magnitudes of each row (Qwen4 with QSA, "
             "and Inkling 2). Attune chooses them in a trained basis and needs "
-            "--kv-cache-mask-profile (Inkling 2).",
-            choices=["baseline", "mustafar", "attune"],
+            "--kv-cache-mask-profile (Inkling 2). Int4 prunes nothing: it rotates each "
+            "vector and rounds it to 4-bit integers with one scale (Inkling 2).",
+            choices=["baseline", "mustafar", "attune", "int4"],
         ),
     ] = "baseline"
     kv_cache_survivors: A[

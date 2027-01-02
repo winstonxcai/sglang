@@ -47,15 +47,17 @@ The same flags cover Inkling 2 Mini on SM90 GPUs. A looped layer keeps separate 
 
 - `--kv-cache-format mustafar`: the largest magnitudes, with `--kv-cache-survivors` as above.
 - `--kv-cache-format attune`: each key and value is rotated into a trained basis first, one per cache layer, KV head, and key or value. The profile sets how many values each layer keeps. It needs `--kv-cache-mask-profile` and `--kv-cache-mask-profile-sha256`. No profile has been trained for these models yet.
+- `--kv-cache-format int4`: prunes nothing. Each key and value is rotated by one fixed matrix (random signs, then Walsh-Hadamard) and rounded to 4-bit integers with one BF16 scale. Decode multiplies these integers directly.
 
 | Full-attention cache of Mini, per token | Bytes |
 | --- | --- |
 | Native BF16, the default on H200 | 32,768 |
 | Native MXFP8 (`--kv-cache-dtype mxfp8`) | 16,896 |
 | 256 of 512 values kept | 10,240 |
+| 4-bit integers | 8,448 |
 | 128 of 512 values kept | 6,144 |
 
-MXFP8 and both pruned formats also share a BF16 workspace of 4,096 bytes per token, which prefill unpacks into. The sliding-window layers are not pruned and stay native MXFP8, so use both formats with `--kv-cache-dtype mxfp8`. Decode reads the pruned rows in place. Speculative decoding, disaggregation and HiCache are not supported.
+MXFP8 and these three formats also share a BF16 workspace of 4,096 bytes per token, which prefill unpacks into. The sliding-window layers are not pruned and stay native MXFP8, so use these formats with `--kv-cache-dtype mxfp8`. Decode reads the rows in place. Speculative decoding, disaggregation and HiCache are not supported.
 
 Tests: `python -m pytest test/registered/kernels/ops/kvcache/test_inkling2_pruned_rows.py`. They run on an SM90 GPU, or without a GPU in Triton's interpreter. No model weights have been loaded with these formats yet.
 

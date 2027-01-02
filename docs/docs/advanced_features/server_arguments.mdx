@@ -393,9 +393,9 @@ Please consult the documentation below and [server_args.py](https://github.com/s
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--kv-cache-format`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>KV cache rows of the full-attention layers, on SM90 GPUs. Mustafar (arXiv 2505.22913) keeps only the largest magnitudes of each row (Qwen4 with QSA, and Inkling 2). Attune chooses them in a trained basis and needs `--kv-cache-mask-profile` (Inkling 2).</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>KV cache rows of the full-attention layers, on SM90 GPUs. Mustafar (arXiv 2505.22913) keeps only the largest magnitudes of each row (Qwen4 with QSA, and Inkling 2). Attune chooses them in a trained basis and needs `--kv-cache-mask-profile` (Inkling 2). Int4 prunes nothing: it rotates each vector and rounds it to 4-bit integers with one scale (Inkling 2).</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`baseline`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>baseline</code>, <code>mustafar</code>, <code>attune</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>baseline</code>, <code>mustafar</code>, <code>attune</code>, <code>int4</code></td>
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--kv-cache-survivors`</td>

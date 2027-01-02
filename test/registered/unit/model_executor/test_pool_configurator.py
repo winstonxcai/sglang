@@ -595,14 +595,16 @@ class TestHybridSWAConfigurator(CustomTestCase):
             for layer, keep_count in zip(full_layers, (128, 320))
         }
         # 8 heads x (key + value) x (16-byte bitmap + the values each keeps), both layers
-        for survivors, masks, token_bytes in (
-            (64, {}, 1024),
-            (256, {}, 2560),
-            (448, {}, 4096),
-            (256, trained, 16 * (16 + 32) + 16 * (16 + 80)),
+        # or x (64 bytes of 4-bit codes + a 2-byte scale)
+        for name, survivors, masks, token_bytes in (
+            ("mustafar", 64, {}, 1024),
+            ("mustafar", 256, {}, 2560),
+            ("mustafar", 448, {}, 4096),
+            ("mustafar", 256, trained, 16 * (16 + 32) + 16 * (16 + 80)),
+            ("int4", 256, {}, 2 * 16 * 66),
         ):
             with (
-                self.subTest(survivors=survivors, trained=bool(masks)),
+                self.subTest(name=name, survivors=survivors, trained=bool(masks)),
                 patch.object(inkling2, "layer_masks", return_value=masks),
                 patch(
                     "sglang.srt.model_executor.pool_configurator.mxfp8_kv_via_bf16",
@@ -619,7 +621,7 @@ class TestHybridSWAConfigurator(CustomTestCase):
                 mr.model_config.get_total_num_kv_heads = lambda: 8
                 mr.kv_cache_dtype_str = "mxfp8"
                 _publish_config(
-                    self, kv_cache_format="mustafar", kv_cache_survivors=survivors
+                    self, kv_cache_format=name, kv_cache_survivors=survivors
                 )
                 with mock_cpu_env(kv_size=1):
                     from sglang.srt.model_executor.pool_configurator import (
@@ -628,7 +630,7 @@ class TestHybridSWAConfigurator(CustomTestCase):
 
                     cfg = HybridSWAPoolConfigurator(mr)
                 with get_parallel().override(attn_tp_rank=0):
-                    pool = inkling2.PrunedVectorKVPool(
+                    pool = inkling2.full_kv_pool_class()(
                         size=128,
                         page_size=128,
                         dtype=torch.float8_e4m3fn,

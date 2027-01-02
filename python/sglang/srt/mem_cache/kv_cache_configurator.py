@@ -3035,10 +3035,10 @@ class KVCacheConfigurator:
                 "v_head_dim": self.model_config.v_head_dim,
             }
         if get_model().kv_cache_format != "baseline":
-            from sglang.srt.remnant.inkling2 import PrunedVectorKVPool
+            from sglang.srt.remnant.inkling2 import full_kv_pool_class
 
             kwargs["full_kv_pool_class"] = partial(
-                PrunedVectorKVPool,
+                full_kv_pool_class(),
                 layer_ids=self.layer_info.full_attention_layer_ids,
                 kv_heads=self.model_config.get_total_num_kv_heads(),
             )
