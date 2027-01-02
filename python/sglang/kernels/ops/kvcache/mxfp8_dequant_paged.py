@@ -6,7 +6,9 @@ t's word is (t % 32) * 4 + t // 32 and its byte j scales elements 32j..32j+31
 
 ``MATCHED`` is a control, off by default and set by the same variable as the decode control
 (``inkling2_mxfp8_decode_sm90``): native's rows then get everything in the pruned cache's
-unpacker (``inkling2_pruned_rows``) that has nothing to do with pruning.
+unpacker (``inkling2_pruned_rows``) that has nothing to do with pruning, except the layout of its
+pages. It serves batches above ``NATIVE_BATCH`` requests only: below, native's own way is faster
+(150k tokens each on an H200: 0.27 against 0.32 ms for one, 1.34 against 1.26 for four).
 """
 
 import os
@@ -18,6 +20,7 @@ import triton.language as tl
 MXFP8_PAGE = 128
 _HEAD_DIM = 128
 MATCHED = os.environ.get("SGLANG_INKLING2_MXFP8_CUDA_DECODE") == "1"
+NATIVE_BATCH = 2
 
 
 def mxfp8_scale_words(scale: torch.Tensor, head_dim: int) -> torch.Tensor:
@@ -135,7 +138,7 @@ def mxfp8_dequant_paged(
     cu_seqlens_q: torch.Tensor,
     *,
     window_left: int = -1,
-    matched: bool = MATCHED,
+    matched: bool | None = None,
     by_head: bool = False,
 ) -> None:
     """Dequantize every page a paged attention call reads into k_out/v_out at the
@@ -143,7 +146,7 @@ def mxfp8_dequant_paged(
     k/v_out BF16, (slots, heads, 128); k/v_scale the pool's interleaved scales;
     page_table (batch, pages), 128-token pages; seqlens (batch,) keys;
     cu_seqlens_q (batch + 1,). window_left >= 0 skips pages wholly before every
-    query's window. `matched` reads the cache as the pruned one is read (`MATCHED`);
+    query's window. `matched` reads the cache as the pruned one is read, by default as `MATCHED` says;
     its codes must be finite, as the store leaves them. `by_head`, for `matched` only,
     takes codes stored like pruned pages, one head after another, which no pool does:
     it times what that layout alone is worth. The grid depends only on shapes, so CUDA graphs
@@ -161,6 +164,8 @@ def mxfp8_dequant_paged(
     batch = seqlens.shape[0]
     if batch == 0:
         return
+    if matched is None:
+        matched = MATCHED and batch > NATIVE_BATCH
     assert not by_head or matched
     if matched:
         assert k_cache.is_contiguous() and v_cache.is_contiguous()
