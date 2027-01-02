@@ -25,16 +25,18 @@ PAGE, HEADS, DIM = 128, 2, 128
 
 @pytest.mark.parametrize("window", [-1, 200])
 @pytest.mark.parametrize(
-    "matched",
+    "matched,by_head",
     [
-        True,
+        (True, False),
+        (True, True),
         pytest.param(
+            False,
             False,
             marks=pytest.mark.skipif(not GPU, reason="inline assembly needs a GPU"),
         ),
     ],
 )
-def test_unpacks_the_pages_in_use(matched, window):
+def test_unpacks_the_pages_in_use(matched, by_head, window):
     gen = torch.Generator().manual_seed(1)
     lengths, new = [900, 128, 1], [3, 5, 1]
     used = [-(-n // PAGE) for n in lengths]
@@ -58,6 +60,9 @@ def test_unpacks_the_pages_in_use(matched, window):
     want = (codes.view(torch.float8_e4m3fn).double() * scale).bfloat16()
     want[:, ~read.repeat_interleave(PAGE)] = 1
 
+    if by_head:
+        codes = codes.view(2, pages, PAGE, HEADS, DIM).transpose(2, 3).contiguous()
+        codes = codes.view(2, pages * PAGE, HEADS, DIM)
     cache = codes.view(torch.float8_e4m3fn).to(DEVICE)
     out = torch.ones(want.shape, dtype=torch.bfloat16, device=DEVICE)
     mxfp8_dequant_paged(
@@ -69,6 +74,7 @@ def test_unpacks_the_pages_in_use(matched, window):
         torch.tensor([0, *new], device=DEVICE).cumsum(0).int(),
         window_left=window,
         matched=matched,
+        by_head=by_head,
     )
     assert torch.equal(out.cpu(), want)
 

@@ -86,6 +86,7 @@ def _dequant_pages(
     WINDOW: tl.constexpr,
     BLOCK: tl.constexpr,
     WORDS: tl.constexpr,
+    BY_HEAD: tl.constexpr,
 ):
     b = tl.program_id(0) // HEADS
     h = tl.program_id(0) % HEADS
@@ -104,15 +105,17 @@ def _dequant_pages(
         for sub in tl.static_range(PAGE // BLOCK):
             slot = sub * BLOCK + tl.arange(0, BLOCK)
             row = (page * PAGE + slot)[:, None]
+            # Where in its page a vector starts, in words.
+            within = (h * PAGE + slot if BY_HEAD else slot * HEADS + h) * (D // 4)
             if WORDS:
-                k_base = (page * PAGE + slot) * (SK0 // 4) + h * (D // 4)
+                k_base = page * PAGE * (SK0 // 4) + within
                 k = _dequant_words(K, k_base, k_words, slot, D, BLOCK)
             else:
                 k = tl.load(K + row * SK0 + h * D + d[None, :])
                 k = mxfp8_dequant_rows(k, k_words, slot, slot < PAGE, D)
             tl.store(DK + row * SDK0 + h * D + d[None, :], k)
             if WORDS:
-                v_base = (page * PAGE + slot) * (SV0 // 4) + h * (D // 4)
+                v_base = page * PAGE * (SV0 // 4) + within
                 v = _dequant_words(V, v_base, v_words, slot, D, BLOCK)
             else:
                 v = tl.load(V + row * SV0 + h * D + d[None, :])
@@ -133,6 +136,7 @@ def mxfp8_dequant_paged(
     *,
     window_left: int = -1,
     matched: bool = MATCHED,
+    by_head: bool = False,
 ) -> None:
     """Dequantize every page a paged attention call reads into k_out/v_out at the
     same slots; whole pages, past a sequence's end included. k/v_cache e4m3 and
@@ -140,7 +144,10 @@ def mxfp8_dequant_paged(
     page_table (batch, pages), 128-token pages; seqlens (batch,) keys;
     cu_seqlens_q (batch + 1,). window_left >= 0 skips pages wholly before every
     query's window. `matched` reads the cache as the pruned one is read (`MATCHED`);
-    its codes must be finite, as the store leaves them. The grid depends only on shapes, so CUDA graphs capture it."""
+    its codes must be finite, as the store leaves them. `by_head`, for `matched` only,
+    takes codes stored like pruned pages, one head after another, which no pool does:
+    it times what that layout alone is worth. The grid depends only on shapes, so CUDA graphs
+    capture it."""
     slots, heads, head_dim = k_cache.shape
     assert k_cache.dtype == v_cache.dtype == torch.float8_e4m3fn
     assert k_out.dtype == v_out.dtype == torch.bfloat16
@@ -154,6 +161,9 @@ def mxfp8_dequant_paged(
     batch = seqlens.shape[0]
     if batch == 0:
         return
+    assert not by_head or matched
+    if matched:
+        assert k_cache.is_contiguous() and v_cache.is_contiguous()
     sms = 1
     if k_cache.is_cuda:
         sms = torch.cuda.get_device_properties(k_cache.device).multi_processor_count
@@ -181,5 +191,6 @@ def mxfp8_dequant_paged(
         window_left,
         32 if matched else 64,
         matched,
+        by_head,
         num_warps=4,
     )

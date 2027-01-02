@@ -70,33 +70,16 @@ def bench_inkling2():
     table = (1 + torch.randperm(batch * pages)).view(batch, pages).int()
     lengths = torch.full((batch,), length, dtype=torch.int32)
     space = [torch.zeros(slots, kv_heads, dim, dtype=torch.bfloat16) for _ in range(2)]
-    for count in (1, 4):
+    for count in (1, 2, 4):
         cu_q = torch.arange(count + 1, dtype=torch.int32) * 1024
         case = (table[:count], lengths[:count], cu_q)
-        native, matched = (
+        native, matched, by_head = (
             timed(
                 lambda: mxfp8_dequant_paged(
-                    *full, *scales, *space, *case, matched=matched
+                    *full, *scales, *space, *case, matched=matched, by_head=by_head
                 )
             )
-            for matched in (False, True)
-        )
-        # One page per head, and one request per head to read it.
-        by_head = (
-            (table[:count, None] * kv_heads + torch.arange(kv_heads)[:, None])
-            .flatten(0, 1)
-            .int(),
-            lengths[:count].repeat_interleave(kv_heads),
-            torch.arange(count * kv_heads + 1, dtype=torch.int32) * 1024,
-        )
-        head_pages = timed(
-            lambda: mxfp8_dequant_paged(
-                *(x.view(-1, 1, dim) for x in full),
-                *(x.view(-1, 1, 32, 4, 4) for x in scales),
-                *(x.view(-1, 1, dim) for x in space),
-                *by_head,
-                matched=True,
-            )
+            for matched, by_head in ((False, False), (True, False), (True, True))
         )
         ours = timed(
             lambda: inkling2.unpack_pruned_pages(
@@ -105,7 +88,7 @@ def bench_inkling2():
         )
         print(
             f"inkling2 unpack {count} x {length} | native {native}, "
-            f"matched {matched}, matched with pages by head {head_pages}, pruned {ours}"
+            f"matched {matched}, matched with pages by head {by_head}, pruned {ours}"
         )
     q = torch.randn(batch, kv_heads * group, dim).bfloat16()
     bias = torch.randn(batch, kv_heads * group, 1024).bfloat16()

@@ -68,6 +68,7 @@ KERNELS = {
             WINDOW=-1,
             BLOCK=32,
             WORDS=True,
+            BY_HEAD=False,
         ),
     ),
 }
