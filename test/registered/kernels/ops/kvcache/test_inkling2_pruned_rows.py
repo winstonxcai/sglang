@@ -1,7 +1,7 @@
-"""Pruned Inkling 2 cache rows (`--kv-cache-format`): the kernels, and FlashAttention over them.
+"""Pruned and 4-bit Inkling 2 cache rows (`--kv-cache-format`): the kernels, and FlashAttention
+over them.
 
-Every check compares with the same computation on dense tensors whose pruned coordinates are
-zero. Without a GPU our Triton kernels run in its interpreter on smaller inputs, and both
+Every check compares with the same computation on dense tensors that hold what the rows do. Without a GPU our Triton kernels run in its interpreter on smaller inputs, and both
 attention kernels are replaced by the reference.
 
 Author: Winston Cai.
@@ -26,9 +26,18 @@ from sglang.test.test_utils import maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()
 
 import triton.language as tl
-from triton.runtime.interpreter import TensorHandle
+from triton.runtime.interpreter import InterpreterBuilder, TensorHandle
 
+from sglang.kernels.ops.attention import inkling2_int4_decode_sm90 as int4_decode
 from sglang.kernels.ops.attention import inkling2_pruned_decode_sm90 as pruned_decode
+from sglang.kernels.ops.kvcache.inkling2_int4_rows import (
+    CODE_BYTES,
+    STEP,
+    VECTOR_BYTES,
+    rotation,
+    store_int4_vectors,
+    unpack_int4_pages,
+)
 from sglang.kernels.ops.kvcache.inkling2_pruned_rows import (
     BITMAP_BYTES,
     HEAD_DIM,
@@ -44,9 +53,9 @@ from sglang.srt.mem_cache.memory_pool import MHATokenToKVPoolMXFP8
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.remnant.inkling2 import PrunedVectorKVPool, mask_shape
+from sglang.srt.remnant.inkling2 import full_kv_pool_class, mask_shape
 from sglang.srt.remnant.rotation import FORMAT
-from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.srt.runtime_context import get_context, get_model, get_parallel
 from sglang.srt.utils import is_sm90_supported
 from sglang.test.ci.ci_register import register_cuda_ci
 
@@ -63,19 +72,34 @@ LENGTHS = [2900, 1537, 130, 128, 1] if GPU else [300, 128, 1]
 
 @pytest.fixture(autouse=True)
 def _run_without_gpu(monkeypatch):
-    """Stand in for CUDA's bit functions, which the interpreter lacks, and for the decode kernel,
-    which is CUDA code."""
+    """Stand in for CUDA's bit functions, which the interpreter lacks, and for the decode kernels,
+    which are CUDA code. And round to BF16 as a GPU does: the interpreter truncates."""
     if GPU:
         return
     monkeypatch.setattr(tl.extra.cuda.libdevice, "popc", _popc)
     monkeypatch.setattr(tl.extra.cuda.libdevice, "byte_perm", _byte_perm)
+    monkeypatch.setattr(InterpreterBuilder, "cast_impl", _cast)
     monkeypatch.setattr(pruned_decode, "pruned_decode_partials", _reference_decode)
+    monkeypatch.setattr(int4_decode, "int4_decode_partials", _reference_decode)
+
+
+_cast_truncating = InterpreterBuilder.cast_impl
+
+
+def _cast(self, src, dst_type):
+    if src.dtype.scalar != tl.float32 or dst_type.scalar != tl.bfloat16:
+        return _cast_truncating(self, src, dst_type)
+    rounded = torch.from_numpy(np.ascontiguousarray(src.data)).bfloat16()
+    return TensorHandle(rounded.view(torch.uint16).numpy(), tl.bfloat16)
 
 
 def _reference_decode(q, k_cache, v_cache, page_table, lengths, rel_bias, scale):
-    """One split of `pruned_decode_partials`."""
-    keep = k_cache.shape[-1] - BITMAP_BYTES
-    k, v = (_unpack(x.flatten(0, 1), keep)[0] for x in (k_cache, v_cache))
+    """One split of `pruned_decode_partials` or `int4_decode_partials`."""
+    if k_cache.shape[-1] == VECTOR_BYTES:
+        k, v = (_unpack_int4(x.flatten(0, 1)) for x in (k_cache, v_cache))
+    else:
+        keep = k_cache.shape[-1] - BITMAP_BYTES
+        k, v = (_unpack(x.flatten(0, 1), keep)[0] for x in (k_cache, v_cache))
     out = []
     for row, length in enumerate(lengths.tolist()):
         slots = (page_table[row].long()[:, None] * PAGE + torch.arange(PAGE)).flatten()
@@ -210,19 +234,95 @@ def test_store_never_writes_the_padding_slot():
     assert written.nonzero().flatten().tolist() == [5]
 
 
+def _round_int4(x, scale=None):
+    """Codes [..., 128] and BF16 scales [...] of `x`, from the format's definition."""
+    y = x.double() @ rotation().double().to(x.device)
+    if scale is None:
+        scale = (y.square().mean(-1).sqrt() * STEP).clamp(min=1e-30).bfloat16()
+    return (y / scale.double()[..., None] + 8).floor().clamp(0, 15), scale
+
+
+def _dense_int4(codes, scale):
+    """The vectors that codes and scales stand for, in the model's coordinates."""
+    stored = (codes.double() - 7.5) * scale.double()[..., None]
+    return stored @ rotation().double().to(codes.device).T
+
+
+def _read_int4(cache):
+    """Codes [slots, KV heads, 128] and scales of a cache, independent of the kernels."""
+    blocks = cache.view(torch.uint8).view(-1, KV_HEADS, PAGE * VECTOR_BYTES)
+    packed, scales = blocks.split([PAGE * CODE_BYTES, PAGE * 2], dim=-1)
+    packed = packed.reshape(-1, KV_HEADS, PAGE, HEAD_DIM // 8, 4)
+    codes = torch.stack([packed & 15, packed >> 4], dim=-2).flatten(-3)
+    scales = scales.contiguous().view(torch.bfloat16)
+    return tuple(x.transpose(1, 2).flatten(0, 1) for x in (codes, scales))
+
+
+def _unpack_int4(cache):
+    return _dense_int4(*_read_int4(cache))
+
+
+def test_int4_rotation_is_orthogonal_and_mixes_every_coordinate():
+    matrix = rotation().double()
+    torch.testing.assert_close(matrix @ matrix.T, torch.eye(HEAD_DIM).double())
+    assert (matrix.abs() * HEAD_DIM**0.5 - 1).abs().max() < 1e-6
+
+
+def test_int4_store_rounds_rotated_vectors():
+    rows = 5000 if GPU else 37
+    x = _vectors(rows, 1)
+    x[3] = 0
+    x[4, :, 1:] = 0  # one coordinate has all the energy
+    slots = 1 + torch.randperm(rows + 9, device=DEVICE)[:rows]
+    slots[5] = 0  # the padding slot is never written
+    cache = _int4_cache(rows + 10)
+    store_int4_vectors(x, slots, cache)
+    codes, scales = _read_int4(cache)
+    written = torch.zeros(len(codes), dtype=torch.bool, device=DEVICE)
+    written[slots] = True
+    written[0] = False
+    assert not codes[~written].any() and not scales[~written].any()
+
+    keep = slots != 0
+    got_codes, got_scales = codes[slots[keep]], scales[slots[keep]]
+    want_scales = _round_int4(x[keep])[1]
+    # FP32 rounding of the rotation can flip a near tie.
+    torch.testing.assert_close(got_scales, want_scales, rtol=0.008, atol=0)
+    assert (got_scales == want_scales).float().mean() > 0.98
+    want_codes = _round_int4(x[keep], got_scales)[0]
+    assert (got_codes - want_codes).abs().max() <= 1
+    assert (got_codes == want_codes).float().mean() > 0.995
+
+    want = x[keep].double()
+    error = (_dense_int4(got_codes, got_scales) - want).norm(dim=-1)
+    assert (error <= 0.25 * want.norm(dim=-1) + 1e-20).all()
+
+
+def _int4_cache(slots):
+    shape = (-(-slots // PAGE) * PAGE, KV_HEADS, VECTOR_BYTES)
+    return torch.zeros(shape, dtype=torch.float8_e4m3fn, device=DEVICE)
+
+
 def _paged_case(keep):
-    """Pruned K and V pools, their dense readings, and each request's page table."""
+    """K and V pools, their dense readings, and each request's page table. The rows are
+    pruned to `keep` values, or 4-bit if that is None."""
     pages = [-(-n // PAGE) for n in LENGTHS]
     slots = (1 + sum(pages)) * PAGE
     table = torch.zeros(len(pages), max(pages) + 3, dtype=torch.int32, device=DEVICE)
     ids = 1 + torch.randperm(sum(pages), device=DEVICE).int()
     for row, owned in zip(table, ids.split(pages)):
         row[: len(owned)] = owned
-    pools = [_cache(slots, keep) for _ in range(2)]
+    lengths = torch.tensor(LENGTHS, dtype=torch.int32, device=DEVICE)
+    store = store_int4_vectors if keep is None else store_pruned_vectors
+    new = (
+        (lambda: _int4_cache(slots)) if keep is None else (lambda: _cache(slots, keep))
+    )
+    pools = [new() for _ in range(2)]
     for seed, pool in enumerate(pools):
         x = _vectors(slots, 3 + seed).clamp(-3, 3)
-        store_pruned_vectors(x, torch.arange(slots, device=DEVICE), pool)
-    lengths = torch.tensor(LENGTHS, dtype=torch.int32, device=DEVICE)
+        store(x, torch.arange(slots, device=DEVICE), pool)
+    if keep is None:
+        return pools, [_unpack_int4(pool) for pool in pools], table, lengths
     return pools, [_unpack(pool, keep)[0] for pool in pools], table, lengths
 
 
@@ -236,8 +336,19 @@ def test_unpack_fills_only_the_pages_in_use(keep):
         assert (got[:PAGE] == 1).all()  # page 0 only pads the table
 
 
-@pytest.mark.skipif(not GPU, reason="the decode kernel is CUDA code")
-@pytest.mark.parametrize("keep", [16, 32, 64, 112])
+def test_int4_unpack_fills_only_the_pages_in_use():
+    pools, dense, table, lengths = _paged_case(None)
+    shape = (len(pools[0]), KV_HEADS, HEAD_DIM)
+    out = [torch.ones(shape, dtype=torch.bfloat16, device=DEVICE) for _ in range(2)]
+    unpack_int4_pages(*pools, *out, table, lengths, page_size=PAGE)
+    for got, want in zip(out, dense):
+        assert (got[:PAGE] == 1).all()  # page 0 only pads the table
+        want = (want[PAGE:] @ rotation().double().to(DEVICE)).bfloat16()
+        torch.testing.assert_close(got[PAGE:], want, rtol=0.008, atol=1e-6)
+
+
+@pytest.mark.skipif(not GPU, reason="the decode kernels are CUDA code")
+@pytest.mark.parametrize("keep", [16, 32, 64, 112, None])  # None: 4-bit
 @pytest.mark.parametrize("spread", [1, 200])  # of the queries' magnitudes
 def test_decode_reads_rows_in_place(keep, spread):
     pools, dense, table, lengths = _paged_case(keep)
@@ -248,9 +359,12 @@ def test_decode_reads_rows_in_place(keep, spread):
     q = q.bfloat16().to(DEVICE)
     bias = torch.randn(batch, heads, REL_EXTENT, generator=gen).bfloat16().to(DEVICE)
     scale = 1 / q.float().norm(dim=-1).max().item()
-    o, m, l = pruned_decode.pruned_decode_partials(
+    decode = pruned_decode.pruned_decode_partials
+    if keep is None:
+        decode = int4_decode.int4_decode_partials
+    o, m, l = decode(
         q,
-        *(x.view(-1, PAGE, KV_HEADS, vector_bytes(keep)) for x in pools),
+        *(x.view(-1, PAGE, KV_HEADS, x.shape[-1]) for x in pools),
         table,
         lengths,
         bias,
@@ -333,7 +447,7 @@ def _write_profile(path):
 
 
 class _Server:
-    """A FlashAttention backend over a hybrid pool whose full-attention rows are pruned."""
+    """A FlashAttention backend over a hybrid pool with compressed full-attention rows."""
 
     def __init__(self, monkeypatch, tmp_path, kv_cache_format):
         fields = dict(kv_cache_format=kv_cache_format, kv_cache_dtype="mxfp8")
@@ -384,7 +498,7 @@ class _Server:
                 device=DEVICE,
                 token_to_kv_pool_class=MHATokenToKVPoolMXFP8,
                 full_kv_pool_class=partial(
-                    PrunedVectorKVPool,
+                    full_kv_pool_class(),
                     layer_ids=FULL_LAYERS,
                     kv_heads=TP_SIZE * KV_HEADS,
                 ),
@@ -462,7 +576,9 @@ class _Server:
         return batch
 
     def as_read(self, layer_id, k, v):
-        """K and V as attention must see them: pruned, and back in the model's basis."""
+        """K and V as attention must see them: compressed, and back in the model's basis."""
+        if get_model().kv_cache_format == "int4":
+            return [_dense_int4(*_round_int4(x)) for x in (k, v)]
         if self.profile is None:
             return (_prune(x, 64)[0].double() for x in (k, v))
         mask = self.profile[layer_id]
@@ -478,8 +594,8 @@ class _Server:
         return out
 
 
-@pytest.mark.parametrize("kv_cache_format", ["mustafar", "attune"])
-def test_backend_attends_to_pruned_rows(monkeypatch, tmp_path, kv_cache_format):
+@pytest.mark.parametrize("kv_cache_format", ["mustafar", "attune", "int4"])
+def test_backend_attends_to_compressed_rows(monkeypatch, tmp_path, kv_cache_format):
     """Prefill in two chunks, then one decode step, on each full-attention cache layer."""
     server = _Server(monkeypatch, tmp_path, kv_cache_format)
     try:

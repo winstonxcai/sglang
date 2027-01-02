@@ -1,6 +1,6 @@
-"""Startup checks for ``--kv-cache-format mustafar`` and ``attune``.
+"""Startup checks for ``--kv-cache-format mustafar``, ``attune`` and ``int4``.
 
-Author: Winston Cai. Only paths that would misread or bypass a pruned row are rejected.
+Author: Winston Cai. Only paths that would misread or bypass such a row are rejected.
 """
 
 from typing import Any
@@ -22,7 +22,7 @@ def _qwen4_problems(args: Any, model_config: Any) -> list[str]:
         problems.append(f"QSA heads must have 256 values, not {model_config.head_dim}")
     if args.kv_cache_dtype != "fp8_e4m3":
         problems.append("--kv-cache-dtype must be fp8_e4m3")
-    if args.kv_cache_format == "attune":
+    if args.kv_cache_format in ("attune", "int4"):
         problems.append("only Inkling 2 is supported")
     return problems
 
